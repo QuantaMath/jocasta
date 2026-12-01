@@ -1,0 +1,506 @@
+// Scan to PDF wizard: pick images, clean them up page by page, choose the page
+// geometry, then file the finished PDF under a category and tags.
+#include "ui.h"
+
+#include <ctype.h>
+#include <dirent.h>
+#include <math.h>
+
+static const char *const kScanSteps[] = {"Images", "Process", "PDF", "Organize"};
+static const char *const kScanPageLabels[] = {"A4", "Letter", "Image size"};
+
+static bool scan_add_path(app *a, const char *path);
+
+static void scan_release_texture(app *a) {
+    if (a->scan_tex) {
+        if (a->ndoomed < (int)(sizeof a->doomed / sizeof a->doomed[0])) a->doomed[a->ndoomed++] = a->scan_tex;
+        a->scan_tex = 0;
+    }
+    a->scan_tex_w = a->scan_tex_h = 0;
+    a->scan_tex_page = -1;
+}
+
+void dialog_open_scan(app *a) {
+    a->scan_step = 0;
+    a->scan_count = 0;
+    a->scan_active = 0;
+    a->scan_page_size = 0;
+    a->scan_margin = 10.0f;
+    a->scan_title[0] = '\0';
+    a->scan_category = 0;
+    a->scan_tags[0] = '\0';
+    a->scan_apply_all = true;
+    a->scan_running = false;
+    a->scan_gen = 0;
+    a->scan_progress_cur = a->scan_progress_total = 0;
+    a->scan_progress_msg[0] = '\0';
+    a->scan_crop_mode = false;
+    a->scan_crop_rect = (cui_rect){0};
+    for (int i = 0; i < JN_MAX_SCAN; i++) {
+        a->scan_paths[i][0] = '\0';
+        a->scan_names[i][0] = '\0';
+        a->scan_ops[i] = (jn_image_ops){.strength = 0.6f};
+        a->scan_order[i] = i;
+    }
+    scan_release_texture(a);
+    a->dlg_scan = true;
+}
+
+void dialog_open_scan_docs(app *a, const jn_id *ids, int count) {
+    dialog_open_scan(a);
+    int skipped = 0;
+    for (int i = 0; i < count && a->scan_count < JN_MAX_SCAN; i++) {
+        jn_doc doc;
+        if (jn_get_doc(a->lib, ids[i], &doc).code != JN_OK) {
+            skipped++;
+            continue;
+        }
+        if (strncmp(doc.mime, "image/", 6) != 0) {
+            skipped++;
+            continue;
+        }
+        char path[1024];
+        if (jn_doc_path(a->lib, ids[i], path, sizeof path).code != JN_OK) {
+            skipped++;
+            continue;
+        }
+        if (!scan_add_path(a, path)) break;
+        snprintf(a->scan_names[a->scan_count - 1], sizeof a->scan_names[0], "%.255s", doc.title);
+        // Name the PDF after the first image and keep its category and tags.
+        if (a->scan_count == 1) {
+            snprintf(a->scan_title, sizeof a->scan_title, "%s", doc.title);
+            a->scan_category = doc.category_id;
+            snprintf(a->scan_tags, sizeof a->scan_tags, "%.511s", doc.tags);
+        }
+    }
+    if (a->scan_count == 0) {
+        a->dlg_scan = false;
+        app_notify(a, "Select one or more images first", CUI_TONE_WARNING);
+        return;
+    }
+    if (skipped) {
+        char msg[128];
+        snprintf(msg, sizeof msg, "Added %d image(s); %d skipped", a->scan_count, skipped);
+        app_notify(a, msg, CUI_TONE_NEUTRAL);
+    }
+}
+
+static void scan_refresh_order(app *a) {
+    // scan_order holds page indices; compact it after an add or remove.
+    int n = 0;
+    for (int i = 0; i < JN_MAX_SCAN && n < a->scan_count; i++) {
+        if (a->scan_order[i] >= 0 && a->scan_order[i] < a->scan_count) a->scan_order[n++] = a->scan_order[i];
+    }
+    for (int i = n; i < JN_MAX_SCAN; i++) a->scan_order[i] = i;
+}
+
+static bool scan_add_path(app *a, const char *path) {
+    if (a->scan_count >= JN_MAX_SCAN) {
+        app_notify(a, "That is the most pages one PDF can hold", CUI_TONE_WARNING);
+        return false;
+    }
+    snprintf(a->scan_paths[a->scan_count], sizeof a->scan_paths[0], "%s", path);
+    const char *base = strrchr(path, '/');
+    snprintf(a->scan_names[a->scan_count], sizeof a->scan_names[0], "%s", base ? base + 1 : path);
+    a->scan_ops[a->scan_count] = (jn_image_ops){.strength = 0.6f};
+    a->scan_count++;
+    scan_refresh_order(a);
+    return true;
+}
+
+static void scan_add_files(app *a) {
+    char path[1024];
+    if (!cui_app_file_dialog(a->window, &(cui_file_dialog_opts){
+            .kind = CUI_FILE_OPEN, .title = "Add an image"}, path, sizeof path))
+        return;
+    if (scan_add_path(a, path)) scan_release_texture(a);
+}
+
+static void scan_add_folder(app *a) {
+    char path[1024];
+    if (!cui_app_file_dialog(a->window, &(cui_file_dialog_opts){
+            .kind = CUI_FILE_FOLDER, .title = "Add every image in a folder"}, path, sizeof path))
+        return;
+    DIR *dir = opendir(path);
+    if (!dir) {
+        app_status(a, "Could not open that folder");
+        return;
+    }
+    int added = 0;
+    struct dirent *entry;
+    while ((entry = readdir(dir)) != NULL && a->scan_count < JN_MAX_SCAN) {
+        if (entry->d_name[0] == '.') continue;
+        const char *dot = strrchr(entry->d_name, '.');
+        if (!dot) continue;
+        char ext[8];
+        snprintf(ext, sizeof ext, "%s", dot + 1);
+        for (char *p = ext; *p; p++) *p = (char)tolower((unsigned char)*p);
+        if (strcmp(ext, "jpg") && strcmp(ext, "jpeg") && strcmp(ext, "png") && strcmp(ext, "bmp") &&
+            strcmp(ext, "tif") && strcmp(ext, "tiff") && strcmp(ext, "webp"))
+            continue;
+        char full[1400];
+        snprintf(full, sizeof full, "%s/%s", path, entry->d_name);
+        if (scan_add_path(a, full)) added++;
+    }
+    closedir(dir);
+    if (added) {
+        scan_release_texture(a);
+        char msg[96];
+        snprintf(msg, sizeof msg, "Added %d image(s)", added);
+        app_notify(a, msg, CUI_TONE_SUCCESS);
+    } else {
+        app_notify(a, "No images in that folder", CUI_TONE_WARNING);
+    }
+}
+
+static jn_scan_page scan_page(const app *a, int index) {
+    jn_scan_page page;
+    memset(&page, 0, sizeof page);
+    snprintf(page.path, sizeof page.path, "%s", a->scan_paths[index]);
+    page.ops = a->scan_ops[index];
+    return page;
+}
+
+static void scan_rotate(app *a, int degrees) {
+    if (a->scan_active >= a->scan_count) return;
+    jn_image_ops *ops = &a->scan_ops[a->scan_active];
+    ops->rotation = ((ops->rotation + degrees) % 360 + 360) % 360;
+    scan_release_texture(a);
+}
+
+// Copies the active page's processing onto every page.
+static void scan_apply_to_all(app *a) {
+    if (a->scan_active >= a->scan_count) return;
+    const jn_image_ops source = a->scan_ops[a->scan_active];
+    for (int i = 0; i < a->scan_count; i++) {
+        if (i != a->scan_active) a->scan_ops[i] = source;
+    }
+}
+
+static void images_step(cui_ctx *ui, app *a) {
+    cui_row(ui, .gap = 8, .width = CUI_FILL) {
+        if (cui_button(ui, "Add image###scan-add", .icon = CUI_ICON_IMAGE)) scan_add_files(a);
+        if (cui_button(ui, "Add folder###scan-add-folder", .icon = CUI_ICON_FOLDER_OPEN)) scan_add_folder(a);
+        cui_spacer(ui);
+        cui_muted(ui, "Drag rows to reorder the pages");
+    }
+    if (a->scan_count == 0) {
+        cui_empty_state(ui, "No images yet", .description = "Add photos or scans of the pages you want in the PDF.",
+                        .icon = CUI_ICON_IMAGE);
+        return;
+    }
+    cui_scroll_begin(ui, &(cui_scroll_opts){.id = "scan-pages", .height = CUI_PX(360)});
+    cui_reorder_begin(ui, "scan-order", a->scan_order, a->scan_count);
+    for (int pos = 0; pos < a->scan_count; pos++) {
+        int index = a->scan_order[pos];
+        if (index < 0 || index >= a->scan_count) continue;
+        cui_reorder_item_begin(ui, pos);
+        cui_row(ui, .gap = 10, .width = CUI_FILL) {
+            char badge[16];
+            snprintf(badge, sizeof badge, "%d", pos + 1);
+            cui_badge(ui, badge, .tone = CUI_TONE_NEUTRAL, .size = CUI_SIZE_SM);
+            cui_text(ui, a->scan_names[index][0] ? a->scan_names[index] : a->scan_paths[index]);
+            cui_spacer(ui);
+            if (cui_icon_button(ui, CUI_ICON_X, .size = CUI_SIZE_SM, .tooltip = "Remove this page")) {
+                for (int i = pos; i < JN_MAX_SCAN - 1; i++) a->scan_order[i] = a->scan_order[i + 1];
+                // Drop the page and shift the indices above it down by one.
+                for (int i = index; i < a->scan_count - 1; i++) {
+                    snprintf(a->scan_paths[i], sizeof a->scan_paths[i], "%s", a->scan_paths[i + 1]);
+                    snprintf(a->scan_names[i], sizeof a->scan_names[i], "%s", a->scan_names[i + 1]);
+                    a->scan_ops[i] = a->scan_ops[i + 1];
+                }
+                a->scan_count--;
+                for (int i = 0; i < JN_MAX_SCAN; i++)
+                    if (a->scan_order[i] > index) a->scan_order[i]--;
+                scan_refresh_order(a);
+                if (a->scan_active >= a->scan_count) a->scan_active = a->scan_count ? a->scan_count - 1 : 0;
+                scan_release_texture(a);
+            }
+        }
+        cui_reorder_item_end(ui);
+    }
+    cui_reorder_end(ui);
+    cui_scroll_end(ui);
+}
+
+static void page_list(cui_ctx *ui, app *a) {
+    cui_column(ui, .gap = 4, .width = CUI_PX(150)) {
+        for (int pos = 0; pos < a->scan_count; pos++) {
+            int index = a->scan_order[pos];
+            if (index < 0 || index >= a->scan_count) continue;
+            char label[64];
+            snprintf(label, sizeof label, "Page %d###scan-page-%d", pos + 1, index);
+            if (cui_nav_item(ui, label, .selected = index == a->scan_active)) {
+                if (a->scan_active != index) {
+                    a->scan_active = index;
+                    scan_release_texture(a);
+                }
+            }
+        }
+    }
+}
+
+static void preview_texture(cui_ctx *ui, app *a) {
+    if (a->scan_active >= a->scan_count) return;
+    if (a->scan_tex && a->scan_tex_page == a->scan_active) return;
+    jn_scan_page page = scan_page(a, a->scan_active);
+    jn_bitmap bitmap = {0};
+    jn_status st = jn_scan_preview(a->lib, &page, 1200, &bitmap);
+    if (st.code != JN_OK) {
+        app_status(a, st.msg);
+        return;
+    }
+    scan_release_texture(a);
+    a->scan_tex = cui_image_create(ui, bitmap.width, bitmap.height, bitmap.pixels);
+    a->scan_tex_w = bitmap.width;
+    a->scan_tex_h = bitmap.height;
+    a->scan_tex_page = a->scan_active;
+}
+
+// The cropper works on the processed page before its crop, so dragging a
+// rectangle maps straight onto the normalized ops fields.
+static void crop_texture(cui_ctx *ui, app *a) {
+    jn_scan_page page = scan_page(a, a->scan_active);
+    page.ops.crop_x0 = page.ops.crop_y0 = page.ops.crop_x1 = page.ops.crop_y1 = 0;
+    jn_bitmap bitmap = {0};
+    jn_status st = jn_scan_preview(a->lib, &page, 1200, &bitmap);
+    if (st.code != JN_OK) {
+        app_status(a, st.msg);
+        return;
+    }
+    scan_release_texture(a);
+    a->scan_tex = cui_image_create(ui, bitmap.width, bitmap.height, bitmap.pixels);
+    a->scan_tex_w = bitmap.width;
+    a->scan_tex_h = bitmap.height;
+    a->scan_tex_page = a->scan_active;
+}
+
+static void process_step(cui_ctx *ui, app *a) {
+    if (a->scan_count == 0) return;
+    if (a->scan_active >= a->scan_count) a->scan_active = 0;
+    if (a->scan_crop_mode) crop_texture(ui, a);
+    else preview_texture(ui, a);
+    cui_row(ui, .gap = 14, .width = CUI_FILL) {
+        page_list(ui, a);
+        cui_column(ui, .gap = 8, .width = CUI_FILL) {
+            if (a->scan_crop_mode && a->scan_tex) {
+                jn_image_ops *ops = &a->scan_ops[a->scan_active];
+                if ((ops->crop_x1 > ops->crop_x0 && ops->crop_y1 > ops->crop_y0)) {
+                    a->scan_crop_rect = (cui_rect){ops->crop_x0 * a->scan_tex_w, ops->crop_y0 * a->scan_tex_h,
+                                                   (ops->crop_x1 - ops->crop_x0) * a->scan_tex_w,
+                                                   (ops->crop_y1 - ops->crop_y0) * a->scan_tex_h};
+                }
+                if (cui_cropper_ex(ui, "scan-crop", a->scan_tex, a->scan_tex_w, a->scan_tex_h,
+                                   &a->scan_crop_rect, &(cui_cropper_opts){.width = CUI_FILL,
+                                                                           .height = CUI_PX(300)})) {
+                    ops->crop_x0 = a->scan_crop_rect.x / (float)a->scan_tex_w;
+                    ops->crop_y0 = a->scan_crop_rect.y / (float)a->scan_tex_h;
+                    ops->crop_x1 = (a->scan_crop_rect.x + a->scan_crop_rect.w) / (float)a->scan_tex_w;
+                    ops->crop_y1 = (a->scan_crop_rect.y + a->scan_crop_rect.h) / (float)a->scan_tex_h;
+                }
+            } else if (a->scan_tex) {
+                cui_image(ui, a->scan_tex, .width = CUI_FILL, .height = CUI_PX(300), .radius = 6);
+            } else {
+                cui_muted(ui, "Preview unavailable for this file.");
+            }
+            cui_muted(ui, a->scan_crop_mode ? "Drag the handles; the rest of the page is removed."
+                                            : "Preview is the processed page as it will sit in the PDF.");
+        }
+        cui_column(ui, .gap = 8, .width = CUI_PX(260)) {
+            cui_label(ui, "Rotation");
+            cui_row(ui, .gap = 6) {
+                if (cui_button(ui, "Left###scan-rot-l", .icon = CUI_ICON_REFRESH_CW, .size = CUI_SIZE_SM))
+                    scan_rotate(a, -90);
+                if (cui_button(ui, "Right###scan-rot-r", .icon = CUI_ICON_REFRESH_CW, .size = CUI_SIZE_SM))
+                    scan_rotate(a, 90);
+                if (cui_button(ui, "180###scan-rot-180", .size = CUI_SIZE_SM)) scan_rotate(a, 180);
+            }
+            jn_image_ops *ops = &a->scan_ops[a->scan_active];
+            bool autocrop = ops->autocrop != 0;
+            if (cui_switch(ui, "Auto-crop the border", &autocrop)) {
+                ops->autocrop = autocrop;
+                scan_release_texture(a);
+            }
+            bool shadow = ops->clear_shadow != 0;
+            if (cui_switch(ui, "Clear shadows", &shadow)) {
+                ops->clear_shadow = shadow;
+                scan_release_texture(a);
+            }
+            bool enhance = ops->enhance != 0;
+            if (cui_switch(ui, "Enhance contrast", &enhance)) {
+                ops->enhance = enhance;
+                scan_release_texture(a);
+            }
+            float strength = ops->strength;
+            if (cui_slider(ui, "Strength", &strength, 0.0f, 1.0f, .step = 0.05f, .show_value = true)) {
+                ops->strength = strength;
+                scan_release_texture(a);
+            }
+            cui_separator(ui);
+            bool crop_mode = a->scan_crop_mode;
+            if (cui_button(ui, crop_mode ? "Done cropping###scan-crop-toggle" : "Crop…###scan-crop-toggle",
+                           .icon = CUI_ICON_PENCIL, .size = CUI_SIZE_SM,
+                           .variant = crop_mode ? CUI_BUTTON_PRIMARY : CUI_BUTTON_SECONDARY)) {
+                a->scan_crop_mode = !a->scan_crop_mode;
+                scan_release_texture(a);
+            }
+            if ((a->scan_ops[a->scan_active].crop_x1 > a->scan_ops[a->scan_active].crop_x0 && a->scan_ops[a->scan_active].crop_y1 > a->scan_ops[a->scan_active].crop_y0)) {
+                if (cui_button(ui, "Reset crop###scan-crop-reset", .size = CUI_SIZE_SM)) {
+                    a->scan_ops[a->scan_active].crop_x0 = a->scan_ops[a->scan_active].crop_y0 = 0;
+                    a->scan_ops[a->scan_active].crop_x1 = a->scan_ops[a->scan_active].crop_y1 = 0;
+                    a->scan_crop_rect = (cui_rect){0};
+                    scan_release_texture(a);
+                }
+            }
+            if (cui_button(ui, "Apply to all pages###scan-all", .icon = CUI_ICON_CHECK_CHECK,
+                           .size = CUI_SIZE_SM))
+                scan_apply_to_all(a);
+        }
+    }
+}
+
+static void pdf_step(cui_ctx *ui, app *a) {
+    cui_row(ui, .gap = 14, .width = CUI_FILL) {
+        page_list(ui, a);
+        cui_column(ui, .gap = 10, .width = CUI_FILL) {
+            preview_texture(ui, a);
+            if (a->scan_tex)
+                cui_image(ui, a->scan_tex, .width = CUI_FILL, .height = CUI_PX(320), .radius = 6);
+            else
+                cui_muted(ui, "Preview unavailable for this file.");
+        }
+        cui_column(ui, .gap = 10, .width = CUI_PX(240)) {
+            int size = a->scan_page_size;
+            if (cui_select(ui, "scan-size", kScanPageLabels, 3, &size, .label = "Page size"))
+                a->scan_page_size = size;
+            if (a->scan_page_size != 2)
+                cui_slider(ui, "Margin (mm)", &a->scan_margin, 0.0f, 40.0f, .step = 1.0f, .show_value = true);
+            cui_muted(ui, a->scan_page_size == 2
+                              ? "Every page takes its image's aspect ratio."
+                              : "Each image is scaled to fit inside the margins.");
+            cui_separator(ui);
+            cui_muted(ui, "Images are embedded losslessly; the text stays sharp at any zoom.");
+        }
+    }
+}
+
+static void organize_step(cui_ctx *ui, app *a) {
+    cui_column(ui, .gap = 10, .width = CUI_FILL) {
+        cui_input(ui, "scan-title", a->scan_title, sizeof a->scan_title, .label = "Title",
+                  .placeholder = "Scanned document", .autofocus = true);
+        const char *const *items = NULL;
+        int count = 0;
+        jn_id *ids = NULL;
+        categories_options(a, &items, &count, &ids, 1, "Uncategorized");
+        int cat_index = index_of_id(ids, count, a->scan_category);
+        if (cui_select(ui, "scan-cat", items, count, &cat_index, .label = "Category"))
+            a->scan_category = ids[cat_index];
+        cui_input(ui, "scan-tags", a->scan_tags, sizeof a->scan_tags, .label = "Tags",
+                  .hint = "Separate tags with commas");
+        cui_separator(ui);
+        cui_textf(ui, "%d page(s), %s", a->scan_count,
+                  a->scan_page_size == 0 ? "A4" : (a->scan_page_size == 1 ? "Letter" : "image sized"));
+        if (a->scan_progress_total > 0) {
+            float value = (float)a->scan_progress_cur / (float)a->scan_progress_total;
+            cui_progress(ui, value, .label = a->scan_progress_msg, .show_value = true);
+        }
+    }
+}
+
+void scan_dialog_draw(cui_ctx *ui, app *a) {
+    if (!a->dlg_scan) return;
+    if (!cui_dialog_begin(ui, "Create a PDF from images", &a->dlg_scan,
+                          &(cui_dialog_opts){.description = "Select, clean up and file the pages.",
+                                             .width = 920, .resizable = true}))
+        return;
+    cui_stepper(ui, kScanSteps, 4, a->scan_step);
+    cui_separator(ui);
+    if (a->scan_running) {
+        float value = a->scan_progress_total > 0
+                          ? (float)a->scan_progress_cur / (float)a->scan_progress_total
+                          : 0.0f;
+        cui_progress(ui, value, .label = a->scan_progress_msg, .show_value = true);
+    } else if (a->scan_step == 0) {
+        images_step(ui, a);
+    } else if (a->scan_step == 1) {
+        process_step(ui, a);
+    } else if (a->scan_step == 2) {
+        pdf_step(ui, a);
+    } else {
+        organize_step(ui, a);
+    }
+
+    cui_dialog_footer_begin(ui);
+    if (cui_button(ui, "Cancel###scan-cancel")) {
+        a->dlg_scan = false;
+        scan_release_texture(a);
+    }
+    if (a->scan_step > 0 && !a->scan_running) {
+        if (cui_button(ui, "Back###scan-back", .icon = CUI_ICON_ARROW_LEFT)) {
+            a->scan_step--;
+            scan_release_texture(a);
+        }
+    }
+    if (a->scan_step < 3) {
+        const char *label = a->scan_step == 2 ? "Next: Organize" : "Next";
+        if (cui_button(ui, label, .variant = CUI_BUTTON_PRIMARY, .icon = CUI_ICON_ARROW_RIGHT,
+                       .disabled = a->scan_count == 0 || a->scan_running)) {
+            a->scan_step++;
+            scan_release_texture(a);
+        }
+    } else {
+        if (cui_button(ui, "Create PDF###scan-create", .variant = CUI_BUTTON_PRIMARY, .icon = CUI_ICON_SAVE,
+                       .loading = a->scan_running, .disabled = a->scan_running || a->scan_count == 0)) {
+            a->scan_running = true;
+            a->scan_progress_cur = 0;
+            a->scan_progress_total = a->scan_count + 1;
+            snprintf(a->scan_progress_msg, sizeof a->scan_progress_msg, "Preparing");
+            jn_scan_page pages[JN_MAX_SCAN];
+            for (int pos = 0; pos < a->scan_count; pos++) pages[pos] = scan_page(a, a->scan_order[pos]);
+            jn_pdf_options options = {0};
+            options.sizing = a->scan_page_size == 2 ? JN_PAGE_IMAGE : JN_PAGE_FIT;
+            options.page_width_mm = a->scan_page_size == 1 ? 215.9f : 210.0f;
+            options.page_height_mm = a->scan_page_size == 1 ? 279.4f : 297.0f;
+            options.margin_mm = a->scan_margin;
+            const char *tags[32];
+            int tag_count = 0;
+            char tag_buf[512];
+            snprintf(tag_buf, sizeof tag_buf, "%s", a->scan_tags);
+            for (char *p = strtok(tag_buf, ","); p && tag_count < 32; p = strtok(NULL, ","))
+                if (*p) tags[tag_count++] = p;
+            jn_status st = jn_scan_to_pdf(a->lib, pages, a->scan_count, &options,
+                                          a->scan_title[0] ? a->scan_title : NULL, a->scan_category, tags,
+                                          tag_count, &a->scan_gen);
+            if (st.code != JN_OK) {
+                a->scan_running = false;
+                app_status(a, st.msg);
+            }
+        }
+    }
+    cui_dialog_footer_end(ui);
+    cui_dialog_end(ui);
+    if (a->scan_running) cui_request_wakeup(ui, 0.1f);
+}
+
+void app_scan_events(app *a, const jn_event *ev) {
+    if (ev->type == JN_EVENT_SCAN_PROGRESS) {
+        a->scan_running = true;
+        a->scan_progress_cur = ev->current;
+        a->scan_progress_total = ev->total;
+        snprintf(a->scan_progress_msg, sizeof a->scan_progress_msg, "%.255s", ev->message);
+        return;
+    }
+    if (ev->type == JN_EVENT_SCAN_DONE) {
+        a->scan_running = false;
+        if (ev->code == 0) {
+            a->dlg_scan = false;
+            app_notify(a, "PDF created", CUI_TONE_SUCCESS);
+            app_refresh_lists(a);
+            app_trigger_search(a);
+            if (ev->document_id) app_refresh_preview(a, ev->document_id);
+        } else {
+            app_notify(a, ev->message[0] ? ev->message : "Could not create the PDF", CUI_TONE_DANGER);
+            app_status(a, ev->message);
+        }
+    }
+}

@@ -1,0 +1,15 @@
+# Build trees
+build/
+build-*/
+cmake-build-*/
+
+# Local libraries created by the CLI or the app
+*.db
+*.db-wal
+*.db-shm
+
+# Editor and OS noise
+.vscode/
+.idea/
+*.swp
+.DS_Store

@@ -1,0 +1,349 @@
+#ifndef JOCASTA_UI_H
+#define JOCASTA_UI_H
+
+#include <stdbool.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#include <cui/cui.h>
+#include <cui/cui_app.h>
+#include <cui/cui_icons.h>
+
+#include "jocasta_api.h"
+
+#define JN_MAX_HITS 200
+#define JN_MAX_TABS 10
+#define JN_PAGE_TEX 8
+#define JN_MAX_CATS 128
+#define JN_MAX_TAGS 256
+#define JN_MAX_RULES 64
+#define JN_FIND_HITS 128
+#define JN_MAX_SCAN 64
+
+typedef struct page_tex {
+    cui_texture tex;
+    int page;
+    int bucket;
+    int rotation;
+    int w, h;
+    float render_scale;
+    uint64_t used;
+} page_tex;
+
+typedef struct doc_tab {
+    jn_id doc_id;
+    char title[256];
+    char mime[128];
+    jn_view *view;
+    int pages;
+    int ready;
+    int failed;
+    char error[256];
+    int page;
+    int rotation;
+    int fit;              /* 0 fit width, 1 fit page, 2 100% */
+    float zoom;
+    float cx, cy;         /* page point at the view center */
+    float pw, ph;
+    int size_known;
+    page_tex texs[JN_PAGE_TEX];
+    int ntex;
+    uint64_t stamp;
+    bool dragging;
+    float last_mx, last_my;
+    bool continuous;
+    char find[128];
+    bool find_done;
+    int find_count;
+    jn_rect hits[JN_FIND_HITS];
+    uint64_t find_gen;
+    cui_rect last_rect;
+    bool info_loaded;
+    char goto_buf[16];
+} doc_tab;
+
+typedef struct thumb_entry {
+    jn_id id;
+    cui_texture tex;
+    int w, h;
+    uint64_t used;
+} thumb_entry;
+
+typedef struct undo_entry {
+    int kind;             /* 1 trash, 2 tags, 3 category */
+    jn_id doc;
+    jn_id prev_cat;
+    char prev_tags[1024];
+    /* kind 1: every document in the batch, so Undo restores the whole set. */
+    jn_id docs[JN_MAX_HITS];
+    int ndocs;
+    bool valid;
+} undo_entry;
+
+typedef struct app {
+    jn_lib *lib;
+    cui_app *window;
+
+    int screen;           /* 0 library, 1 storage */
+    int active_tab;       /* -1 library/storage, else doc tab */
+    doc_tab tabs[JN_MAX_TABS];
+    int ntab;
+
+    bool dark;
+    int view_mode;        /* 0 all, 1 inbox, 2 recent, 3 trash */
+    jn_id cat_filter;
+    jn_id tag_filter;
+    char q[256];
+    char search_text[256];
+    uint64_t gen;
+    jn_hit hits[JN_MAX_HITS];
+    int nhits;
+    int total;
+    bool total_capped;    /* total stopped at the cap; shown as "10000+" */
+    int offset;
+    int limit;
+    bool selected[JN_MAX_HITS];
+    int sel_anchor;       /* row Shift ranges start from, -1 for none */
+    int sort_mode;        /* 0 relevance, 1 added, 2 title, 3 size, 4 date */
+    int grid_mode;        /* 0 list, 1 thumbnails */
+    int cursor;
+    double last_click_at;
+    jn_id last_click_id;
+
+    jn_category cats[JN_MAX_CATS];
+    int ncats;
+    jn_tag tags[JN_MAX_TAGS];
+    int ntags;
+
+    jn_id preview_id;
+    jn_doc preview;
+    bool has_preview;
+    cui_texture preview_tex;
+    int preview_w, preview_h;
+    jn_id preview_tex_id;
+    bool preview_tex_tried;
+
+    bool importing;
+    int imp_cur, imp_total;
+    char imp_msg[512];
+    uint64_t batch;
+
+    bool dlg_edit;
+    jn_id edit_id;
+    char e_title[512];
+    char e_notes[2048];
+    char e_date[32];
+    jn_id e_cat;
+    char e_tags[512];
+    char e_category[256];
+
+    bool dlg_bulk;
+    char bulk_tags[512];
+    jn_id bulk_cat;
+
+    bool dlg_newcat;
+    char newcat_name[256];
+    jn_id newcat_parent;
+
+    bool dlg_settings;
+    bool set_move;
+    int set_thumb;
+    int set_cache;
+    int set_trash;
+    int set_maxmb;
+    int set_workers;
+    char set_files_dir[1024];
+    char lib_root[1024];
+
+    bool dlg_help;
+    bool dlg_rules;
+    bool dlg_integrity;
+    bool dlg_audit;
+    bool dlg_about;
+    bool palette_open;
+    bool focus_search;
+    int rule_selected;
+    char rule_name[256];
+    char rule_pattern[512];
+    char rule_priority[16];
+    int rule_field;
+    int rule_type;
+    jn_id rule_category;
+    jn_id rule_tag;
+    bool rule_enabled;
+
+    jn_rule rules[JN_MAX_RULES];
+    int nrules;
+    jn_rule rule_edit;
+    bool rule_edit_new;
+    jn_id rule_edit_id;
+
+    jn_rule_preview rule_preview;
+    bool rule_preview_ready;
+    bool rule_apply;
+
+    jn_stats stats;
+    bool stats_loaded;
+    jn_integrity integrity;
+    bool integrity_loaded;
+    bool integrity_running;
+
+    jn_audit_entry audit[100];
+    int naudit;
+
+    /* Print dialog */
+    bool dlg_print;
+    jn_print_options print;
+    jn_id print_ids[JN_MAX_HITS];
+    int nprint_ids;
+    jn_printer printers[32];
+    int nprinters;
+    int print_printer;             /* index into printers, -1 for the system default */
+    bool printers_loaded;
+    int print_sheet;
+    int print_sheets;
+    uint64_t print_gen;
+    bool print_pending;
+    bool print_sending;
+    cui_texture print_tex;
+    int print_tex_w, print_tex_h;
+    bool print_dirty;              /* options changed: recompose the preview */
+    char print_paper_items[6][16];
+
+    /* Scan-to-PDF wizard */
+    bool dlg_scan;
+    int scan_step;                 /* 0 images, 1 processing, 2 pdf, 3 organize */
+    int scan_count;
+    char scan_paths[JN_MAX_SCAN][1024];
+    char scan_names[JN_MAX_SCAN][256];   /* shown in the list; the file's basename by default */
+    int scan_order[JN_MAX_SCAN];
+    jn_image_ops scan_ops[JN_MAX_SCAN];
+    int scan_active;               /* page shown in the processing step */
+    int scan_page_size;            /* 0 A4, 1 Letter, 2 image size */
+    float scan_margin;
+    char scan_title[512];
+    jn_id scan_category;
+    char scan_tags[512];
+    bool scan_apply_all;
+    bool scan_running;
+    uint64_t scan_gen;
+    int scan_progress_cur, scan_progress_total;
+    char scan_progress_msg[256];
+    cui_texture scan_tex;
+    int scan_tex_w, scan_tex_h;
+    int scan_tex_page;
+    bool scan_crop_mode;           /* the cropper is open for the active page */
+    cui_rect scan_crop_rect;       /* cropper rect in preview pixels */
+
+    char toast[256];
+    int toast_tone;
+    int toast_handle;
+    char toast_action[64];
+    bool toast_pending;
+    undo_entry undo;
+
+    char status[512];
+    char status_right[256];
+    double status_at;
+
+    int find_page;
+    bool find_active;
+
+    float split_ratio;
+    bool show_sidebar;
+    bool show_preview;
+    int page_strip_start;
+    bool drop_target;
+    char last_path[1024];
+
+    uint64_t thumb_stamp;
+    int thumb_version;
+    int sort_pending;
+    int pending_jobs_hint;
+    thumb_entry thumbs[48];
+    int nthumbs;
+    uint64_t thumb_tick;
+    cui_texture doomed[128];
+    int ndoomed;
+} app;
+
+/* state.c ------------------------------------------------------------------ */
+void app_init(app *a, jn_lib *lib, cui_app *window);
+void app_free(app *a);
+void app_refresh_lists(app *a);
+void app_refresh_preview(app *a, jn_id id);
+void app_trigger_search(app *a);
+void app_apply_results(app *a, jn_result_page *page);
+void app_notify(app *a, const char *text, int tone);
+void app_status(app *a, const char *text);
+int app_selected_count(app *a);
+/* Click one item: plain replaces, Ctrl/Super toggles, Shift extends from the anchor. */
+void app_select_click(app *a, int index, int mods);
+void app_select_all(app *a, bool value);
+const char *app_query_with_filters(app *a, char *buf, size_t cap);
+const char *sort_name(int mode);
+void app_open_settings(app *a);
+void app_switch_library(app *a, const char *root);
+void app_open_doc(app *a, jn_id id);
+void app_close_tab(app *a, int index);
+void app_drain_textures(cui_ctx *ui, app *a);
+cui_texture app_thumb_texture(cui_ctx *ui, app *a, jn_id id, int box, int *out_w, int *out_h);
+void app_undo(app *a);
+void app_push_undo(app *a, int kind, jn_id doc, jn_id prev_cat, const char *prev_tags);
+/* Kind 1 for a whole selection: Undo restores every document in it. */
+void app_push_undo_many(app *a, const jn_id *docs, int count);
+void app_set_theme(app *a, bool dark);
+void app_load_rules(app *a);
+void app_reload_audit(app *a);
+void app_reload_storage(app *a);
+const char *format_size(int64_t bytes, char *buf, size_t cap);
+const char *format_date(const char *iso, char *buf, size_t cap);
+const char *file_icon(const char *mime);
+const char *file_kind(const char *mime);
+jn_id app_preview_doc_id(app *a);
+
+/* screen_library.c --------------------------------------------------------- */
+void library_draw(cui_ctx *ui, app *a);
+
+/* screen_viewer.c ---------------------------------------------------------- */
+void viewer_draw(cui_ctx *ui, app *a, doc_tab *tab);
+void viewer_poll(doc_tab *tab, app *a);
+
+/* screen_storage.c --------------------------------------------------------- */
+void storage_draw(cui_ctx *ui, app *a);
+
+/* dialogs.c ---------------------------------------------------------------- */
+void dialogs_draw(cui_ctx *ui, app *a);
+void dialog_open_edit(app *a, jn_id id);
+void dialog_open_bulk(app *a);
+void dialog_open_rules(app *a);
+void dialog_open_integrity(app *a);
+void dialog_show_audit(app *a);
+void dialog_open_print(app *a);
+/* Opens the print dialog for the selection, else `focus` (0 = previewed document). */
+void dialog_open_print_doc(app *a, jn_id focus);
+void print_dialog_draw(cui_ctx *ui, app *a);
+void app_print_events(app *a, const jn_event *ev);
+
+/* dialog_scan.c ------------------------------------------------------------ */
+void dialog_open_scan(app *a);
+/* Opens the wizard with the given documents already loaded (images only). */
+void dialog_open_scan_docs(app *a, const jn_id *ids, int count);
+void scan_dialog_draw(cui_ctx *ui, app *a);
+void app_scan_events(app *a, const jn_event *ev);
+void commands_draw(cui_ctx *ui, app *a);
+/* Shared by the dialogs: category labels and id lookup. */
+void categories_options(app *a, const char *const **items, int *count, jn_id **ids, int include_none,
+                        const char *none_label);
+int index_of_id(const jn_id *ids, int count, jn_id id);
+
+/* canvas_viewer.c ---------------------------------------------------------- */
+void viewer_canvas_single(cui_ctx *ui, app *a, doc_tab *tab);
+void viewer_canvas_continuous(cui_ctx *ui, app *a, doc_tab *tab);
+void viewer_ensure_texture(cui_ctx *ui, app *a, doc_tab *tab, int page, float render_scale);
+page_tex *viewer_find_texture(doc_tab *tab, int page, int bucket, int rotation);
+void viewer_drop_textures(cui_ctx *ui, doc_tab *tab);
+
+#endif /* JOCASTA_UI_H */

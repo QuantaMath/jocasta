@@ -1,0 +1,365 @@
+#include "ui.h"
+
+#include <pwd.h>
+#include <time.h>
+#include <unistd.h>
+
+static void import_via_dialog(app *a) {
+    char path[1024];
+    if (!cui_app_file_dialog(a->window, &(cui_file_dialog_opts){
+            .kind = CUI_FILE_OPEN, .title = "Import documents"}, path, sizeof path))
+        return;
+    const char *paths[] = {path};
+    uint64_t batch = 0;
+    jn_status st = jn_import_paths(a->lib, paths, 1, 0, &batch);
+    if (st.code == JN_OK) {
+        a->batch = batch;
+        a->importing = true;
+        a->imp_cur = 0;
+        a->imp_total = 1;
+        snprintf(a->imp_msg, sizeof a->imp_msg, "%s", path);
+        app_status(a, "Import queued");
+    } else {
+        app_status(a, st.msg);
+    }
+}
+
+static void handle_events(app *a) {
+    jn_event events[48];
+    int count = 0;
+    if (jn_poll_events(a->lib, events, 48, &count).code != JN_OK) return;
+    for (int i = 0; i < count; i++) {
+        jn_event *ev = &events[i];
+        switch (ev->type) {
+            case JN_EVENT_INGEST_PROGRESS:
+                a->importing = true;
+                a->imp_cur = ev->current;
+                a->imp_total = ev->total;
+                snprintf(a->imp_msg, sizeof a->imp_msg, "%s", ev->message);
+                if (ev->code == 1) app_status(a, ev->message);
+                break;
+            case JN_EVENT_INGEST_DONE:
+                a->importing = false;
+                app_notify(a, ev->message[0] ? ev->message : "Import finished",
+                           ev->code == 1 ? CUI_TONE_WARNING : CUI_TONE_SUCCESS);
+                app_refresh_lists(a);
+                app_trigger_search(a);
+                a->stats_loaded = false;
+                break;
+            case JN_EVENT_SEARCH_DONE: {
+                if (ev->generation != a->gen) break;
+                jn_result_page *page = NULL;
+                int code = jn_search_page(a->lib, a->gen, &page).code;
+                if (code == JN_OK && page) {
+                    app_apply_results(a, page);
+                    jn_result_free(page);
+                }
+                break;
+            }
+            case JN_EVENT_STATS_READY:
+                if (jn_get_stats(a->lib, &a->stats).code == JN_OK) a->stats_loaded = true;
+                break;
+            case JN_EVENT_INTEGRITY_DONE:
+                if (jn_get_integrity(a->lib, &a->integrity).code == JN_OK) {
+                    a->integrity_loaded = true;
+                    a->dlg_integrity = true;
+                }
+                break;
+            case JN_EVENT_RULES_DONE: {
+                jn_rule_preview preview;
+                if (jn_get_rule_preview(a->lib, &preview).code == JN_OK) {
+                    a->rule_preview = preview;
+                    a->rule_preview_ready = preview.done;
+                }
+                if (a->rule_apply) {
+                    a->rule_apply = false;
+                    app_refresh_lists(a);
+                    app_trigger_search(a);
+                    app_notify(a, "Rules applied", CUI_TONE_SUCCESS);
+                }
+                break;
+            }
+            case JN_EVENT_BACKUP_DONE:
+                app_notify(a, ev->code == 0 ? "Backup written" : "Backup failed",
+                           ev->code == 0 ? CUI_TONE_SUCCESS : CUI_TONE_DANGER);
+                if (ev->code != 0) app_status(a, ev->message);
+                break;
+            case JN_EVENT_THUMB_READY:
+                break;
+            case JN_EVENT_INDEX_DONE:
+                if (!a->importing) app_trigger_search(a);
+                break;
+            case JN_EVENT_JOB_ERROR:
+                app_status(a, ev->message);
+                break;
+            case JN_EVENT_PRINT_PROGRESS:
+            case JN_EVENT_PRINT_DONE:
+                app_print_events(a, ev);
+                break;
+            case JN_EVENT_SCAN_PROGRESS:
+            case JN_EVENT_SCAN_DONE:
+                app_scan_events(a, ev);
+                break;
+            default:
+                break;
+        }
+    }
+}
+
+static void handle_shortcuts(cui_ctx *ui, app *a) {
+    bool typing = cui_wants_keyboard(ui);
+    if (cui_shortcut(ui, CUI_MOD_PRIMARY, CUI_KEY_K)) a->palette_open = true;
+    if (cui_shortcut(ui, CUI_MOD_PRIMARY, CUI_KEY_O)) import_via_dialog(a);
+    if (cui_shortcut(ui, CUI_MOD_PRIMARY, CUI_KEY_F)) {
+        a->focus_search = true;
+        a->screen = 0;
+        a->active_tab = -1;
+    }
+    if (cui_shortcut(ui, CUI_MOD_PRIMARY, CUI_KEY_COMMA)) app_open_settings(a);
+    if (cui_shortcut(ui, CUI_MOD_PRIMARY, CUI_KEY_P) && !a->palette_open) dialog_open_print(a);
+    if (cui_shortcut(ui, CUI_MOD_PRIMARY | CUI_MOD_SHIFT, CUI_KEY_P) && !a->palette_open) dialog_open_scan(a);
+    if (cui_shortcut(ui, 0, CUI_KEY_F1)) a->dlg_help = true;
+    if (cui_shortcut(ui, CUI_MOD_PRIMARY | CUI_MOD_SHIFT, CUI_KEY_D)) app_set_theme(a, !a->dark);
+    if (cui_shortcut(ui, CUI_MOD_PRIMARY, CUI_KEY_G)) a->grid_mode = !a->grid_mode;
+
+    if (a->active_tab >= 0) {
+        doc_tab *t = &a->tabs[a->active_tab];
+        if (!typing) {
+            if (cui_key_pressed(ui, CUI_KEY_PAGE_DOWN)) {
+                if (t->page + 1 < t->pages) {
+                    t->page++;
+                    t->find_count = 0;
+                    snprintf(t->goto_buf, sizeof t->goto_buf, "%d", t->page + 1);
+                }
+            }
+            if (cui_key_pressed(ui, CUI_KEY_PAGE_UP) && t->page > 0) {
+                t->page--;
+                t->find_count = 0;
+                snprintf(t->goto_buf, sizeof t->goto_buf, "%d", t->page + 1);
+            }
+            if (cui_key_pressed(ui, CUI_KEY_ESCAPE) && !a->dlg_edit && !a->dlg_bulk && !a->dlg_rules &&
+                !a->dlg_integrity && !a->dlg_help && !a->dlg_settings && !a->dlg_print && !a->dlg_scan && !a->palette_open)
+                a->active_tab = -1;
+        }
+        return;
+    }
+
+    if (!typing) {
+        if (cui_shortcut(ui, CUI_MOD_PRIMARY, CUI_KEY_A) && a->screen == 0) app_select_all(a, true);
+        if (cui_key_pressed(ui, CUI_KEY_ENTER) && a->preview_id) app_open_doc(a, a->preview_id);
+        if (cui_key_pressed(ui, CUI_KEY_DELETE)) {
+            jn_id trashed_ids[JN_MAX_HITS];
+            int trashed = 0;
+            for (int i = 0; i < a->nhits; i++) {
+                if (!a->selected[i]) continue;
+                if (jn_trash_doc(a->lib, a->hits[i].id).code == JN_OK)
+                    trashed_ids[trashed++] = a->hits[i].id;
+            }
+            if (trashed) {
+                app_push_undo_many(a, trashed_ids, trashed);
+                char msg[128];
+                snprintf(msg, sizeof msg, "%d document(s) moved to trash", trashed);
+                app_notify(a, msg, CUI_TONE_NEUTRAL);
+                snprintf(a->toast_action, sizeof a->toast_action, "Undo");
+                app_trigger_search(a);
+                app_refresh_lists(a);
+            }
+        }
+    }
+}
+
+static void top_bar(cui_ctx *ui, app *a) {
+    cui_row(ui, .width = CUI_FILL, .pad_x = 12, .pad_y = 8, .gap = 8, .bg = CUI_COLOR_SURFACE) {
+        cui_row(ui, .gap = 6) {
+            cui_icon(ui, CUI_ICON_LAYERS, 20, CUI_COLOR_ACCENT);
+            cui_text(ui, "Jocasta", .font = CUI_FONT_MEDIUM, .size = 16, .nowrap = true);
+        }
+        if (cui_button(ui, "Library###top-library", .size = CUI_SIZE_SM, .selected = a->active_tab < 0 && a->screen == 0,
+                       .variant = CUI_BUTTON_GHOST)) {
+            a->active_tab = -1;
+            a->screen = 0;
+        }
+        if (cui_button(ui, "Storage", .size = CUI_SIZE_SM, .selected = a->active_tab < 0 && a->screen == 1,
+                       .variant = CUI_BUTTON_GHOST)) {
+            a->active_tab = -1;
+            a->screen = 1;
+            app_reload_storage(a);
+        }
+        for (int i = 0; i < a->ntab; i++) {
+            cui_push_id_int(ui, i + 100);
+            char label[280];
+            snprintf(label, sizeof label, "%.22s", a->tabs[i].title);
+            if (cui_button(ui, label, .size = CUI_SIZE_SM, .selected = a->active_tab == i,
+                           .variant = CUI_BUTTON_GHOST)) {
+                a->active_tab = i;
+                a->screen = 0;
+            }
+            cui_pop_id(ui);
+        }
+        cui_spacer(ui);
+        if (cui_button(ui, "Command", .icon = CUI_ICON_COMMAND, .size = CUI_SIZE_SM,
+                       .variant = CUI_BUTTON_GHOST, .tooltip = "Command palette", .shortcut = "Ctrl K"))
+            a->palette_open = true;
+        if (cui_icon_button(ui, a->dark ? CUI_ICON_SUN : CUI_ICON_MOON, .size = CUI_SIZE_SM,
+                            .tooltip = a->dark ? "Switch to light theme" : "Switch to dark theme"))
+            app_set_theme(a, !a->dark);
+    }
+    cui_separator(ui);
+}
+
+static void status_bar(cui_ctx *ui, app *a) {
+    cui_row(ui, .width = CUI_FILL, .pad_x = 14, .pad_y = 6, .gap = 10, .bg = CUI_COLOR_SURFACE_MUTED) {
+        if (a->importing) {
+            char msg[600];
+            snprintf(msg, sizeof msg, "Importing %d/%d · %s", a->imp_cur, a->imp_total, a->imp_msg);
+            cui_secondary(ui, msg);
+        } else if (a->status[0]) {
+            cui_secondary(ui, a->status);
+        }
+        cui_spacer(ui);
+        if (a->pending_jobs_hint > 0) cui_badge(ui, "Working", .tone = CUI_TONE_INFO);
+        cui_textf(ui, "%d%s document%s", a->total, a->total_capped ? "+" : "",
+                  a->total == 1 && !a->total_capped ? "" : "s");
+        if (a->ntab > 0) cui_textf(ui, "· %d tab%s", a->ntab, a->ntab == 1 ? "" : "s");
+        cui_muted(ui, "Ctrl K");
+    }
+}
+
+static void drain_global_drops(cui_ctx *ui, app *a) {
+    int n = cui_dropped_file_count(ui);
+    if (n <= 0) return;
+    if (n > 64) n = 64;
+    const char *paths[64];
+    for (int i = 0; i < n; i++) paths[i] = cui_dropped_file(ui, i);
+    uint64_t batch = 0;
+    if (jn_import_paths(a->lib, paths, n, 0, &batch).code == JN_OK) {
+        a->batch = batch;
+        a->importing = true;
+        a->imp_cur = 0;
+        a->imp_total = n;
+        snprintf(a->imp_msg, sizeof a->imp_msg, "%d dropped file(s)", n);
+    }
+}
+
+int main(int argc, char **argv) {
+    const char *root = argc > 1 ? argv[1] : getenv("JOCASTA_LIBRARY");
+    char default_root[1024];
+    if (!root || !root[0]) {
+        const char *home = getenv("HOME");
+        if (!home) {
+            struct passwd *pw = getpwuid(getuid());
+            home = pw ? pw->pw_dir : ".";
+        }
+        snprintf(default_root, sizeof default_root, "%s/Jocasta", home);
+        root = default_root;
+    }
+    jn_lib *lib = NULL;
+    jn_status st = jn_open(root, &lib);
+    if (st.code != JN_OK) {
+        fprintf(stderr, "Jocasta cannot open %s: %s\n", root, st.msg);
+        return 1;
+    }
+    cui_app *window = cui_app_create(&(cui_app_desc){
+        .title = "Jocasta", .width = 1360, .height = 860, .min_width = 1000, .min_height = 640,
+        .app_id = "org.jocasta.Library", .follow_system_theme = false});
+    if (!window) {
+        jn_close(lib);
+        return 1;
+    }
+    static app state;
+    app_init(&state, lib, window);
+    const char *demo = getenv("JOCASTA_DEMO");
+    if (demo && strcmp(demo, "storage") == 0) {
+        state.screen = 1;
+        state.active_tab = -1;
+        app_reload_storage(&state);
+    } else if (demo && strcmp(demo, "palette") == 0) {
+        state.palette_open = true;
+    } else if (demo && strcmp(demo, "rules") == 0) {
+        dialog_open_rules(&state);
+    } else if (demo && strcmp(demo, "integrity") == 0) {
+        jn_start_integrity(lib, 0);
+        state.integrity_loaded = false;
+        state.dlg_integrity = true;
+    } else if (demo && strcmp(demo, "settings") == 0) {
+        app_open_settings(&state);
+    } else if (demo && strcmp(demo, "audit") == 0) {
+        dialog_show_audit(&state);
+    } else if (demo && strcmp(demo, "grid") == 0) {
+        state.grid_mode = 1;
+    } else if (demo && strcmp(demo, "scan") == 0) {
+        // JOCASTA_DEMO_IMAGES=a.png,b.png presets the wizard for screenshots.
+        dialog_open_scan(&state);
+        const char *images = getenv("JOCASTA_DEMO_IMAGES");
+        if (images) {
+            char buf[4096];
+            snprintf(buf, sizeof buf, "%s", images);
+            for (char *p = strtok(buf, ","); p && state.scan_count < JN_MAX_SCAN; p = strtok(NULL, ",")) {
+                snprintf(state.scan_paths[state.scan_count], sizeof state.scan_paths[0], "%s", p);
+                state.scan_ops[state.scan_count] = (jn_image_ops){.strength = 0.6f};
+                state.scan_count++;
+            }
+        }
+    } else if (demo && strcmp(demo, "print") == 0) {
+        // Opens once the first results arrive: JOCASTA_DEMO=print.
+    } else if (demo && (strcmp(demo, "search") == 0 || strcmp(demo, "viewer") == 0)) {
+        const char *q = getenv("JOCASTA_DEMO_QUERY");
+        if (q) {
+            snprintf(state.search_text, sizeof state.search_text, "%s", q);
+            snprintf(state.q, sizeof state.q, "%s", q);
+            app_trigger_search(&state);
+        }
+    }
+    while (cui_app_frame(window)) {
+        cui_ctx *ui = cui_app_ui(window);
+        app_drain_textures(ui, &state);
+        handle_events(&state);
+        if (demo && strcmp(demo, "viewer") == 0 && state.active_tab < 0 && state.nhits > 0)
+            app_open_doc(&state, state.hits[0].id);
+        if (demo && strcmp(demo, "print") == 0 && !state.dlg_print && state.nhits > 0) {
+            static bool print_demo_opened = false;
+            if (!print_demo_opened) {
+                print_demo_opened = true;
+                dialog_open_print_doc(&state, state.hits[0].id);
+            }
+        }
+        handle_shortcuts(ui, &state);
+        state.pending_jobs_hint = jn_pending_jobs(lib);
+
+        cui_column(ui, .width = CUI_FILL, .height = CUI_FILL, .gap = 0) {
+            top_bar(ui, &state);
+            if (state.active_tab >= 0 && state.active_tab < state.ntab) {
+                viewer_draw(ui, &state, &state.tabs[state.active_tab]);
+            } else if (state.screen == 1) {
+                storage_draw(ui, &state);
+            } else {
+                library_draw(ui, &state);
+            }
+            status_bar(ui, &state);
+        }
+
+        if (state.toast_pending) {
+            state.toast_handle = cui_toast(ui, state.toast,
+                                           .tone = (cui_tone)state.toast_tone,
+                                           .action = state.toast_action[0] ? state.toast_action : NULL,
+                                           .show_timer = state.toast_action[0] != 0);
+            state.toast_pending = false;
+            state.toast_action[0] = '\0';
+        }
+        if (state.toast_handle >= 0 && cui_toast_action_clicked(ui, state.toast_handle)) {
+            app_undo(&state);
+            state.toast_handle = -1;
+        }
+
+        dialogs_draw(ui, &state);
+        commands_draw(ui, &state);
+        drain_global_drops(ui, &state);
+
+        if (state.importing || state.pending_jobs_hint > 0 || state.ntab > 0)
+            cui_request_wakeup(ui, 0.05f);
+    }
+    app_free(&state);
+    jn_close(lib);
+    cui_app_destroy(window);
+    return 0;
+}

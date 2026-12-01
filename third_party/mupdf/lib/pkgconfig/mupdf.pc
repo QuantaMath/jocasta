@@ -1,0 +1,10 @@
+refix=/usr
+exec_prefix=${prefix}
+libdir=${exec_prefix}/lib/x86_64-linux-gnu
+includedir=${prefix}/include
+
+Name: mupdf
+Description: Library for rendering PDF documents
+Version: 1.24.10
+Libs: -L${libdir} -lmupdf
+Cflags: -I${includedir}

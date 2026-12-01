@@ -1,0 +1,892 @@
+#include "jocasta_api.h"
+
+#include <algorithm>
+#include <cstring>
+#include <filesystem>
+#include <memory>
+#include <string>
+#include <vector>
+
+#include "app/library.h"
+#include "imaging/load.h"
+#include "imaging/process.h"
+#include "db/repo.h"
+
+using jocasta::Document;
+using jocasta::Error;
+using jocasta::Library;
+using jocasta::Status;
+
+struct jn_lib {
+    Library lib;
+    char error[256] = {0};
+    char path[1024] = {0};
+    char files_path[1024] = {0};
+    // Keeps the last preview bitmap alive while the caller reads it.
+    std::shared_ptr<const jocasta::Bitmap> preview;
+};
+
+struct jn_view {
+    jn_lib* owner = nullptr;
+    std::shared_ptr<jocasta::ViewHandle> handle;
+    std::shared_ptr<const jocasta::Bitmap> last;
+};
+
+struct jn_result_page {
+    std::vector<jn_hit> hits;
+    int total = 0;
+    bool total_capped = false;
+};
+
+namespace {
+
+int code_for(Error e) {
+    switch (e) {
+        case Error::ok: return JN_OK;
+        case Error::invalid_argument: return JN_ERR_INVALID;
+        case Error::not_found: return JN_ERR_NOT_FOUND;
+        case Error::already_exists: return JN_ERR_EXISTS;
+        case Error::io: return JN_ERR_IO;
+        case Error::database: return JN_ERR_DATABASE;
+        case Error::unsupported: return JN_ERR_UNSUPPORTED;
+        case Error::limit_exceeded: return JN_ERR_LIMIT;
+        case Error::cancelled: return JN_ERR_CANCELLED;
+        case Error::conflict: return JN_ERR_CONFLICT;
+        case Error::internal: return JN_ERR_INTERNAL;
+    }
+    return JN_ERR_INTERNAL;
+}
+
+jn_status make_status(const Status& st) {
+    jn_status out{};
+    out.code = code_for(st.code);
+    std::strncpy(out.msg, st.message.c_str(), sizeof(out.msg) - 1);
+    return out;
+}
+
+jn_status ok_status() {
+    jn_status out{};
+    out.code = JN_OK;
+    return out;
+}
+
+jn_status pending_status() {
+    jn_status out{};
+    out.code = JN_PENDING;
+    return out;
+}
+
+void copy_str(char* dst, size_t cap, std::string_view src) {
+    if (!dst || cap == 0) return;
+    size_t n = std::min(cap - 1, src.size());
+    std::memcpy(dst, src.data(), n);
+    dst[n] = '\0';
+}
+
+std::string join_tags(const std::vector<std::string>& tags) {
+    std::string out;
+    for (size_t i = 0; i < tags.size(); i++) {
+        if (i) out += ", ";
+        out += tags[i];
+    }
+    return out;
+}
+
+}  // namespace
+
+extern "C" {
+
+const char* jn_version(void) {
+#ifdef JOCASTA_VERSION
+    return JOCASTA_VERSION;
+#else
+    return "0.1.0";
+#endif
+}
+
+jn_status jn_open(const char* root, jn_lib** out) {
+    if (!root || !out) return make_status(Status::error(Error::invalid_argument, "root and out are required"));
+    auto lib = std::make_unique<jn_lib>();
+    auto st = lib->lib.open(root);
+    if (!st) return make_status(st);
+    *out = lib.release();
+    return ok_status();
+}
+
+void jn_close(jn_lib* lib) { delete lib; }
+
+namespace {
+
+jocasta::PrintOptions to_options(const jn_print_options& in) {
+    jocasta::PrintOptions out;
+    out.printer = in.printer;
+    out.copies = in.copies > 0 ? in.copies : 1;
+    out.sheet_range = in.sheet_range;
+    switch (in.paper) {
+        case JN_PAPER_A3: out.paper = jocasta::paper_from_kind(jocasta::PaperKind::a3); break;
+        case JN_PAPER_A5: out.paper = jocasta::paper_from_kind(jocasta::PaperKind::a5); break;
+        case JN_PAPER_LETTER: out.paper = jocasta::paper_from_kind(jocasta::PaperKind::letter); break;
+        case JN_PAPER_LEGAL: out.paper = jocasta::paper_from_kind(jocasta::PaperKind::legal); break;
+        case JN_PAPER_CUSTOM:
+            out.paper.kind = jocasta::PaperKind::custom;
+            out.paper.width_mm = in.paper_width_mm > 0 ? in.paper_width_mm : 210.0f;
+            out.paper.height_mm = in.paper_height_mm > 0 ? in.paper_height_mm : 297.0f;
+            break;
+        default: out.paper = jocasta::paper_from_kind(jocasta::PaperKind::a4); break;
+    }
+    out.landscape = in.landscape != 0;
+    switch (in.fit) {
+        case JN_FIT_FILL: out.fit = jocasta::FitMode::fill; break;
+        case JN_FIT_ACTUAL: out.fit = jocasta::FitMode::actual; break;
+        case JN_FIT_SCALE: out.fit = jocasta::FitMode::custom; break;
+        default: out.fit = jocasta::FitMode::fit; break;
+    }
+    out.scale_percent = in.scale_percent > 0 ? in.scale_percent : 100;
+    out.margins.left_mm = in.margin_left_mm;
+    out.margins.top_mm = in.margin_top_mm;
+    out.margins.right_mm = in.margin_right_mm;
+    out.margins.bottom_mm = in.margin_bottom_mm;
+    out.grayscale = in.grayscale != 0;
+    switch (in.duplex) {
+        case JN_DUPLEX_LONG_EDGE: out.duplex = jocasta::DuplexMode::long_edge; break;
+        case JN_DUPLEX_SHORT_EDGE: out.duplex = jocasta::DuplexMode::short_edge; break;
+        default: out.duplex = jocasta::DuplexMode::simplex; break;
+    }
+    out.pages_per_sheet = in.pages_per_sheet > 0 ? in.pages_per_sheet : 1;
+    out.page_numbers = in.page_numbers != 0;
+    out.header = in.header;
+    out.footer = in.footer;
+    out.header_rule = in.header_rule != 0;
+    out.title = in.title;
+    return out;
+}
+
+}  // namespace
+
+void jn_print_defaults(jn_print_options* out) {
+    if (!out) return;
+    std::memset(out, 0, sizeof *out);
+    out->paper = JN_PAPER_A4;
+    out->paper_width_mm = 210.0f;
+    out->paper_height_mm = 297.0f;
+    out->copies = 1;
+    out->fit = JN_FIT_PAGE;
+    out->scale_percent = 100;
+    out->margin_left_mm = out->margin_top_mm = out->margin_right_mm = out->margin_bottom_mm = 10.0f;
+    out->pages_per_sheet = 1;
+    out->duplex = JN_DUPLEX_SIMPLEX;
+    out->header_rule = 1;
+}
+
+jn_status jn_printers(jn_lib* lib, jn_printer* out, int cap, int* count) {
+    if (!lib || !count || (cap > 0 && !out))
+        return make_status(Status::error(Error::invalid_argument, "bad printer request"));
+    *count = 0;
+    auto printers = lib->lib.printers();
+    if (!printers) return make_status(printers.status());
+    int n = 0;
+    for (const auto& p : *printers) {
+        if (n >= cap) break;
+        jn_printer& dst = out[n++];
+        std::memset(&dst, 0, sizeof dst);
+        std::strncpy(dst.name, p.name.c_str(), sizeof dst.name - 1);
+        std::strncpy(dst.state, p.state_text.c_str(), sizeof dst.state - 1);
+        std::strncpy(dst.location, p.location.c_str(), sizeof dst.location - 1);
+        dst.accepting = p.accepting ? 1 : 0;
+        dst.is_default = p.default_printer ? 1 : 0;
+    }
+    *count = n;
+    return ok_status();
+}
+
+jn_status jn_print_preview(jn_lib* lib, const jn_id* documents, int count, const jn_print_options* options,
+                           int sheet, int dpi, uint64_t* generation) {
+    if (!lib || !documents || count <= 0 || !options || !generation)
+        return make_status(Status::error(Error::invalid_argument, "bad print preview request"));
+    std::vector<int64_t> ids(documents, documents + count);
+    uint64_t gen = lib->lib.print_preview(ids, to_options(*options), sheet, dpi > 0 ? dpi : 96);
+    if (!gen) return make_status(Status::error(Error::conflict, "the library is not open"));
+    *generation = gen;
+    return pending_status();
+}
+
+jn_status jn_print_preview_page(jn_lib* lib, uint64_t generation, jn_bitmap* out) {
+    if (!lib || !out) return make_status(Status::error(Error::invalid_argument, "no preview request"));
+    std::shared_ptr<const jocasta::Bitmap> bitmap;
+    if (!lib->lib.print_preview_result(generation, bitmap)) return pending_status();
+    lib->preview = bitmap;
+    out->pixels = bitmap->pixels.data();
+    out->width = bitmap->width;
+    out->height = bitmap->height;
+    out->stride = bitmap->stride;
+    return ok_status();
+}
+
+jn_status jn_print_start(jn_lib* lib, const jn_id* documents, int count, const jn_print_options* options,
+                         uint64_t* generation) {
+    if (!lib || !documents || count <= 0 || !options || !generation)
+        return make_status(Status::error(Error::invalid_argument, "bad print request"));
+    std::vector<int64_t> ids(documents, documents + count);
+    uint64_t gen = lib->lib.print_start(ids, to_options(*options));
+    if (!gen) return make_status(Status::error(Error::conflict, "the library is not open"));
+    *generation = gen;
+    return ok_status();
+}
+
+jn_status jn_print_export(jn_lib* lib, const jn_id* documents, int count, const jn_print_options* options,
+                          const char* path) {
+    if (!lib || !documents || count <= 0 || !options || !path || !path[0])
+        return make_status(Status::error(Error::invalid_argument, "bad export request"));
+    std::vector<int64_t> ids(documents, documents + count);
+    return make_status(lib->lib.print_export(ids, to_options(*options), path));
+}
+
+jn_status jn_scan_to_pdf(jn_lib* lib, const jn_scan_page* pages, int count, const jn_pdf_options* options,
+                         const char* title, jn_id category_id, const char* const* tags, int tag_count,
+                         uint64_t* generation) {
+    if (!lib || !pages || count <= 0 || !generation)
+        return make_status(Status::error(Error::invalid_argument, "bad scan request"));
+    Library::ScanRequest request;
+    request.pages.reserve(static_cast<size_t>(count));
+    for (int i = 0; i < count; i++) {
+        if (!pages[i].path[0])
+            return make_status(Status::error(Error::invalid_argument, "a page has no image path"));
+        Library::ScanPage page;
+        page.path = pages[i].path;
+        const jn_image_ops& in = pages[i].ops;
+        page.ops.rotation = in.rotation;
+        page.ops.autocrop = in.autocrop != 0;
+        page.ops.enhance = in.enhance != 0;
+        page.ops.clear_shadow = in.clear_shadow != 0;
+        page.ops.strength = in.strength > 0 ? in.strength : 0.6f;
+        page.ops.crop_x0 = in.crop_x0;
+        page.ops.crop_y0 = in.crop_y0;
+        page.ops.crop_x1 = in.crop_x1;
+        page.ops.crop_y1 = in.crop_y1;
+        request.pages.push_back(std::move(page));
+    }
+    if (options) {
+        request.build.sizing = options->sizing == JN_PAGE_IMAGE ? jocasta::PageSizing::image_size
+                                                               : jocasta::PageSizing::fit_page;
+        request.build.page_width_mm = options->page_width_mm > 0 ? options->page_width_mm : 210.0f;
+        request.build.page_height_mm = options->page_height_mm > 0 ? options->page_height_mm : 297.0f;
+        request.build.margin_mm = options->margin_mm > 0 ? options->margin_mm : 10.0f;
+    }
+    if (title) request.title = title;
+    request.category_id = category_id;
+    for (int i = 0; i < tag_count; i++)
+        if (tags && tags[i] && tags[i][0]) request.tags.emplace_back(tags[i]);
+    uint64_t gen = lib->lib.scan_to_pdf(std::move(request));
+    if (!gen) return make_status(Status::error(Error::conflict, "the library is not open"));
+    *generation = gen;
+    return ok_status();
+}
+
+jn_status jn_scan_preview(jn_lib* lib, const jn_scan_page* page, int max_side, jn_bitmap* out) {
+    if (!lib || !page || !page->path[0] || !out)
+        return make_status(Status::error(Error::invalid_argument, "bad preview request"));
+    auto bitmap = jocasta::load_image_rgba(page->path, lib->lib.config().limits.max_image_megapixels);
+    if (!bitmap) return make_status(bitmap.status());
+    jocasta::ImageOps ops;
+    ops.rotation = page->ops.rotation;
+    ops.autocrop = page->ops.autocrop != 0;
+    ops.enhance = page->ops.enhance != 0;
+    ops.clear_shadow = page->ops.clear_shadow != 0;
+    ops.strength = page->ops.strength > 0 ? page->ops.strength : 0.6f;
+    ops.crop_x0 = page->ops.crop_x0;
+    ops.crop_y0 = page->ops.crop_y0;
+    ops.crop_x1 = page->ops.crop_x1;
+    ops.crop_y1 = page->ops.crop_y1;
+    if (auto st = jocasta::process_image(*bitmap, ops); !st) return make_status(st);
+    if (max_side > 0 && (bitmap->width > max_side || bitmap->height > max_side)) {
+        const float scale = static_cast<float>(max_side) /
+                            static_cast<float>(std::max(bitmap->width, bitmap->height));
+        *bitmap = jocasta::resize_rgba(*bitmap, static_cast<int>(bitmap->width * scale),
+                                       static_cast<int>(bitmap->height * scale));
+    }
+    lib->preview = std::make_shared<const jocasta::Bitmap>(std::move(*bitmap));
+    out->pixels = lib->preview->pixels.data();
+    out->width = lib->preview->width;
+    out->height = lib->preview->height;
+    out->stride = lib->preview->stride;
+    return ok_status();
+}
+
+const char* jn_last_error(jn_lib* lib) {
+    if (!lib) return "no library";
+    std::strncpy(lib->error, lib->lib.last_error().c_str(), sizeof(lib->error) - 1);
+    lib->error[sizeof(lib->error) - 1] = '\0';
+    return lib->error;
+}
+
+int jn_pending_jobs(jn_lib* lib) { return lib ? lib->lib.pending_jobs() : 0; }
+
+uint64_t jn_free_disk_bytes(jn_lib* lib) { return lib ? lib->lib.free_disk_bytes() : 0; }
+
+jn_status jn_get_config(jn_lib* lib, jn_config* out) {
+    if (!lib || !out) return make_status(Status::error(Error::invalid_argument, "bad config request"));
+    auto c = lib->lib.config();
+    std::memset(out, 0, sizeof *out);
+    out->move_on_import = c.import_mode == "move";
+    out->thumbnail_size = c.thumbnail_size;
+    out->cache_mb = c.cache_mb;
+    out->trash_days = c.trash_retention_days;
+    out->max_file_mb = c.max_file_mb;
+    out->workers = c.workers;
+    copy_str(out->files_dir, sizeof out->files_dir, c.files_dir);
+    return ok_status();
+}
+
+jn_status jn_save_config(jn_lib* lib, const jn_config* config) {
+    if (!lib || !config) return make_status(Status::error(Error::invalid_argument, "bad config"));
+    auto c = lib->lib.config();
+    c.import_mode = config->move_on_import ? "move" : "copy";
+    c.thumbnail_size = config->thumbnail_size;
+    c.cache_mb = config->cache_mb;
+    c.trash_retention_days = config->trash_days;
+    c.max_file_mb = config->max_file_mb;
+    c.workers = config->workers;
+    c.files_dir = config->files_dir;
+    return make_status(lib->lib.save_config(c));
+}
+
+const char* jn_library_root(jn_lib* lib) {
+    if (!lib) return "";
+    std::strncpy(lib->path, lib->lib.root().string().c_str(), sizeof(lib->path) - 1);
+    lib->path[sizeof(lib->path) - 1] = '\0';
+    return lib->path;
+}
+
+const char* jn_files_root(jn_lib* lib) {
+    if (!lib) return "";
+    std::strncpy(lib->files_path, lib->lib.files_root().string().c_str(), sizeof(lib->files_path) - 1);
+    lib->files_path[sizeof(lib->files_path) - 1] = '\0';
+    return lib->files_path;
+}
+
+jn_status jn_switch_library(jn_lib* lib, const char* root) {
+    if (!lib || !root || !root[0])
+        return make_status(Status::error(Error::invalid_argument, "a library folder is required"));
+    lib->lib.close();
+    return make_status(lib->lib.open(root));
+}
+
+jn_status jn_poll_events(jn_lib* lib, jn_event* events, int cap, int* count) {
+    if (!lib || !events || cap < 0 || !count)
+        return make_status(Status::error(Error::invalid_argument, "bad event buffer"));
+    *count = 0;
+    jocasta::Event event;
+    while (*count < cap && lib->lib.events().pop(event)) {
+        jn_event& e = events[*count];
+        std::memset(&e, 0, sizeof e);
+        e.type = static_cast<int>(event.type);
+        e.document_id = event.document_id;
+        e.generation = event.generation;
+        e.current = event.current;
+        e.total = event.total;
+        e.code = event.code;
+        copy_str(e.message, sizeof e.message, event.message);
+        (*count)++;
+    }
+    return ok_status();
+}
+
+jn_status jn_import_paths(jn_lib* lib, const char* const* paths, int count, int move_mode,
+                          uint64_t* batch_out) {
+    if (!lib || !paths || count <= 0)
+        return make_status(Status::error(Error::invalid_argument, "no paths to import"));
+    std::vector<std::string> list;
+    list.reserve(static_cast<size_t>(count));
+    for (int i = 0; i < count; i++)
+        if (paths[i]) list.emplace_back(paths[i]);
+    uint64_t gen = lib->lib.import_paths(list, move_mode != 0);
+    if (batch_out) *batch_out = gen;
+    return gen ? ok_status() : make_status(Status::error(Error::conflict, "library is not open"));
+}
+
+void jn_cancel_batch(jn_lib* lib, uint64_t batch) {
+    if (lib) lib->lib.cancel_batch(batch);
+}
+
+jn_status jn_search(jn_lib* lib, const char* query, int offset, int limit, uint64_t* generation) {
+    if (!lib) return make_status(Status::error(Error::conflict, "library is not open"));
+    uint64_t gen = lib->lib.search(query ? query : "", offset, limit);
+    if (generation) *generation = gen;
+    return gen ? ok_status() : make_status(Status::error(Error::conflict, "library is not open"));
+}
+
+jn_status jn_search_ex(jn_lib* lib, const char* query, int offset, int limit, jn_id category_id,
+                       jn_id tag_id, const char* sort, uint64_t* generation) {
+    if (!lib) return make_status(Status::error(Error::conflict, "library is not open"));
+    uint64_t gen = lib->lib.search(query ? query : "", offset, limit, category_id, tag_id,
+                                   sort ? std::string(sort) : std::string());
+    if (generation) *generation = gen;
+    return gen ? ok_status() : make_status(Status::error(Error::conflict, "library is not open"));
+}
+
+jn_status jn_search_page(jn_lib* lib, uint64_t generation, jn_result_page** out) {
+    if (!lib || !out) return make_status(Status::error(Error::invalid_argument, "bad search page request"));
+    std::shared_ptr<jocasta::SearchPage> page;
+    if (!lib->lib.search_result(generation, page)) return pending_status();
+    auto result = std::make_unique<jn_result_page>();
+    result->total = page->total;
+    result->total_capped = page->total_capped;
+    result->hits.reserve(page->hits.size());
+    for (const auto& hit : page->hits) {
+        jn_hit out_hit{};
+        out_hit.id = hit.id;
+        copy_str(out_hit.title, sizeof out_hit.title, hit.title);
+        copy_str(out_hit.mime, sizeof out_hit.mime, hit.mime);
+        copy_str(out_hit.snippet, sizeof out_hit.snippet, hit.snippet);
+        copy_str(out_hit.category_name, sizeof out_hit.category_name, hit.category_name);
+        copy_str(out_hit.tags, sizeof out_hit.tags, hit.tags_text);
+        copy_str(out_hit.added_at, sizeof out_hit.added_at, hit.added_at);
+        copy_str(out_hit.doc_date, sizeof out_hit.doc_date, hit.doc_date);
+        out_hit.size_bytes = hit.size_bytes;
+        result->hits.push_back(out_hit);
+    }
+    *out = result.release();
+    return ok_status();
+}
+
+int jn_result_count(const jn_result_page* page) {
+    return page ? static_cast<int>(page->hits.size()) : 0;
+}
+
+int jn_result_total(const jn_result_page* page) {
+    // The facade keeps the server-side total next to the hits.
+    return page ? page->total : 0;
+}
+
+int jn_result_total_capped(const jn_result_page* page) {
+    return page && page->total_capped ? 1 : 0;
+}
+
+const jn_hit* jn_result_hit(const jn_result_page* page, int index) {
+    if (!page || index < 0 || index >= static_cast<int>(page->hits.size())) return nullptr;
+    return &page->hits[static_cast<size_t>(index)];
+}
+
+void jn_result_free(jn_result_page* page) { delete page; }
+
+jn_status jn_get_doc(jn_lib* lib, jn_id id, jn_doc* out) {
+    if (!lib || !out) return make_status(Status::error(Error::invalid_argument, "bad document request"));
+    auto doc = lib->lib.document(id);
+    if (!doc) return make_status(doc.status());
+    std::memset(out, 0, sizeof *out);
+    out->id = doc->id;
+    copy_str(out->title, sizeof out->title, doc->title);
+    copy_str(out->orig_name, sizeof out->orig_name, doc->orig_name);
+    copy_str(out->rel_path, sizeof out->rel_path, doc->rel_path);
+    copy_str(out->mime, sizeof out->mime, doc->mime);
+    out->size_bytes = doc->size_bytes;
+    out->page_count = doc->page_count;
+    out->width = doc->width;
+    out->height = doc->height;
+    out->category_id = doc->category_id.value_or(0);
+    copy_str(out->doc_date, sizeof out->doc_date, doc->doc_date);
+    copy_str(out->added_at, sizeof out->added_at, doc->added_at);
+    copy_str(out->modified_at, sizeof out->modified_at, doc->modified_at);
+    out->trashed = doc->status == "trashed";
+    copy_str(out->notes, sizeof out->notes, doc->notes);
+    copy_str(out->tags, sizeof out->tags, join_tags(doc->tags));
+    if (doc->category_id) {
+        auto cats = lib->lib.categories();
+        if (cats)
+            for (const auto& c : *cats)
+                if (c.id == *doc->category_id) copy_str(out->category_name, sizeof out->category_name, c.name);
+    }
+    return ok_status();
+}
+
+jn_status jn_update_doc(jn_lib* lib, jn_id id, const jn_doc_patch* patch) {
+    if (!lib || !patch) return make_status(Status::error(Error::invalid_argument, "bad patch"));
+    jocasta::DocPatch p;
+    if (patch->set_title && patch->title) p.title = patch->title;
+    if (patch->set_notes && patch->notes) p.notes = patch->notes;
+    if (patch->set_doc_date) {
+        if (patch->doc_date && patch->doc_date[0]) p.doc_date = patch->doc_date;
+        else p.clear_doc_date = true;
+    }
+    if (patch->set_category) {
+        if (patch->category_id) p.category_id = patch->category_id;
+        else p.clear_category = true;
+    }
+    return make_status(lib->lib.update_document(id, p));
+}
+
+jn_status jn_set_tags(jn_lib* lib, jn_id id, const char* const* names, int count) {
+    if (!lib) return make_status(Status::error(Error::conflict, "library is not open"));
+    std::vector<std::string> tags;
+    for (int i = 0; i < count; i++)
+        if (names && names[i]) tags.emplace_back(names[i]);
+    return make_status(lib->lib.set_tags(id, tags));
+}
+
+jn_status jn_set_category(jn_lib* lib, jn_id id, jn_id category_id) {
+    if (!lib) return make_status(Status::error(Error::conflict, "library is not open"));
+    return make_status(lib->lib.set_category(id, category_id ? std::optional<int64_t>(category_id) : std::nullopt));
+}
+
+jn_status jn_trash_doc(jn_lib* lib, jn_id id) {
+    return lib ? make_status(lib->lib.trash_document(id))
+               : make_status(Status::error(Error::conflict, "library is not open"));
+}
+jn_status jn_restore_doc(jn_lib* lib, jn_id id) {
+    return lib ? make_status(lib->lib.restore_document(id))
+               : make_status(Status::error(Error::conflict, "library is not open"));
+}
+jn_status jn_purge_doc(jn_lib* lib, jn_id id) {
+    return lib ? make_status(lib->lib.purge_document(id))
+               : make_status(Status::error(Error::conflict, "library is not open"));
+}
+jn_status jn_purge_trash(jn_lib* lib) {
+    return lib ? make_status(lib->lib.purge_all_trash())
+               : make_status(Status::error(Error::conflict, "library is not open"));
+}
+
+jn_status jn_list_categories(jn_lib* lib, jn_category* out, int cap, int* count) {
+    if (!lib || !out || !count) return make_status(Status::error(Error::invalid_argument, "bad list request"));
+    auto cats = lib->lib.categories();
+    if (!cats) return make_status(cats.status());
+    int n = 0;
+    for (const auto& c : *cats) {
+        if (n >= cap) break;
+        jn_category& o = out[n++];
+        std::memset(&o, 0, sizeof o);
+        o.id = c.id;
+        o.parent_id = c.parent_id.value_or(0);
+        copy_str(o.name, sizeof o.name, c.name);
+        o.document_count = c.document_count;
+        o.sort_order = c.sort_order;
+    }
+    *count = n;
+    return ok_status();
+}
+
+jn_status jn_create_category(jn_lib* lib, const char* name, jn_id parent_id, jn_id* out_id) {
+    if (!lib || !name) return make_status(Status::error(Error::invalid_argument, "category name is required"));
+    int64_t id = 0;
+    auto st = lib->lib.create_category(name, parent_id ? std::optional<int64_t>(parent_id) : std::nullopt, &id);
+    if (out_id) *out_id = id;
+    return make_status(st);
+}
+
+jn_status jn_rename_category(jn_lib* lib, jn_id id, const char* name) {
+    if (!lib || !name) return make_status(Status::error(Error::invalid_argument, "category name is required"));
+    return make_status(lib->lib.rename_category(id, name));
+}
+
+jn_status jn_delete_category(jn_lib* lib, jn_id id) {
+    return lib ? make_status(lib->lib.delete_category(id))
+               : make_status(Status::error(Error::conflict, "library is not open"));
+}
+
+jn_status jn_list_tags(jn_lib* lib, jn_tag* out, int cap, int* count) {
+    if (!lib || !out || !count) return make_status(Status::error(Error::invalid_argument, "bad list request"));
+    auto tags = lib->lib.tags();
+    if (!tags) return make_status(tags.status());
+    int n = 0;
+    for (const auto& t : *tags) {
+        if (n >= cap) break;
+        jn_tag& o = out[n++];
+        std::memset(&o, 0, sizeof o);
+        o.id = t.id;
+        copy_str(o.name, sizeof o.name, t.name);
+        o.color = t.color;
+        o.document_count = t.document_count;
+    }
+    *count = n;
+    return ok_status();
+}
+
+jn_status jn_ensure_tag(jn_lib* lib, const char* name, jn_id* out_id) {
+    if (!lib || !name) return make_status(Status::error(Error::invalid_argument, "tag name is required"));
+    int64_t id = 0;
+    auto st = lib->lib.ensure_tag(name, &id);
+    if (out_id) *out_id = id;
+    return make_status(st);
+}
+
+jn_status jn_delete_tag(jn_lib* lib, jn_id id) {
+    return lib ? make_status(lib->lib.delete_tag(id))
+               : make_status(Status::error(Error::conflict, "library is not open"));
+}
+
+jn_status jn_list_audit(jn_lib* lib, jn_audit_entry* out, int cap, int* count) {
+    if (!lib || !out || !count) return make_status(Status::error(Error::invalid_argument, "bad list request"));
+    auto entries = lib->lib.audit(200);
+    if (!entries) return make_status(entries.status());
+    int n = 0;
+    for (const auto& e : *entries) {
+        if (n >= cap) break;
+        jn_audit_entry& o = out[n++];
+        std::memset(&o, 0, sizeof o);
+        o.id = e.id;
+        copy_str(o.at, sizeof o.at, e.at);
+        copy_str(o.action, sizeof o.action, e.action);
+        o.document_id = e.document_id.value_or(0);
+        copy_str(o.detail, sizeof o.detail, e.detail);
+    }
+    *count = n;
+    return ok_status();
+}
+
+jn_status jn_list_rules(jn_lib* lib, jn_rule* out, int cap, int* count) {
+    if (!lib || !out || !count) return make_status(Status::error(Error::invalid_argument, "bad list request"));
+    auto rules = lib->lib.rules();
+    if (!rules) return make_status(rules.status());
+    int n = 0;
+    for (const auto& r : *rules) {
+        if (n >= cap) break;
+        jn_rule& o = out[n++];
+        std::memset(&o, 0, sizeof o);
+        o.id = r.id;
+        copy_str(o.name, sizeof o.name, r.name);
+        o.priority = r.priority;
+        copy_str(o.match_field, sizeof o.match_field, r.match_field);
+        copy_str(o.match_type, sizeof o.match_type, r.match_type);
+        copy_str(o.pattern, sizeof o.pattern, r.pattern);
+        o.set_category_id = r.set_category_id.value_or(0);
+        o.add_tag_id = r.add_tag_id.value_or(0);
+        o.enabled = r.enabled ? 1 : 0;
+    }
+    *count = n;
+    return ok_status();
+}
+
+jn_status jn_save_rule(jn_lib* lib, const jn_rule* rule, jn_id* out_id) {
+    if (!lib || !rule) return make_status(Status::error(Error::invalid_argument, "rule is required"));
+    jocasta::Rule r;
+    r.id = rule->id;
+    r.name = rule->name;
+    r.priority = rule->priority;
+    r.match_field = rule->match_field;
+    r.match_type = rule->match_type;
+    r.pattern = rule->pattern;
+    if (rule->set_category_id) r.set_category_id = rule->set_category_id;
+    if (rule->add_tag_id) r.add_tag_id = rule->add_tag_id;
+    r.enabled = rule->enabled != 0;
+    int64_t id = 0;
+    auto st = lib->lib.save_rule(r, &id);
+    if (out_id) *out_id = id;
+    return make_status(st);
+}
+
+jn_status jn_delete_rule(jn_lib* lib, jn_id id) {
+    return lib ? make_status(lib->lib.delete_rule(id))
+               : make_status(Status::error(Error::conflict, "library is not open"));
+}
+
+jn_status jn_run_rules(jn_lib* lib, int dry_run) {
+    if (!lib) return make_status(Status::error(Error::conflict, "library is not open"));
+    lib->lib.start_rules(dry_run != 0, {});
+    return ok_status();
+}
+
+jn_status jn_get_rule_preview(jn_lib* lib, jn_rule_preview* out) {
+    if (!lib || !out) return make_status(Status::error(Error::invalid_argument, "bad preview request"));
+    auto preview = lib->lib.rules_preview();
+    if (!preview) return pending_status();
+    std::memset(out, 0, sizeof *out);
+    out->scanned = preview->scanned;
+    out->matched = preview->matched;
+    out->dry_run = preview->dry_run ? 1 : 0;
+    out->done = preview->done ? 1 : 0;
+    copy_str(out->error, sizeof out->error, preview->error);
+    for (const auto& row : preview->rows) {
+        if (out->row_count >= 200) break;
+        jn_rule_preview_row& o = out->rows[out->row_count++];
+        std::memset(&o, 0, sizeof o);
+        o.document_id = row.document_id;
+        copy_str(o.title, sizeof o.title, row.title);
+        copy_str(o.category, sizeof o.category, row.category);
+        std::string tags;
+        for (const auto& t : row.tags) { if (!tags.empty()) tags += ", "; tags += t; }
+        copy_str(o.tags, sizeof o.tags, tags);
+        std::string rules;
+        for (const auto& r : row.rules) { if (!rules.empty()) rules += ", "; rules += r; }
+        copy_str(o.rules, sizeof o.rules, rules);
+    }
+    if (!preview->done) return pending_status();
+    return ok_status();
+}
+
+jn_status jn_refresh_stats(jn_lib* lib) {
+    if (!lib) return make_status(Status::error(Error::conflict, "library is not open"));
+    lib->lib.refresh_stats();
+    return ok_status();
+}
+
+jn_status jn_get_stats(jn_lib* lib, jn_stats* out) {
+    if (!lib || !out) return make_status(Status::error(Error::invalid_argument, "bad stats request"));
+    auto stats = lib->lib.stats();
+    if (!stats) return pending_status();
+    std::memset(out, 0, sizeof *out);
+    out->total_documents = stats->total_documents;
+    out->total_bytes = stats->total_bytes;
+    out->trashed_documents = stats->trashed_documents;
+    out->trashed_bytes = stats->trashed_bytes;
+    out->duplicates_avoided = stats->duplicates_avoided;
+    out->pending_jobs = stats->pending_jobs;
+    auto fill = [](jn_facet* dst, int& count, const std::vector<jocasta::TypeCount>& src) {
+        count = 0;
+        for (const auto& f : src) {
+            if (count >= JN_MAX_FACETS) break;
+            jn_facet& o = dst[count++];
+            std::memset(&o, 0, sizeof o);
+            copy_str(o.name, sizeof o.name, f.name);
+            o.count = f.count;
+            o.bytes = f.bytes;
+        }
+    };
+    fill(out->facets[0], out->facet_count[0], stats->by_type);
+    fill(out->facets[1], out->facet_count[1], stats->by_category);
+    fill(out->facets[2], out->facet_count[2], stats->by_tag);
+    auto fill_years = [](jn_facet* dst, int& count, const std::vector<jocasta::YearCount>& src) {
+        count = 0;
+        for (const auto& f : src) {
+            if (count >= JN_MAX_FACETS) break;
+            jn_facet& o = dst[count++];
+            std::memset(&o, 0, sizeof o);
+            copy_str(o.name, sizeof o.name, f.year);
+            o.count = f.count;
+            o.bytes = f.bytes;
+        }
+    };
+    fill_years(out->facets[3], out->facet_count[3], stats->by_year);
+    return ok_status();
+}
+
+jn_status jn_start_integrity(jn_lib* lib, int full_hash) {
+    if (!lib) return make_status(Status::error(Error::conflict, "library is not open"));
+    lib->lib.start_integrity(full_hash != 0);
+    return ok_status();
+}
+
+jn_status jn_get_integrity(jn_lib* lib, jn_integrity* out) {
+    if (!lib || !out) return make_status(Status::error(Error::invalid_argument, "bad integrity request"));
+    auto report = lib->lib.integrity();
+    if (!report) return pending_status();
+    std::memset(out, 0, sizeof *out);
+    out->scanned = report->scanned;
+    out->orphans = report->orphans;
+    out->missing = report->missing;
+    out->size_mismatches = report->size_mismatches;
+    out->hash_mismatches = report->hash_mismatches;
+    out->bytes_hashed = report->bytes_hashed;
+    out->full_hash = report->full_hash ? 1 : 0;
+    out->cancelled = report->cancelled ? 1 : 0;
+    for (const auto& issue : report->issues) {
+        if (out->issue_count >= JN_MAX_ISSUES) break;
+        jn_integrity_issue& o = out->issues[out->issue_count++];
+        std::memset(&o, 0, sizeof o);
+        o.kind = static_cast<int>(issue.kind);
+        o.document_id = issue.document_id;
+        copy_str(o.rel_path, sizeof o.rel_path, issue.rel_path);
+        copy_str(o.detail, sizeof o.detail, issue.detail);
+    }
+    return ok_status();
+}
+
+jn_status jn_start_backup(jn_lib* lib, const char* destination) {
+    if (!lib || !destination)
+        return make_status(Status::error(Error::invalid_argument, "destination is required"));
+    lib->lib.start_backup(destination);
+    return ok_status();
+}
+
+jn_status jn_reindex(jn_lib* lib) {
+    if (!lib) return make_status(Status::error(Error::conflict, "library is not open"));
+    lib->lib.reindex_search();
+    return ok_status();
+}
+
+jn_status jn_thumb_path(jn_lib* lib, jn_id id, char* out, int cap) {
+    if (!lib || !out || cap <= 0) return make_status(Status::error(Error::invalid_argument, "bad path request"));
+    auto path = lib->lib.thumbnail_path(id);
+    copy_str(out, static_cast<size_t>(cap), path.string());
+    return path.empty() ? make_status(Status::error(Error::not_found, "document not found")) : ok_status();
+}
+
+jn_status jn_doc_path(jn_lib* lib, jn_id id, char* out, int cap) {
+    if (!lib || !out || cap <= 0) return make_status(Status::error(Error::invalid_argument, "bad path request"));
+    auto path = lib->lib.original_path(id);
+    copy_str(out, static_cast<size_t>(cap), path.string());
+    return path.empty() ? make_status(Status::error(Error::not_found, "document not found")) : ok_status();
+}
+
+jn_status jn_view_open(jn_lib* lib, jn_id id, jn_view** out) {
+    if (!lib || !out) return make_status(Status::error(Error::invalid_argument, "bad view request"));
+    auto handle = lib->lib.open_view(id);
+    if (!handle) return make_status(Status::error(Error::unsupported, "this file type has no viewer"));
+    auto view = std::make_unique<jn_view>();
+    view->owner = lib;
+    view->handle = std::move(handle);
+    *out = view.release();
+    return ok_status();
+}
+
+void jn_view_close(jn_view* view) {
+    if (!view) return;
+    if (view->owner) view->owner->lib.close_view(view->handle);
+    delete view;
+}
+
+jn_status jn_view_info(jn_view* view, int* pages, int* ready, int* failed, char* error, int cap) {
+    if (!view) return make_status(Status::error(Error::invalid_argument, "no view"));
+    if (pages) *pages = view->handle->pages;
+    if (ready) *ready = view->handle->ready ? 1 : 0;
+    if (failed) *failed = view->handle->failed ? 1 : 0;
+    if (error && cap > 0) copy_str(error, static_cast<size_t>(cap), view->handle->error);
+    return view->handle->failed ? make_status(Status::error(Error::unsupported, view->handle->error)) : ok_status();
+}
+
+jn_status jn_view_get_page(jn_view* view, int page, float scale, jn_bitmap* out) {
+    if (!view || !out) return make_status(Status::error(Error::invalid_argument, "no view"));
+    bool pending = false, failed = false;
+    std::string error;
+    auto bitmap = view->owner->lib.get_page(view->handle, page, scale, &pending, &failed, &error);
+    if (pending) return pending_status();
+    if (failed || !bitmap) return make_status(Status::error(Error::unsupported, error.empty() ? "render failed" : error));
+    view->last = bitmap;
+    out->pixels = bitmap->pixels.data();
+    out->width = bitmap->width;
+    out->height = bitmap->height;
+    out->stride = bitmap->stride;
+    return ok_status();
+}
+
+jn_status jn_view_page_size(jn_view* view, int page, float* width, float* height) {
+    if (!view || !width || !height)
+        return make_status(Status::error(Error::invalid_argument, "bad page size request"));
+    auto size = view->owner->lib.page_size(view->handle, page);
+    *width = size.width;
+    *height = size.height;
+    return ok_status();
+}
+
+uint64_t jn_view_find_text(jn_view* view, int page, const char* needle) {
+    if (!view || !needle) return 0;
+    return view->owner->lib.find_text(view->handle, page, needle);
+}
+
+int jn_view_find_hits(jn_view* view, jn_rect* out, int cap) {
+    if (!view) return -1;
+    std::vector<jocasta::RectF> hits;
+    if (!view->owner->lib.find_results(view->handle, hits)) return -1;
+    int n = 0;
+    for (const auto& h : hits) {
+        if (n >= cap) break;
+        out[n++] = jn_rect{h.x, h.y, h.width, h.height};
+    }
+    return n;
+}
+
+void jn_view_page_text(jn_view* view, int page, char* out, int cap) {
+    if (!view || !out || cap <= 0) return;
+    std::string text = view->owner->lib.page_text(view->handle, page);
+    copy_str(out, static_cast<size_t>(cap), text);
+}
+
+}  // extern "C"

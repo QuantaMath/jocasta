@@ -1,0 +1,389 @@
+// Print dialog: destination, copies, paper, layout, appearance and a live
+// preview composed by the core. The preview is the exact sheet that prints.
+#include "ui.h"
+
+#include <math.h>
+
+static const char *const kPaperLabels[] = {"A4", "A3", "A5", "Letter", "Legal", "Custom"};
+static const char *const kFitLabels[] = {"Fit", "Fill", "100%", "Scale"};
+static const char *const kNupLabels[] = {"1", "2", "4", "6", "9", "16"};
+static const char *const kDuplexLabels[] = {"Single-sided", "Long edge", "Short edge"};
+
+static void print_release_preview(app *a) {
+    if (a->print_tex) {
+        // The texture belongs to this frame's context; the caller destroys it.
+        if (a->ndoomed < (int)(sizeof a->doomed / sizeof a->doomed[0])) a->doomed[a->ndoomed++] = a->print_tex;
+        a->print_tex = 0;
+    }
+    a->print_tex_w = a->print_tex_h = 0;
+}
+
+void dialog_open_print(app *a) { dialog_open_print_doc(a, 0); }
+
+void dialog_open_print_doc(app *a, jn_id focus) {
+    jn_print_defaults(&a->print);
+    // Prefer the selection; fall back to the document in focus.
+    a->nprint_ids = 0;
+    for (int i = 0; i < a->nhits; i++) {
+        if (a->selected[i]) a->print_ids[a->nprint_ids++] = a->hits[i].id;
+    }
+    if (a->nprint_ids == 0) {
+        jn_id id = focus ? focus : a->preview_id;
+        if (id) a->print_ids[a->nprint_ids++] = id;
+    }
+    if (a->nprint_ids == 0) {
+        app_status(a, "Select a document to print");
+        return;
+    }
+    if (a->nprint_ids == 1) {
+        jn_doc doc;
+        if (jn_get_doc(a->lib, a->print_ids[0], &doc).code == JN_OK)
+            snprintf(a->print.title, sizeof a->print.title, "%.255s", doc.title);
+    } else {
+        snprintf(a->print.title, sizeof a->print.title, "%d documents", a->nprint_ids);
+    }
+    snprintf(a->print.header, sizeof a->print.header, "{title}");
+    a->print_printer = -1;
+    a->print_sheet = 0;
+    a->print_sheets = 1;
+    a->print_gen = 0;
+    a->print_pending = false;
+    a->print_sending = false;
+    a->print_dirty = true;
+    a->printers_loaded = false;
+    print_release_preview(a);
+    a->dlg_print = true;
+}
+
+static void load_printers(app *a) {
+    int count = 0;
+    if (jn_printers(a->lib, a->printers, 32, &count).code == JN_OK) a->nprinters = count;
+    else a->nprinters = 0;
+    a->printers_loaded = true;
+    a->print_printer = -1;
+    for (int i = 0; i < a->nprinters; i++) {
+        if (a->printers[i].is_default) a->print_printer = i;
+    }
+    if (a->print_printer >= 0)
+        snprintf(a->print.printer, sizeof a->print.printer, "%s", a->printers[a->print_printer].name);
+    else
+        a->print.printer[0] = '\0';
+}
+
+static void request_preview(app *a) {
+    if (a->print_pending || a->nprint_ids == 0) return;
+    // A narrower page range or N-up count can leave the current sheet outside
+    // the job; show the nearest sheet instead of an out-of-range error.
+    if (a->print_sheets > 0 && a->print_sheet >= a->print_sheets) a->print_sheet = a->print_sheets - 1;
+    if (a->print_sheet < 0) a->print_sheet = 0;
+    a->print_pending = true;
+    a->print_dirty = false;
+    jn_status st = jn_print_preview(a->lib, a->print_ids, a->nprint_ids, &a->print, a->print_sheet, 110,
+                                    &a->print_gen);
+    if (st.code != JN_OK && st.code != JN_PENDING) {
+        a->print_pending = false;
+        app_status(a, st.msg);
+    }
+}
+
+static void poll_preview(cui_ctx *ui, app *a) {
+    if (!a->print_pending) return;
+    jn_bitmap bitmap = {0};
+    jn_status st = jn_print_preview_page(a->lib, a->print_gen, &bitmap);
+    if (st.code == JN_PENDING) return;
+    a->print_pending = false;
+    if (st.code != JN_OK) {
+        app_status(a, st.msg);
+        return;
+    }
+    print_release_preview(a);
+    a->print_tex = cui_image_create(ui, bitmap.width, bitmap.height, bitmap.pixels);
+    a->print_tex_w = bitmap.width;
+    a->print_tex_h = bitmap.height;
+}
+
+void app_print_events(app *a, const jn_event *ev) {
+    if (ev->type == JN_EVENT_PRINT_PROGRESS) {
+        if (ev->total > 0) a->print_sheets = ev->total;
+        if (strcmp(ev->message, "preview") == 0) return;
+        if (!a->print_sending && ev->current > 0) a->print_sheet = ev->current - 1;
+        if (ev->message[0]) app_status(a, ev->message);
+        return;
+    }
+    if (ev->type == JN_EVENT_PRINT_DONE) {
+        a->print_sending = false;
+        if (ev->code == 0) {
+            // lp prints "request id is NAME-N (1 file(s))"; say what happened.
+            app_notify(a, "Sent to the printer", CUI_TONE_SUCCESS);
+            app_status(a, ev->message[0] ? ev->message : "Print job sent");
+            a->dlg_print = false;
+            print_release_preview(a);
+        } else {
+            app_notify(a, ev->message[0] ? ev->message : "Printing failed", CUI_TONE_DANGER);
+            app_status(a, ev->message);
+        }
+    }
+}
+
+static void export_pdf(app *a) {
+    char path[1024];
+    if (!cui_app_file_dialog(a->window, &(cui_file_dialog_opts){
+            .kind = CUI_FILE_SAVE, .title = "Export print output", .filter_name = "PDF", .filter = "pdf",
+            .default_name = "print.pdf"}, path, sizeof path))
+        return;
+    jn_status st = jn_print_export(a->lib, a->print_ids, a->nprint_ids, &a->print, path);
+    if (st.code == JN_OK) {
+        char msg[1200];
+        snprintf(msg, sizeof msg, "Exported %s", path);
+        app_notify(a, msg, CUI_TONE_SUCCESS);
+    } else {
+        app_notify(a, st.msg, CUI_TONE_DANGER);
+    }
+}
+
+static void submit_print(app *a) {
+    uint64_t gen = 0;
+    jn_status st = jn_print_start(a->lib, a->print_ids, a->nprint_ids, &a->print, &gen);
+    if (st.code != JN_OK) {
+        app_notify(a, st.msg, CUI_TONE_DANGER);
+        return;
+    }
+    a->print_sending = true;
+    app_status(a, "Composing the print job…");
+}
+
+/* Preview column ---------------------------------------------------------- */
+
+static void preview_column(cui_ctx *ui, app *a) {
+    cui_column(ui, .width = CUI_PCT(46), .gap = 8) {
+        cui_row(ui, .gap = 6, .width = CUI_FILL) {
+            if (cui_icon_button(ui, CUI_ICON_CHEVRON_LEFT, .size = CUI_SIZE_SM, .disabled = a->print_sheet <= 0)) {
+                a->print_sheet--;
+                a->print_dirty = true;
+            }
+            char label[64];
+            snprintf(label, sizeof label, "Sheet %d of %d", a->print_sheet + 1,
+                     a->print_sheets > 0 ? a->print_sheets : 1);
+            cui_secondary(ui, label);
+            cui_spacer(ui);
+            if (cui_icon_button(ui, CUI_ICON_CHEVRON_RIGHT, .size = CUI_SIZE_SM,
+                                .disabled = a->print_sheet + 1 >= a->print_sheets)) {
+                a->print_sheet++;
+                a->print_dirty = true;
+            }
+        }
+        // Paper-shaped frame so the preview reads as a sheet.
+        float ratio = 210.0f / 297.0f;   // A4 portrait, width / height
+        if (a->print.paper == JN_PAPER_A3) ratio = 297.0f / 420.0f;
+        if (a->print.paper == JN_PAPER_A5) ratio = 148.0f / 210.0f;
+        if (a->print.paper == JN_PAPER_LETTER) ratio = 215.9f / 279.4f;
+        if (a->print.paper == JN_PAPER_LEGAL) ratio = 215.9f / 355.6f;
+        if (a->print.paper == JN_PAPER_CUSTOM && a->print.paper_height_mm > 0)
+            ratio = a->print.paper_width_mm / a->print.paper_height_mm;
+        if (a->print.landscape) ratio = 1.0f / ratio;
+        float width = 300.0f;
+        float height = width / ratio;
+        if (height > 420.0f) {
+            height = 420.0f;
+            width = height * ratio;
+        }
+        if (width > 300.0f) {
+            width = 300.0f;
+            height = width / ratio;
+        }
+        cui_card_begin(ui, &(cui_card_opts){.width = CUI_PX(width + 16), .height = CUI_PX(height + 16), .pad = 8});
+        if (a->print_tex) {
+            cui_image(ui, a->print_tex, .width = CUI_PX(width), .height = CUI_PX(height), .radius = 2);
+        } else if (a->print_pending) {
+            cui_skeleton(ui, CUI_PX(width), height);
+        } else {
+            cui_muted(ui, "No preview");
+        }
+        cui_card_end(ui);
+        cui_muted(ui, "The preview is composed from the same sheets that print.");
+    }
+}
+
+/* Options column ---------------------------------------------------------- */
+
+static void destination_section(cui_ctx *ui, app *a) {
+    cui_label(ui, "Destination");
+    if (!a->printers_loaded) {
+        load_printers(a);
+        a->print_dirty = true;
+    }
+    if (a->nprinters == 0) {
+        cui_muted(ui, "No CUPS printers found. Export to PDF instead.");
+        return;
+    }
+    for (int i = 0; i < a->nprinters && i < 8; i++) {
+        jn_printer *p = &a->printers[i];
+        char label[256];
+        snprintf(label, sizeof label, "%s###printer-%d", p->name, i);
+        bool chosen = a->print_printer == i;
+        bool clicked = cui_card_begin(ui, &(cui_card_opts){.width = CUI_FILL, .pad = 6, .selected = chosen,
+                                                           .hoverable = true, .id = label});
+        cui_row(ui, .gap = 6) {
+            if (!p->accepting) cui_badge(ui, "offline", .tone = CUI_TONE_WARNING, .size = CUI_SIZE_SM);
+            else cui_badge(ui, p->state[0] ? p->state : "ready", .tone = CUI_TONE_SUCCESS, .size = CUI_SIZE_SM);
+            cui_text(ui, p->name, .size = 13, .nowrap = true);
+            if (p->is_default) cui_badge(ui, "default", .tone = CUI_TONE_NEUTRAL, .size = CUI_SIZE_SM);
+        }
+        if (p->location[0]) cui_muted(ui, p->location);
+        cui_card_end(ui);
+        if (clicked) {
+            a->print_printer = i;
+            snprintf(a->print.printer, sizeof a->print.printer, "%s", p->name);
+            a->print_dirty = true;
+        }
+    }
+    if (cui_button(ui, "Refresh printers", .icon = CUI_ICON_REFRESH_CW, .size = CUI_SIZE_SM, .variant = CUI_BUTTON_GHOST)) {
+        a->printers_loaded = false;
+    }
+}
+
+static void pages_section(cui_ctx *ui, app *a) {
+    cui_label(ui, "Copies and sheets");
+    cui_row(ui, .gap = 10, .width = CUI_FILL) {
+        double copies = a->print.copies > 0 ? a->print.copies : 1;
+        if (cui_number(ui, "p-copies", &copies, 1, 999, .label = "Copies", .step = 1, .width = CUI_PX(120))) {
+            a->print.copies = (int)copies;
+            a->print_dirty = true;
+        }
+        if (cui_input(ui, "p-range", a->print.sheet_range, sizeof a->print.sheet_range, .label = "Sheets",
+                      .hint = "all") & CUI_CHANGED) {
+            a->print_sheet = 0;
+            a->print_dirty = true;
+        }
+    }
+    int paper = a->print.paper;
+    if (cui_select(ui, "p-paper", kPaperLabels, 6, &paper, .label = "Paper")) {
+        a->print.paper = paper;
+        a->print_dirty = true;
+    }
+    if (a->print.paper == JN_PAPER_CUSTOM) {
+        double w = a->print.paper_width_mm, h = a->print.paper_height_mm;
+        cui_row(ui, .gap = 10) {
+            if (cui_number(ui, "p-pw", &w, 50, 1000, .label = "Width (mm)", .step = 1, .width = CUI_PX(140))) {
+                a->print.paper_width_mm = (float)w;
+                a->print_dirty = true;
+            }
+            if (cui_number(ui, "p-ph", &h, 50, 1000, .label = "Height (mm)", .step = 1, .width = CUI_PX(140))) {
+                a->print.paper_height_mm = (float)h;
+                a->print_dirty = true;
+            }
+        }
+    }
+    bool landscape = a->print.landscape != 0;
+    if (cui_switch(ui, "Landscape", &landscape)) {
+        a->print.landscape = landscape ? 1 : 0;
+        a->print_dirty = true;
+    }
+    int fit = a->print.fit;
+    if (cui_segmented(ui, "p-fit", kFitLabels, 4, &fit, .full_width = true)) {
+        a->print.fit = fit;
+        a->print_dirty = true;
+    }
+    if (a->print.fit == JN_FIT_SCALE) {
+        double scale = a->print.scale_percent;
+        if (cui_number(ui, "p-scale", &scale, 10, 400, .label = "Scale (%)", .step = 5, .width = CUI_PX(140))) {
+            a->print.scale_percent = (int)scale;
+            a->print_dirty = true;
+        }
+    }
+    int nup = 0;
+    for (int i = 0; i < 6; i++) {
+        if (atoi(kNupLabels[i]) == a->print.pages_per_sheet) nup = i;
+    }
+    if (cui_segmented(ui, "p-nup", kNupLabels, 6, &nup, .full_width = true)) {
+        a->print.pages_per_sheet = atoi(kNupLabels[nup]);
+        a->print_sheet = 0;
+        a->print_dirty = true;
+    }
+    cui_muted(ui, "Pages per sheet");
+}
+
+static void appearance_section(cui_ctx *ui, app *a) {
+    cui_label(ui, "Appearance");
+    bool gray = a->print.grayscale != 0;
+    if (cui_switch(ui, "Grayscale", &gray)) {
+        a->print.grayscale = gray ? 1 : 0;
+        a->print_dirty = true;
+    }
+    bool numbers = a->print.page_numbers != 0;
+    if (cui_switch(ui, "Page numbers", &numbers)) {
+        a->print.page_numbers = numbers ? 1 : 0;
+        a->print_dirty = true;
+    }
+    bool rule = a->print.header_rule != 0;
+    if (cui_switch(ui, "Header", &rule)) {
+        a->print.header_rule = rule ? 1 : 0;
+        a->print_dirty = true;
+    }
+    if (cui_input(ui, "p-header", a->print.header, sizeof a->print.header, .label = "Header text",
+                  .hint = "{title} {date} {page} {pages}") & CUI_CHANGED) {
+        a->print.header_rule = a->print.header[0] ? 1 : 0;
+        a->print_dirty = true;
+    }
+    if (cui_input(ui, "p-footer", a->print.footer, sizeof a->print.footer, .label = "Footer text",
+                  .hint = "optional") & CUI_CHANGED)
+        a->print_dirty = true;
+
+    double margin = a->print.margin_left_mm;
+    if (cui_number(ui, "p-margin", &margin, 0, 50, .label = "Margin (mm)", .step = 1, .width = CUI_PX(140))) {
+        float m = (float)margin;
+        a->print.margin_left_mm = a->print.margin_top_mm = a->print.margin_right_mm = a->print.margin_bottom_mm = m;
+        a->print_dirty = true;
+    }
+    int duplex = a->print.duplex;
+    if (cui_segmented(ui, "p-duplex", kDuplexLabels, 3, &duplex, .full_width = true)) {
+        a->print.duplex = duplex;
+        a->print_dirty = true;
+    }
+    cui_muted(ui, "Duplex is passed to the printer driver; the exported PDF is single-sided.");
+}
+
+void print_dialog_draw(cui_ctx *ui, app *a) {
+    if (!a->dlg_print) {
+        print_release_preview(a);
+        return;
+    }
+    poll_preview(ui, a);
+    if (a->print_dirty) request_preview(a);
+
+    if (!cui_dialog_begin(ui, "Print", &a->dlg_print,
+                          &(cui_dialog_opts){.description = "Compose, preview and send to CUPS.",
+                                             .width = 860, .resizable = true})) {
+        print_release_preview(a);
+        return;
+    }
+
+    cui_row(ui, .gap = 18, .width = CUI_FILL) {
+        preview_column(ui, a);
+        cui_column(ui, .gap = 10, .width = CUI_FILL) {
+            cui_scroll_begin(ui, &(cui_scroll_opts){.id = "print-options", .height = CUI_PX(470)});
+            cui_column(ui, .gap = 10, .width = CUI_FILL) {
+                destination_section(ui, a);
+                cui_separator(ui);
+                pages_section(ui, a);
+                cui_separator(ui);
+                appearance_section(ui, a);
+            }
+            cui_scroll_end(ui);
+        }
+    }
+
+    cui_dialog_footer_begin(ui);
+    if (cui_button(ui, "Cancel###print-cancel")) {
+        a->dlg_print = false;
+        print_release_preview(a);
+    }
+    if (cui_button(ui, "Export PDF…###print-export", .icon = CUI_ICON_DOWNLOAD)) export_pdf(a);
+    if (cui_button(ui, "Print###print-send", .icon = CUI_ICON_PRINTER, .variant = CUI_BUTTON_PRIMARY,
+                   .disabled = a->print_sending, .loading = a->print_sending))
+        submit_print(a);
+    cui_dialog_footer_end(ui);
+    cui_dialog_end(ui);
+
+    if (a->print_pending || a->print_sending) cui_request_wakeup(ui, 0.1f);
+}

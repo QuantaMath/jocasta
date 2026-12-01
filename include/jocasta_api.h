@@ -1,0 +1,406 @@
+/* Jocasta C facade — the only header the C99 UI (or a future network
+ * client) includes. No C++ types cross this boundary. Every call returns a
+ * status; long operations queue work and report through jn_poll_events. */
+#ifndef JOCASTA_API_H
+#define JOCASTA_API_H
+
+#include <stdint.h>
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+typedef int64_t jn_id;
+
+typedef struct jn_lib jn_lib;
+typedef struct jn_view jn_view;
+typedef struct jn_result_page jn_result_page;
+
+enum {
+    JN_OK = 0,
+    JN_PENDING = 1,
+    JN_ERR_INVALID = 2,
+    JN_ERR_NOT_FOUND = 3,
+    JN_ERR_EXISTS = 4,
+    JN_ERR_IO = 5,
+    JN_ERR_DATABASE = 6,
+    JN_ERR_UNSUPPORTED = 7,
+    JN_ERR_LIMIT = 8,
+    JN_ERR_CANCELLED = 9,
+    JN_ERR_CONFLICT = 10,
+    JN_ERR_INTERNAL = 11
+};
+
+typedef struct jn_status {
+    int code;
+    char msg[256];
+} jn_status;
+
+/* Event types mirror core/app/events.h. */
+enum {
+    JN_EVENT_INGEST_PROGRESS = 0,
+    JN_EVENT_INGEST_DONE = 1,
+    JN_EVENT_THUMB_READY = 2,
+    JN_EVENT_PAGE_READY = 3,
+    JN_EVENT_SEARCH_DONE = 4,
+    JN_EVENT_JOB_ERROR = 5,
+    JN_EVENT_INDEX_DONE = 6,
+    JN_EVENT_INTEGRITY_DONE = 7,
+    JN_EVENT_BACKUP_DONE = 8,
+    JN_EVENT_RULES_DONE = 9,
+    JN_EVENT_STATS_READY = 10,
+    JN_EVENT_TEXT_SEARCH_DONE = 11,
+    JN_EVENT_RENDER_DONE = 12,
+    JN_EVENT_PRINT_PROGRESS = 13,
+    JN_EVENT_PRINT_DONE = 14,
+    JN_EVENT_SCAN_PROGRESS = 15,
+    JN_EVENT_SCAN_DONE = 16
+};
+
+typedef struct jn_event {
+    int type;
+    jn_id document_id;
+    uint64_t generation;
+    int current, total;
+    int code;                 /* 0 ok, 1 error, 2 cancelled, 3 duplicate */
+    char message[512];
+} jn_event;
+
+typedef struct jn_doc {
+    jn_id id;
+    char title[512];
+    char orig_name[256];
+    char rel_path[512];
+    char mime[128];
+    int64_t size_bytes;
+    int page_count;
+    int width, height;
+    jn_id category_id;        /* 0 = uncategorized */
+    char category_name[256];
+    char doc_date[32];
+    char added_at[32];
+    char modified_at[32];
+    int trashed;
+    char notes[2048];
+    char tags[1024];          /* comma separated */
+} jn_doc;
+
+typedef struct jn_doc_patch {
+    int set_title, set_notes, set_doc_date, set_category;
+    const char *title, *notes, *doc_date;
+    jn_id category_id;        /* 0 clears the category */
+} jn_doc_patch;
+
+typedef struct jn_category {
+    jn_id id;
+    jn_id parent_id;          /* 0 = root */
+    char name[256];
+    int document_count;
+    int sort_order;
+} jn_category;
+
+typedef struct jn_tag {
+    jn_id id;
+    char name[256];
+    int color;
+    int document_count;
+} jn_tag;
+
+typedef struct jn_rule {
+    jn_id id;
+    char name[256];
+    int priority;
+    char match_field[32];     /* filename | text | mime | folder */
+    char match_type[32];      /* contains | regex | ext | equals */
+    char pattern[512];
+    jn_id set_category_id;    /* 0 = none */
+    jn_id add_tag_id;         /* 0 = none */
+    int enabled;
+} jn_rule;
+
+typedef struct jn_audit_entry {
+    jn_id id;
+    char at[32];
+    char action[64];
+    jn_id document_id;
+    char detail[256];
+} jn_audit_entry;
+
+typedef struct jn_hit {
+    jn_id id;
+    char title[512];
+    char mime[128];
+    char snippet[1024];
+    char category_name[256];
+    char tags[1024];
+    char added_at[32];
+    char doc_date[32];
+    int64_t size_bytes;
+} jn_hit;
+
+typedef struct jn_facet {
+    char name[128];
+    int64_t count;
+    int64_t bytes;
+} jn_facet;
+
+#define JN_MAX_FACETS 64
+#define JN_MAX_ISSUES 256
+
+typedef struct jn_stats {
+    int64_t total_documents;
+    int64_t total_bytes;
+    int64_t trashed_documents;
+    int64_t trashed_bytes;
+    int64_t duplicates_avoided;
+    int64_t pending_jobs;
+    int facet_count[4];
+    jn_facet facets[4][JN_MAX_FACETS];   /* type, category, tag, year */
+} jn_stats;
+
+typedef struct jn_integrity_issue {
+    int kind;                 /* 0 missing, 1 orphan, 2 size, 3 hash */
+    jn_id document_id;
+    char rel_path[512];
+    char detail[256];
+} jn_integrity_issue;
+
+typedef struct jn_integrity {
+    int64_t scanned, orphans, missing, size_mismatches, hash_mismatches;
+    uint64_t bytes_hashed;
+    int full_hash, cancelled;
+    int issue_count;
+    jn_integrity_issue issues[JN_MAX_ISSUES];
+} jn_integrity;
+
+typedef struct jn_rule_preview_row {
+    jn_id document_id;
+    char title[512];
+    char category[256];
+    char tags[512];
+    char rules[512];
+} jn_rule_preview_row;
+
+typedef struct jn_rule_preview {
+    int scanned, matched, dry_run, done;
+    char error[256];
+    int row_count;
+    jn_rule_preview_row rows[200];
+} jn_rule_preview;
+
+typedef struct jn_bitmap {
+    const uint8_t *pixels;    /* RGBA8, owned by the view until the next call */
+    int width, height, stride;
+} jn_bitmap;
+
+typedef struct jn_rect {
+    float x, y, width, height;
+} jn_rect;
+
+/* Printing ------------------------------------------------------------------ */
+
+typedef enum jn_paper {
+    JN_PAPER_A4 = 0, JN_PAPER_A3, JN_PAPER_A5, JN_PAPER_LETTER, JN_PAPER_LEGAL, JN_PAPER_CUSTOM
+} jn_paper;
+
+typedef enum jn_fit_mode { JN_FIT_PAGE = 0, JN_FIT_FILL, JN_FIT_ACTUAL, JN_FIT_SCALE } jn_fit_mode;
+
+typedef enum jn_duplex { JN_DUPLEX_SIMPLEX = 0, JN_DUPLEX_LONG_EDGE, JN_DUPLEX_SHORT_EDGE } jn_duplex;
+
+typedef struct jn_print_options {
+    char printer[256];        /* CUPS destination; empty uses the system default */
+    int copies;
+    char sheet_range[128];    /* "1-3,7"; empty prints every sheet */
+    int paper;                /* jn_paper */
+    float paper_width_mm;     /* JN_PAPER_CUSTOM only */
+    float paper_height_mm;
+    int landscape;
+    int fit;                  /* jn_fit_mode */
+    int scale_percent;        /* JN_FIT_SCALE */
+    float margin_left_mm, margin_top_mm, margin_right_mm, margin_bottom_mm;
+    int grayscale;
+    int duplex;               /* jn_duplex */
+    int pages_per_sheet;      /* 1, 2, 4, 6, 9, 16 */
+    int page_numbers;
+    char header[256];         /* supports {title} {date} {page} {pages} {printer} */
+    char footer[256];
+    int header_rule;
+    char title[256];          /* job name and {title} */
+} jn_print_options;
+
+typedef struct jn_printer {
+    char name[128];
+    char state[96];           /* "idle", "disabled", … */
+    char location[256];
+    int accepting;
+    int is_default;
+} jn_printer;
+
+/* Fills `out` with sensible defaults (A4, fit, 10 mm margins, one copy). */
+void jn_print_defaults(jn_print_options *out);
+
+/* Lists CUPS destinations. Returns JN_ERR_NOT_FOUND when CUPS is absent. */
+jn_status jn_printers(jn_lib *lib, jn_printer *out, int cap, int *count);
+
+/* Composes one sheet for the preview. Asynchronous: poll with
+ * jn_print_preview_page() until it stops returning JN_PENDING. The bitmap
+ * stays valid until the next preview call. */
+jn_status jn_print_preview(jn_lib *lib, const jn_id *documents, int count, const jn_print_options *options,
+                           int sheet, int dpi, uint64_t *generation);
+jn_status jn_print_preview_page(jn_lib *lib, uint64_t generation, jn_bitmap *out);
+
+/* Composes every sheet and sends it to CUPS. Progress arrives as
+ * JN_EVENT_PRINT_PROGRESS and completion as JN_EVENT_PRINT_DONE. */
+jn_status jn_print_start(jn_lib *lib, const jn_id *documents, int count, const jn_print_options *options,
+                         uint64_t *generation);
+
+/* Writes the same composition to a PDF file. Blocking; use for Export. */
+jn_status jn_print_export(jn_lib *lib, const jn_id *documents, int count, const jn_print_options *options,
+                          const char *path);
+
+/* Scan to PDF ---------------------------------------------------------------- */
+
+/* Per-image processing for one page. `rotation` is clockwise in degrees. */
+typedef struct jn_image_ops {
+    int rotation;             /* 0, 90, 180, 270 */
+    int autocrop;             /* trim the uniform border */
+    int enhance;              /* auto-levels plus contrast */
+    int clear_shadow;         /* flatten uneven lighting from phone photos */
+    float strength;           /* 0..1 for enhance and clear_shadow */
+    float crop_x0, crop_y0, crop_x1, crop_y1;   /* normalized; all zero = no crop */
+} jn_image_ops;
+
+typedef enum jn_page_sizing {
+    JN_PAGE_FIT = 0,          /* fixed page size, image scaled to fit the margin box */
+    JN_PAGE_IMAGE = 1         /* page takes the image's aspect ratio */
+} jn_page_sizing;
+
+typedef struct jn_pdf_options {
+    int sizing;               /* jn_page_sizing */
+    float page_width_mm;
+    float page_height_mm;
+    float margin_mm;
+} jn_pdf_options;
+
+typedef struct jn_scan_page {
+    char path[1024];
+    jn_image_ops ops;
+} jn_scan_page;
+
+/* Composes the images into a PDF, imports it, then applies `category_id`
+ * (0 = none) and the tags. Asynchronous: JN_EVENT_SCAN_PROGRESS while pages
+ * are processed and JN_EVENT_SCAN_DONE with the new document id. */
+jn_status jn_scan_to_pdf(jn_lib *lib, const jn_scan_page *pages, int count, const jn_pdf_options *options,
+                         const char *title, jn_id category_id, const char *const *tags, int tag_count,
+                         uint64_t *generation);
+
+/* Processes one page and returns it scaled to fit `max_side` pixels, for the
+ * wizard previews. Blocking. The bitmap stays valid until the next call. */
+jn_status jn_scan_preview(jn_lib *lib, const jn_scan_page *page, int max_side, jn_bitmap *out);
+
+/* Lifecycle ----------------------------------------------------------------- */
+jn_status jn_open(const char *root, jn_lib **out);
+void jn_close(jn_lib *lib);
+const char *jn_version(void);
+const char *jn_last_error(jn_lib *lib);
+int jn_pending_jobs(jn_lib *lib);
+uint64_t jn_free_disk_bytes(jn_lib *lib);
+
+typedef struct jn_config {
+    int move_on_import;
+    int thumbnail_size;
+    int cache_mb;
+    int trash_days;
+    int max_file_mb;
+    int workers;
+    /* Folder for originals; empty keeps them under the library root. */
+    char files_dir[1024];
+} jn_config;
+
+jn_status jn_get_config(jn_lib *lib, jn_config *out);
+jn_status jn_save_config(jn_lib *lib, const jn_config *config);
+
+/* Library location --------------------------------------------------------- */
+/* Absolute path of the folder that holds library.db and config.json. */
+const char *jn_library_root(jn_lib *lib);
+/* Absolute folder that holds files/, trash/ and thumbs/ for originals. */
+const char *jn_files_root(jn_lib *lib);
+
+/* Switches the open library to `root`, creating it when needed. Open viewer
+ * tabs and cached thumbnails belong to the old library; close them first.
+ * Returns the previous root in `previous` when the switch succeeded. */
+jn_status jn_switch_library(jn_lib *lib, const char *root);
+
+/* Events -------------------------------------------------------------------- */
+jn_status jn_poll_events(jn_lib *lib, jn_event *events, int cap, int *count);
+
+/* Import -------------------------------------------------------------------- */
+jn_status jn_import_paths(jn_lib *lib, const char *const *paths, int count, int move_mode,
+                          uint64_t *batch_out);
+void jn_cancel_batch(jn_lib *lib, uint64_t batch);
+
+/* Search (asynchronous; poll the page for the newest generation) ------------ */
+jn_status jn_search(jn_lib *lib, const char *query, int offset, int limit, uint64_t *generation);
+jn_status jn_search_ex(jn_lib *lib, const char *query, int offset, int limit, jn_id category_id,
+                       jn_id tag_id, const char *sort, uint64_t *generation);
+jn_status jn_search_page(jn_lib *lib, uint64_t generation, jn_result_page **out);
+int jn_result_count(const jn_result_page *page);
+int jn_result_total(const jn_result_page *page);
+/* Nonzero when the total stopped at the cap; display it as "10000+". */
+int jn_result_total_capped(const jn_result_page *page);
+const jn_hit *jn_result_hit(const jn_result_page *page, int index);
+void jn_result_free(jn_result_page *page);
+
+/* Documents ----------------------------------------------------------------- */
+jn_status jn_get_doc(jn_lib *lib, jn_id id, jn_doc *out);
+jn_status jn_update_doc(jn_lib *lib, jn_id id, const jn_doc_patch *patch);
+jn_status jn_set_tags(jn_lib *lib, jn_id id, const char *const *names, int count);
+jn_status jn_set_category(jn_lib *lib, jn_id id, jn_id category_id);   /* 0 clears */
+jn_status jn_trash_doc(jn_lib *lib, jn_id id);
+jn_status jn_restore_doc(jn_lib *lib, jn_id id);
+jn_status jn_purge_doc(jn_lib *lib, jn_id id);
+jn_status jn_purge_trash(jn_lib *lib);
+
+/* Organization -------------------------------------------------------------- */
+jn_status jn_list_categories(jn_lib *lib, jn_category *out, int cap, int *count);
+jn_status jn_create_category(jn_lib *lib, const char *name, jn_id parent_id, jn_id *out_id);
+jn_status jn_rename_category(jn_lib *lib, jn_id id, const char *name);
+jn_status jn_delete_category(jn_lib *lib, jn_id id);
+jn_status jn_list_tags(jn_lib *lib, jn_tag *out, int cap, int *count);
+jn_status jn_ensure_tag(jn_lib *lib, const char *name, jn_id *out_id);
+jn_status jn_delete_tag(jn_lib *lib, jn_id id);
+jn_status jn_list_audit(jn_lib *lib, jn_audit_entry *out, int cap, int *count);
+
+/* Classification ------------------------------------------------------------ */
+jn_status jn_list_rules(jn_lib *lib, jn_rule *out, int cap, int *count);
+jn_status jn_save_rule(jn_lib *lib, const jn_rule *rule, jn_id *out_id);
+jn_status jn_delete_rule(jn_lib *lib, jn_id id);
+jn_status jn_run_rules(jn_lib *lib, int dry_run);
+jn_status jn_get_rule_preview(jn_lib *lib, jn_rule_preview *out);
+
+/* Storage and maintenance --------------------------------------------------- */
+jn_status jn_refresh_stats(jn_lib *lib);
+jn_status jn_get_stats(jn_lib *lib, jn_stats *out);
+jn_status jn_start_integrity(jn_lib *lib, int full_hash);
+jn_status jn_get_integrity(jn_lib *lib, jn_integrity *out);
+jn_status jn_start_backup(jn_lib *lib, const char *destination);
+jn_status jn_reindex(jn_lib *lib);
+jn_status jn_thumb_path(jn_lib *lib, jn_id id, char *out, int cap);
+/* Absolute path of the stored original, for tools that re-read the file. */
+jn_status jn_doc_path(jn_lib *lib, jn_id id, char *out, int cap);
+
+/* Viewer -------------------------------------------------------------------- */
+jn_status jn_view_open(jn_lib *lib, jn_id id, jn_view **out);
+void jn_view_close(jn_view *view);
+jn_status jn_view_info(jn_view *view, int *pages, int *ready, int *failed, char *error, int cap);
+jn_status jn_view_get_page(jn_view *view, int page, float scale, jn_bitmap *out);
+jn_status jn_view_page_size(jn_view *view, int page, float *width, float *height);
+uint64_t jn_view_find_text(jn_view *view, int page, const char *needle);
+int jn_view_find_hits(jn_view *view, jn_rect *out, int cap);   /* -1 while searching */
+void jn_view_page_text(jn_view *view, int page, char *out, int cap);
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif /* JOCASTA_API_H */

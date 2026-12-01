@@ -1,0 +1,214 @@
+// Composition root: repository, content store, jobs, search, viewer sessions.
+// The C facade (and later the LAN server) sit on top of this class only.
+#pragma once
+
+#include <atomic>
+#include <cstdint>
+#include <filesystem>
+#include <memory>
+#include <mutex>
+#include <optional>
+#include <set>
+#include <string>
+#include <vector>
+
+#include "app/events.h"
+#include "common.h"
+#include "db/repo.h"
+#include "imaging/process.h"
+#include "ingest/ingest.h"
+#include "jobs/job_queue.h"
+#include "pdf/build_pdf.h"
+#include "print/composer.h"
+#include "print/print_types.h"
+#include "render/engine.h"
+#include "render/page_cache.h"
+#include "search/search_service.h"
+#include "storage/blob_store.h"
+#include "storage/integrity.h"
+
+namespace jocasta {
+
+struct LibraryConfig {
+    std::string import_mode = "copy";        // copy | move
+    std::string files_dir;                   // originals; empty = <library>/files
+    int thumbnail_size = 256;
+    int cache_mb = 256;
+    int trash_retention_days = 30;
+    int max_file_mb = 2048;
+    int workers = 0;                          // 0 = cores - 1, at least 2
+    RenderLimits limits;
+};
+
+struct ViewHandle {
+    int64_t document_id = 0;
+    std::string mime;
+    std::filesystem::path path;
+    std::unique_ptr<IViewEngine> engine;
+    int pages = 0;
+    std::atomic<bool> ready{false};
+    std::atomic<bool> failed{false};
+    std::atomic<bool> closed{false};
+    std::string error;
+    std::mutex engine_mu;
+    std::mutex text_mu;
+    std::vector<RectF> text_hits;
+    std::string find_needle;
+    std::atomic<bool> find_done{true};
+    uint64_t find_generation = 0;
+};
+
+struct RulePreviewRow {
+    int64_t document_id = 0;
+    std::string title;
+    std::string category;
+    std::vector<std::string> tags;
+    std::vector<std::string> rules;
+};
+
+struct RulePreview {
+    std::vector<RulePreviewRow> rows;
+    int scanned = 0;
+    int matched = 0;
+    bool dry_run = true;
+    bool done = false;
+    std::string error;
+};
+
+class Library {
+public:
+    Library();
+    ~Library();
+
+    Status open(const std::filesystem::path& root, LibraryConfig config = {});
+    void close();
+    bool is_open() const { return open_; }
+    const std::filesystem::path& root() const { return root_; }
+    // Where originals live: <root>/files unless config files_dir points elsewhere.
+    const std::filesystem::path& files_root() const;
+    LibraryConfig config() const;
+    Status save_config(const LibraryConfig& config);
+
+    EventSink& events() { return events_; }
+    int pending_jobs() const { return jobs_->pending(); }
+
+    // Import (Section 9). Returns a batch generation for progress events.
+    uint64_t import_paths(const std::vector<std::string>& paths, std::optional<bool> move = std::nullopt);
+    void cancel_batch(uint64_t generation);
+
+    // Search: queue and poll. The last result for a generation is cached.
+    uint64_t search(std::string raw, int offset, int limit, int64_t category_id = 0, int64_t tag_id = 0,
+                    std::string sort = {});
+    bool search_result(uint64_t generation, std::shared_ptr<SearchPage>& out);
+    std::string last_error() const;
+
+    // Reads (fast, used by the UI outside the frame loop when cached).
+    Result<Document> document(int64_t id);
+    Result<std::vector<Category>> categories();
+    Result<std::vector<Tag>> tags();
+    Result<std::vector<Rule>> rules();
+    Result<std::vector<AuditEntry>> audit(int limit = 100);
+
+    // Mutations.
+    Status update_document(int64_t id, const DocPatch& patch);
+    Status set_tags(int64_t id, const std::vector<std::string>& tags);
+    Status set_category(int64_t id, std::optional<int64_t> category_id);
+    Status trash_document(int64_t id);
+    Status restore_document(int64_t id);
+    Status purge_document(int64_t id);
+    Status purge_all_trash();
+    Status create_category(std::string_view name, std::optional<int64_t> parent, int64_t* out_id);
+    Status rename_category(int64_t id, std::string_view name);
+    Status delete_category(int64_t id);
+    Status ensure_tag(std::string_view name, int64_t* out_id);
+    Status delete_tag(int64_t id);
+    Status save_rule(const Rule& rule, int64_t* out_id);
+    Status delete_rule(int64_t id);
+
+    // Long-running operations, run on workers and reported by events.
+    void refresh_stats();
+    std::shared_ptr<LibraryStats> stats();
+    void start_integrity(bool full_hash);
+    std::shared_ptr<IntegrityReport> integrity();
+    void start_backup(const std::filesystem::path& destination);
+    void reindex_search();
+    void start_rules(bool dry_run, const std::vector<int64_t>& document_ids);
+    std::shared_ptr<RulePreview> rules_preview();
+
+    // Viewer sessions.
+    std::shared_ptr<ViewHandle> open_view(int64_t document_id);
+    void close_view(const std::shared_ptr<ViewHandle>& view);
+    std::shared_ptr<const Bitmap> get_page(const std::shared_ptr<ViewHandle>& view, int page, float scale,
+                                           bool* pending, bool* failed, std::string* error);
+    uint64_t find_text(const std::shared_ptr<ViewHandle>& view, int page, std::string needle);
+    bool find_results(const std::shared_ptr<ViewHandle>& view, std::vector<RectF>& hits);
+    std::string page_text(const std::shared_ptr<ViewHandle>& view, int page);
+    SizeF page_size(const std::shared_ptr<ViewHandle>& view, int page);
+
+    std::filesystem::path thumbnail_path(int64_t document_id);
+    std::filesystem::path original_path(int64_t document_id);
+    uint64_t free_disk_bytes();
+
+    // Printing (Section 12 extension). The composed PDF is the print payload.
+    Result<std::vector<PrinterInfo>> printers();
+    // Renders one composed sheet asynchronously; returns a generation to poll
+    // with print_preview_result().
+    uint64_t print_preview(const std::vector<int64_t>& documents, const PrintOptions& options, int sheet,
+                           int dpi);
+    bool print_preview_result(uint64_t generation, std::shared_ptr<const Bitmap>& out);
+    // Composes every sheet and sends it to CUPS. Progress arrives as events.
+    uint64_t print_start(const std::vector<int64_t>& documents, const PrintOptions& options);
+    // Writes the same composition to `path`; synchronous, used by Export.
+    Status print_export(const std::vector<int64_t>& documents, const PrintOptions& options,
+                        const std::filesystem::path& path);
+
+    // Scan to PDF: process images, assemble one PDF, import it into the library
+    // and apply a category and tags. Runs on a worker; the result arrives as
+    // JN_EVENT_PDF_DONE with the new document id and any error message.
+    struct ScanPage {
+        std::filesystem::path path;   // source image on disk
+        ImageOps ops;                 // per-page processing
+    };
+    struct ScanRequest {
+        std::vector<ScanPage> pages;
+        PdfBuildOptions build;
+        std::string title;            // empty = from the first image name
+        int64_t category_id = 0;      // 0 leaves the imported PDF uncategorized
+        std::vector<std::string> tags;
+    };
+    uint64_t scan_to_pdf(ScanRequest request);
+
+private:
+    void load_config();
+    void queue_followups(int64_t document_id, std::string_view mime);
+    void apply_text_rules(int64_t document_id, std::string_view body);
+    void set_last_error(std::string error);
+
+    std::filesystem::path root_;
+    LibraryConfig config_;
+    bool open_ = false;
+    std::unique_ptr<IDocumentRepo> repo_;
+    std::unique_ptr<BlobStore> store_;
+    std::unique_ptr<JobQueue> jobs_;
+    std::unique_ptr<SearchService> search_;
+    PageCache cache_;
+    EventSink events_;
+    std::atomic<uint64_t> next_generation_{1};
+
+    mutable std::mutex state_mu_;
+    std::shared_ptr<SearchPage> last_search_;
+    uint64_t last_search_gen_ = 0;
+    std::shared_ptr<LibraryStats> stats_;
+    std::shared_ptr<IntegrityReport> integrity_;
+    std::shared_ptr<RulePreview> rules_preview_;
+    std::shared_ptr<const Bitmap> print_preview_;
+    uint64_t print_preview_gen_ = 0;
+    std::string last_error_;
+    std::atomic<bool> integrity_running_{false};
+    std::atomic<bool> rules_running_{false};
+    std::mutex inflight_mu_;
+    std::set<std::string> inflight_;
+    std::set<std::string> failed_renders_;
+};
+
+}  // namespace jocasta
