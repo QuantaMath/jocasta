@@ -71,6 +71,7 @@ jobs:
             mingw-w64-ucrt-x86_64-pkgconf
             mingw-w64-ucrt-x86_64-sqlite3
             mingw-w64-ucrt-x86_64-libmupdf
+            mingw-w64-ucrt-x86_64-nsis
 
       - name: Resolve version
         id: version
@@ -102,15 +103,11 @@ jobs:
           cp third_party/mupdf/licenses/COPYRIGHT dist-win/licenses/MuPDF-COPYRIGHT
           cp third_party/cui/LICENSE dist-win/licenses/CUI-LICENSE
 
-      - name: Install NSIS
-        shell: pwsh
-        run: choco install nsis -y --no-progress
-
       - name: Build installer
-        shell: pwsh
+        shell: msys2 {0}
         run: |
-          pwsh -NoProfile -ExecutionPolicy Bypass -File packaging/windows/build-installer.ps1 `
-            -Version "${{ steps.version.outputs.value }}" -DistDir dist-win -OutDir .
+          bash packaging/windows/build-installer.sh \
+            "${{ steps.version.outputs.value }}" dist-win .
 
       - name: Upload installer
         uses: actions/upload-artifact@v4

@@ -62,5 +62,6 @@ git push origin main v0.2.0
   or newer. MuPDF is AGPL-3.0; the source for the released binaries is this
   repository, and `THIRD_PARTY.md` lists the licenses.
 - The Windows installer bundles the MSYS2 runtime DLLs and the license files.
+  The workflow installs NSIS from the MSYS2 UCRT64 repository.
 - A failed build can be retried from the Actions run page. The tag and release
   stay in place; rerunning does not create a duplicate release.

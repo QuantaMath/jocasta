@@ -52,7 +52,7 @@ installer is built from an MSYS2 UCRT64 tree with NSIS:
 
 ```
 bash packaging/windows/collect-dlls.sh build-release/jocasta.exe dist-win
-pwsh packaging/windows/build-installer.ps1 -Version 0.1.0
+bash packaging/windows/build-installer.sh 0.1.0 dist-win .
 ```
 
 GitHub Actions runs CI on every push and pull request. A `v*` tag builds both
