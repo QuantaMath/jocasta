@@ -70,7 +70,7 @@ std::vector<jn_event> poll_scan_done(jn_lib* lib, uint64_t generation, int timeo
 TEST_CASE("C facade: open, import, search, view") {
     TempDir dir;
     jn_lib* lib = nullptr;
-    REQUIRE(jn_open((dir.path / "lib").c_str(), &lib).code == JN_OK);
+    REQUIRE(jn_open(jocasta::path_to_utf8(dir.path / "lib").c_str(), &lib).code == JN_OK);
     REQUIRE(lib);
     CHECK(std::string(jn_version()).size() >= 3);
 
@@ -150,7 +150,7 @@ TEST_CASE("C facade: open, import, search, view") {
 TEST_CASE("C facade: selected images become one PDF") {
     TempDir dir;
     jn_lib* lib = nullptr;
-    REQUIRE(jn_open((dir.path / "lib").c_str(), &lib).code == JN_OK);
+    REQUIRE(jn_open(jocasta::path_to_utf8(dir.path / "lib").c_str(), &lib).code == JN_OK);
 
     std::string path = data_path("photo.png").string();
     const char* paths[] = {path.c_str()};
@@ -210,7 +210,7 @@ TEST_CASE("C facade: selected images become one PDF") {
 TEST_CASE("C facade: scan_to_pdf_ex files one document per page") {
     TempDir dir;
     jn_lib* lib = nullptr;
-    REQUIRE(jn_open((dir.path / "lib").c_str(), &lib).code == JN_OK);
+    REQUIRE(jn_open(jocasta::path_to_utf8(dir.path / "lib").c_str(), &lib).code == JN_OK);
 
     const auto first = dir.path / "first.png";
     const auto second = dir.path / "second.png";
@@ -218,8 +218,8 @@ TEST_CASE("C facade: scan_to_pdf_ex files one document per page") {
     REQUIRE(jocasta::write_png_file(second, solid_bitmap(80, 60, 40, 40, 220)));
 
     jn_scan_page pages[2] = {};
-    snprintf(pages[0].path, sizeof pages[0].path, "%s", first.c_str());
-    snprintf(pages[1].path, sizeof pages[1].path, "%s", second.c_str());
+    snprintf(pages[0].path, sizeof pages[0].path, "%s", jocasta::path_to_utf8(first).c_str());
+    snprintf(pages[1].path, sizeof pages[1].path, "%s", jocasta::path_to_utf8(second).c_str());
 
     jn_pdf_options options = {};
     options.sizing = JN_PAGE_FIT;
@@ -254,7 +254,7 @@ TEST_CASE("C facade: scan_to_pdf_ex files one document per page") {
 TEST_CASE("C facade: scan validation rejects bad operations and arguments") {
     TempDir dir;
     jn_lib* lib = nullptr;
-    REQUIRE(jn_open((dir.path / "lib").c_str(), &lib).code == JN_OK);
+    REQUIRE(jn_open(jocasta::path_to_utf8(dir.path / "lib").c_str(), &lib).code == JN_OK);
 
     std::string path = data_path("photo.png").string();
     jn_scan_page page = {};
@@ -302,12 +302,12 @@ TEST_CASE("C facade: scan validation rejects bad operations and arguments") {
 TEST_CASE("C facade: detect_regions validates, zeroes the count and truncates") {
     TempDir dir;
     jn_lib* lib = nullptr;
-    REQUIRE(jn_open((dir.path / "lib").c_str(), &lib).code == JN_OK);
+    REQUIRE(jn_open(jocasta::path_to_utf8(dir.path / "lib").c_str(), &lib).code == JN_OK);
 
     const auto scene_path = dir.path / "two-sheets.png";
     REQUIRE(jocasta::write_png_file(scene_path, two_sheet_scene()));
     jn_scan_page page = {};
-    snprintf(page.path, sizeof page.path, "%s", scene_path.c_str());
+    snprintf(page.path, sizeof page.path, "%s", jocasta::path_to_utf8(scene_path).c_str());
     jn_rect rects[8] = {};
 
     int count = -1;
