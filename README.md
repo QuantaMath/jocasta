@@ -8,6 +8,13 @@ search, a PDF and image viewer, classification rules, and storage control.
 The core is C++20, the interface is C99 on top of CUI, and the two meet at a
 plain C facade (`include/jocasta_api.h`). Data lives in SQLite with FTS5.
 
+## Download
+
+- Linux: [Jocasta-x86_64.AppImage](https://github.com/QuantaMath/jocasta/releases/latest/download/Jocasta-x86_64.AppImage) — `chmod +x` and run.
+- Windows: [Jocasta-Setup.exe](https://github.com/QuantaMath/jocasta/releases/latest/download/Jocasta-Setup.exe).
+- Checksums: [SHA256SUMS](https://github.com/QuantaMath/jocasta/releases/latest/download/SHA256SUMS).
+- Every release: [github.com/QuantaMath/jocasta/releases](https://github.com/QuantaMath/jocasta/releases).
+
 ## Build
 
 Requirements: CMake 3.20+, a C++20 compiler, a C99 compiler, SQLite3
@@ -50,8 +57,10 @@ pwsh packaging/windows/build-installer.ps1 -Version 0.1.0
 
 GitHub Actions runs CI on every push and pull request. A `v*` tag builds both
 packages and attaches them to a GitHub release; `workflow_dispatch` builds the
-same artifacts without publishing. MuPDF is AGPL-3.0, so distributed binaries
-carry that license; see `THIRD_PARTY.md`.
+same artifacts without publishing. Cut a release with
+`./scripts/release.sh 0.2.0`; [RELEASING.md](RELEASING.md) describes the flow.
+MuPDF is AGPL-3.0, so distributed binaries carry that license; see
+`THIRD_PARTY.md`.
 
 ## Run
 

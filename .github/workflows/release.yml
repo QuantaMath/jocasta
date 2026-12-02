@@ -132,6 +132,15 @@ jobs:
           path: artifacts
           merge-multiple: true
 
+      - name: Add stable download names and checksums
+        run: |
+          cd artifacts
+          version="${GITHUB_REF_NAME#v}"
+          cp "Jocasta-${version}-x86_64.AppImage" Jocasta-x86_64.AppImage
+          cp "Jocasta-${version}-Setup.exe" Jocasta-Setup.exe
+          sha256sum Jocasta-x86_64.AppImage Jocasta-Setup.exe > SHA256SUMS
+          cat SHA256SUMS
+
       - name: Publish GitHub release
         uses: softprops/action-gh-release@v2
         with:
