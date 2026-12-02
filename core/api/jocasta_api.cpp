@@ -1,6 +1,7 @@
 #include "jocasta_api.h"
 
 #include <algorithm>
+#include <cmath>
 #include <cstring>
 #include <filesystem>
 #include <memory>
@@ -8,6 +9,7 @@
 #include <vector>
 
 #include "app/library.h"
+#include "imaging/detect.h"
 #include "imaging/load.h"
 #include "imaging/process.h"
 #include "db/repo.h"
@@ -241,75 +243,195 @@ jn_status jn_print_export(jn_lib* lib, const jn_id* documents, int count, const 
     return make_status(lib->lib.print_export(ids, to_options(*options), path));
 }
 
+namespace {
+
+constexpr int kMaxScanPages = 4096;
+constexpr int kMaxScanTags = 256;
+constexpr size_t kMaxScanTitle = 4096;
+constexpr size_t kMaxScanTag = 1024;
+
+Status validate_rotation(int rotation) {
+    switch (rotation) {
+        case 0:
+        case 90:
+        case 180:
+        case 270: return Status::success();
+    }
+    return Status::error(Error::invalid_argument, "rotation must be 0, 90, 180 or 270");
+}
+
+// A rectangle is either completely unset or a finite, normalized box.
+Status validate_rect(const float (&r)[4], const char* name) {
+    if (r[0] == 0.0f && r[1] == 0.0f && r[2] == 0.0f && r[3] == 0.0f) return Status::success();
+    for (float value : r)
+        if (!std::isfinite(value))
+            return Status::error(Error::invalid_argument, std::string(name) + " must be finite");
+    if (r[0] < 0.0f || r[1] < 0.0f || r[2] > 1.0f || r[3] > 1.0f)
+        return Status::error(Error::invalid_argument, std::string(name) + " must stay within 0..1");
+    if (!(r[2] > r[0]) || !(r[3] > r[1]))
+        return Status::error(Error::invalid_argument, std::string(name) + " needs x1 > x0 and y1 > y0");
+    return Status::success();
+}
+
+Status validate_ops(const jn_image_ops& in) {
+    if (auto st = validate_rotation(in.rotation); !st) return st;
+    if (!std::isfinite(in.strength))
+        return Status::error(Error::invalid_argument, "strength must be finite");
+    const float region[4] = {in.region_x0, in.region_y0, in.region_x1, in.region_y1};
+    if (auto st = validate_rect(region, "region"); !st) return st;
+    const float crop[4] = {in.crop_x0, in.crop_y0, in.crop_x1, in.crop_y1};
+    return validate_rect(crop, "crop");
+}
+
+jocasta::ImageOps to_image_ops(const jn_image_ops& in) {
+    jocasta::ImageOps ops;
+    ops.rotation = in.rotation;
+    ops.autocrop = in.autocrop != 0;
+    ops.enhance = in.enhance != 0;
+    ops.clear_shadow = in.clear_shadow != 0;
+    // 0 keeps the documented default; the rest is clamped to the valid range.
+    const float strength = std::clamp(in.strength, 0.0f, 1.0f);
+    ops.strength = strength > 0.0f ? strength : 0.6f;
+    ops.region_x0 = in.region_x0;
+    ops.region_y0 = in.region_y0;
+    ops.region_x1 = in.region_x1;
+    ops.region_y1 = in.region_y1;
+    ops.crop_x0 = in.crop_x0;
+    ops.crop_y0 = in.crop_y0;
+    ops.crop_x1 = in.crop_x1;
+    ops.crop_y1 = in.crop_y1;
+    return ops;
+}
+
+}  // namespace
+
+jn_status jn_scan_to_pdf_ex(jn_lib* lib, const jn_scan_page* pages, int count, const jn_pdf_options* options,
+                            const char* title, jn_id category_id, const char* const* tags, int tag_count,
+                            uint64_t* generation, int pdfs_per_page) {
+    if (generation) *generation = 0;
+    try {
+        if (!lib || !pages || count <= 0 || !generation)
+            return make_status(Status::error(Error::invalid_argument, "bad scan request"));
+        if (count > kMaxScanPages)
+            return make_status(Status::error(Error::invalid_argument, "a scan holds at most 4096 pages"));
+        if (tag_count < 0 || tag_count > kMaxScanTags)
+            return make_status(Status::error(Error::invalid_argument, "tag_count must be 0..256"));
+        if (tag_count > 0 && !tags)
+            return make_status(Status::error(Error::invalid_argument, "tags is null"));
+        if (title && ::strnlen(title, kMaxScanTitle) == kMaxScanTitle)
+            return make_status(Status::error(Error::invalid_argument, "title must be at most 4095 bytes"));
+        for (int i = 0; i < tag_count; i++)
+            if (tags[i] && ::strnlen(tags[i], kMaxScanTag) == kMaxScanTag)
+                return make_status(
+                    Status::error(Error::invalid_argument, "a tag must be at most 1023 bytes"));
+
+        Library::ScanRequest request;
+        request.pages.reserve(static_cast<size_t>(count));
+        for (int i = 0; i < count; i++) {
+            const size_t path_len = ::strnlen(pages[i].path, sizeof pages[i].path);
+            if (path_len == sizeof pages[i].path)
+                return make_status(Status::error(Error::invalid_argument, "a page path is not NUL-terminated"));
+            if (path_len == 0)
+                return make_status(Status::error(Error::invalid_argument, "a page has no image path"));
+            if (auto st = validate_ops(pages[i].ops); !st) return make_status(st);
+            Library::ScanPage page;
+            page.path = std::string(pages[i].path, path_len);
+            page.ops = to_image_ops(pages[i].ops);
+            request.pages.push_back(std::move(page));
+        }
+        if (options) {
+            request.build.sizing = options->sizing == JN_PAGE_IMAGE ? jocasta::PageSizing::image_size
+                                                                   : jocasta::PageSizing::fit_page;
+            request.build.page_width_mm = options->page_width_mm > 0 ? options->page_width_mm : 210.0f;
+            request.build.page_height_mm = options->page_height_mm > 0 ? options->page_height_mm : 297.0f;
+            request.build.margin_mm = options->margin_mm > 0 ? options->margin_mm : 10.0f;
+        }
+        request.pdfs_per_page = pdfs_per_page != 0;
+        if (title) request.title = title;
+        request.category_id = category_id;
+        for (int i = 0; i < tag_count; i++)
+            if (tags[i] && tags[i][0]) request.tags.emplace_back(tags[i]);
+        uint64_t gen = lib->lib.scan_to_pdf(std::move(request));
+        if (!gen) return make_status(Status::error(Error::conflict, "the library is not open"));
+        *generation = gen;
+        return ok_status();
+    } catch (const std::exception& e) {
+        return make_status(Status::error(Error::internal, std::string("scan request failed: ") + e.what()));
+    } catch (...) {
+        return make_status(Status::error(Error::internal, "scan request failed"));
+    }
+}
+
 jn_status jn_scan_to_pdf(jn_lib* lib, const jn_scan_page* pages, int count, const jn_pdf_options* options,
                          const char* title, jn_id category_id, const char* const* tags, int tag_count,
                          uint64_t* generation) {
-    if (!lib || !pages || count <= 0 || !generation)
-        return make_status(Status::error(Error::invalid_argument, "bad scan request"));
-    Library::ScanRequest request;
-    request.pages.reserve(static_cast<size_t>(count));
-    for (int i = 0; i < count; i++) {
-        if (!pages[i].path[0])
-            return make_status(Status::error(Error::invalid_argument, "a page has no image path"));
-        Library::ScanPage page;
-        page.path = pages[i].path;
-        const jn_image_ops& in = pages[i].ops;
-        page.ops.rotation = in.rotation;
-        page.ops.autocrop = in.autocrop != 0;
-        page.ops.enhance = in.enhance != 0;
-        page.ops.clear_shadow = in.clear_shadow != 0;
-        page.ops.strength = in.strength > 0 ? in.strength : 0.6f;
-        page.ops.crop_x0 = in.crop_x0;
-        page.ops.crop_y0 = in.crop_y0;
-        page.ops.crop_x1 = in.crop_x1;
-        page.ops.crop_y1 = in.crop_y1;
-        request.pages.push_back(std::move(page));
-    }
-    if (options) {
-        request.build.sizing = options->sizing == JN_PAGE_IMAGE ? jocasta::PageSizing::image_size
-                                                               : jocasta::PageSizing::fit_page;
-        request.build.page_width_mm = options->page_width_mm > 0 ? options->page_width_mm : 210.0f;
-        request.build.page_height_mm = options->page_height_mm > 0 ? options->page_height_mm : 297.0f;
-        request.build.margin_mm = options->margin_mm > 0 ? options->margin_mm : 10.0f;
-    }
-    if (title) request.title = title;
-    request.category_id = category_id;
-    for (int i = 0; i < tag_count; i++)
-        if (tags && tags[i] && tags[i][0]) request.tags.emplace_back(tags[i]);
-    uint64_t gen = lib->lib.scan_to_pdf(std::move(request));
-    if (!gen) return make_status(Status::error(Error::conflict, "the library is not open"));
-    *generation = gen;
-    return ok_status();
+    return jn_scan_to_pdf_ex(lib, pages, count, options, title, category_id, tags, tag_count, generation, 0);
 }
 
 jn_status jn_scan_preview(jn_lib* lib, const jn_scan_page* page, int max_side, jn_bitmap* out) {
-    if (!lib || !page || !page->path[0] || !out)
-        return make_status(Status::error(Error::invalid_argument, "bad preview request"));
-    auto bitmap = jocasta::load_image_rgba(page->path, lib->lib.config().limits.max_image_megapixels);
-    if (!bitmap) return make_status(bitmap.status());
-    jocasta::ImageOps ops;
-    ops.rotation = page->ops.rotation;
-    ops.autocrop = page->ops.autocrop != 0;
-    ops.enhance = page->ops.enhance != 0;
-    ops.clear_shadow = page->ops.clear_shadow != 0;
-    ops.strength = page->ops.strength > 0 ? page->ops.strength : 0.6f;
-    ops.crop_x0 = page->ops.crop_x0;
-    ops.crop_y0 = page->ops.crop_y0;
-    ops.crop_x1 = page->ops.crop_x1;
-    ops.crop_y1 = page->ops.crop_y1;
-    if (auto st = jocasta::process_image(*bitmap, ops); !st) return make_status(st);
-    if (max_side > 0 && (bitmap->width > max_side || bitmap->height > max_side)) {
-        const float scale = static_cast<float>(max_side) /
-                            static_cast<float>(std::max(bitmap->width, bitmap->height));
-        *bitmap = jocasta::resize_rgba(*bitmap, static_cast<int>(bitmap->width * scale),
-                                       static_cast<int>(bitmap->height * scale));
+    try {
+        if (!lib || !page || !page->path[0] || !out)
+            return make_status(Status::error(Error::invalid_argument, "bad preview request"));
+        if (auto st = validate_ops(page->ops); !st) return make_status(st);
+        auto bitmap = jocasta::load_image_rgba(page->path, lib->lib.config().limits.max_image_megapixels);
+        if (!bitmap) return make_status(bitmap.status());
+        if (auto st = jocasta::process_image(*bitmap, to_image_ops(page->ops)); !st) return make_status(st);
+        if (max_side > 0 && (bitmap->width > max_side || bitmap->height > max_side)) {
+            const float scale = static_cast<float>(max_side) /
+                                static_cast<float>(std::max(bitmap->width, bitmap->height));
+            *bitmap = jocasta::resize_rgba(*bitmap, static_cast<int>(bitmap->width * scale),
+                                           static_cast<int>(bitmap->height * scale));
+        }
+        lib->preview = std::make_shared<const jocasta::Bitmap>(std::move(*bitmap));
+        out->pixels = lib->preview->pixels.data();
+        out->width = lib->preview->width;
+        out->height = lib->preview->height;
+        out->stride = lib->preview->stride;
+        return ok_status();
+    } catch (const std::exception& e) {
+        return make_status(Status::error(Error::internal, std::string("preview failed: ") + e.what()));
+    } catch (...) {
+        return make_status(Status::error(Error::internal, "preview failed"));
     }
-    lib->preview = std::make_shared<const jocasta::Bitmap>(std::move(*bitmap));
-    out->pixels = lib->preview->pixels.data();
-    out->width = lib->preview->width;
-    out->height = lib->preview->height;
-    out->stride = lib->preview->stride;
-    return ok_status();
+}
+
+jn_status jn_detect_regions(jn_lib* lib, const jn_scan_page* page, float sensitivity,
+                            jn_rect* out, int cap, int* count) {
+    if (count) *count = 0;
+    try {
+        if (!lib || !page || !page->path[0] || !out || cap <= 0 || !count)
+            return make_status(Status::error(Error::invalid_argument, "bad detect request"));
+        if (!std::isfinite(sensitivity))
+            return make_status(Status::error(Error::invalid_argument, "sensitivity must be finite"));
+        if (auto st = validate_rotation(page->ops.rotation); !st) return make_status(st);
+        // Blocking: full decode, rotate and scan on the calling thread. Boxes
+        // must match what the wizard shows, so rotate first and measure there.
+        auto bitmap = jocasta::load_image_rgba(page->path, lib->lib.config().limits.max_image_megapixels);
+        if (!bitmap) return make_status(bitmap.status());
+        // Detection only needs a small image. Downscale before rotating so a
+        // large phone photo does not allocate a second full-resolution copy.
+        const int longest = std::max(bitmap->width, bitmap->height);
+        if (longest > 320) {
+            const float scale = 320.0f / static_cast<float>(longest);
+            *bitmap = jocasta::resize_rgba(*bitmap, std::max(1, static_cast<int>(std::lround(bitmap->width * scale))),
+                                           std::max(1, static_cast<int>(std::lround(bitmap->height * scale))));
+        }
+        if (auto st = jocasta::rotate_image(*bitmap, page->ops.rotation); !st) return make_status(st);
+        auto regions = jocasta::detect_regions(
+            *bitmap, {.sensitivity = std::clamp(sensitivity, 0.0f, 1.0f), .min_area = 0.02f});
+        *count = static_cast<int>(std::min<size_t>(regions.size(), static_cast<size_t>(cap)));
+        for (int i = 0; i < *count; i++) {
+            out[i].x = regions[static_cast<size_t>(i)].x0;
+            out[i].y = regions[static_cast<size_t>(i)].y0;
+            out[i].width = regions[static_cast<size_t>(i)].width();
+            out[i].height = regions[static_cast<size_t>(i)].height();
+        }
+        return ok_status();
+    } catch (const std::exception& e) {
+        return make_status(Status::error(Error::internal, std::string("detect failed: ") + e.what()));
+    } catch (...) {
+        return make_status(Status::error(Error::internal, "detect failed"));
+    }
 }
 
 const char* jn_last_error(jn_lib* lib) {

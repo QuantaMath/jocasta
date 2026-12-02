@@ -1,10 +1,16 @@
 #include "doctest.h"
 
 #include <chrono>
+#include <filesystem>
 #include <fstream>
+#include <random>
+#include <string>
 #include <thread>
+#include <vector>
 
 #include "app/library.h"
+#include "imaging/detect.h"
+#include "render/thumbs.h"
 #include "test_util.h"
 
 using namespace jocasta;
@@ -21,6 +27,66 @@ bool wait_event(Library& lib, EventType type, int timeout_ms = 15000) {
         std::this_thread::sleep_for(std::chrono::milliseconds(5));
     }
     return false;
+}
+
+// Collects the scan_done events of one generation until the terminal one.
+std::vector<Event> collect_scan_events(Library& lib, uint64_t generation, int timeout_ms = 30000) {
+    std::vector<Event> done;
+    auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms);
+    while (std::chrono::steady_clock::now() < deadline) {
+        Event ev;
+        while (lib.events().pop(ev)) {
+            if (ev.type != EventType::scan_done || ev.generation != generation) continue;
+            done.push_back(ev);
+            if (ev.code != 0 || ev.current >= ev.total) return done;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    }
+    return done;
+}
+
+void drain_jobs(Library& lib, int timeout_ms = 30000) {
+    auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms);
+    while (std::chrono::steady_clock::now() < deadline && lib.pending_jobs() > 0)
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+}
+
+int wait_page_count(Library& lib, int64_t id, int timeout_ms = 15000) {
+    auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms);
+    while (std::chrono::steady_clock::now() < deadline) {
+        auto doc = lib.document(id);
+        if (doc && doc->page_count > 0) return doc->page_count;
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+    return 0;
+}
+
+int64_t document_count(Library& lib, int timeout_ms = 15000) {
+    lib.refresh_stats();
+    auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms);
+    while (std::chrono::steady_clock::now() < deadline) {
+        auto stats = lib.stats();
+        if (stats) return stats->total_documents;
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+    return -1;
+}
+
+Bitmap solid_page(int w, int h, uint8_t r, uint8_t g, uint8_t b) {
+    Bitmap bitmap;
+    bitmap.width = w;
+    bitmap.height = h;
+    bitmap.stride = w * 4;
+    bitmap.pixels.assign(static_cast<size_t>(w) * h * 4, 0);
+    for (int y = 0; y < h; y++)
+        for (int x = 0; x < w; x++) {
+            uint8_t* p = &bitmap.pixels[(static_cast<size_t>(y) * w + x) * 4];
+            p[0] = r;
+            p[1] = g;
+            p[2] = b;
+            p[3] = 255;
+        }
+    return bitmap;
 }
 
 }  // namespace
@@ -82,6 +148,79 @@ TEST_CASE("library imports end to end, indexes text and creates thumbnails") {
     CHECK(lib.document(doc->id).status().code == Error::not_found);
 }
 
+TEST_CASE("one photo of two sheets becomes two pages or two documents") {
+    TempDir dir;
+    // White desk, two dark sheets side by side.
+    Bitmap scene;
+    scene.width = 600;
+    scene.height = 400;
+    scene.stride = scene.width * 4;
+    scene.pixels.assign(static_cast<size_t>(scene.stride) * scene.height, 255);
+    auto paint = [&](int x0, int x1, uint8_t r) {
+        for (int y = 60; y < 340; y++)
+            for (int x = x0; x < x1; x++) {
+                uint8_t* p = &scene.pixels[(static_cast<size_t>(y) * scene.width + x) * 4];
+                p[0] = r;
+                p[1] = p[2] = 20;
+            }
+    };
+    paint(40, 260, 20);
+    paint(340, 560, 90);
+    const auto photo = dir.path / "two-sheets.png";
+    REQUIRE(write_png_file(photo, scene));
+
+    auto regions = detect_regions(scene, {.sensitivity = 0.5f, .min_area = 0.02f});
+    REQUIRE(regions.size() == 2);
+
+    Library lib;
+    REQUIRE(lib.open(dir.path / "library"));
+    auto make_page = [&](const Region& region) {
+        Library::ScanPage page;
+        page.path = photo;
+        page.ops.region_x0 = region.x0;
+        page.ops.region_y0 = region.y0;
+        page.ops.region_x1 = region.x1;
+        page.ops.region_y1 = region.y1;
+        return page;
+    };
+
+    Library::ScanRequest request;
+    request.pages = {make_page(regions[0]), make_page(regions[1])};
+    request.title = "Two sheets";
+    REQUIRE(lib.scan_to_pdf(request) > 0);
+    REQUIRE(wait_event(lib, EventType::scan_done));
+
+    auto find = [&](const char* query) {
+        uint64_t gen = lib.search(query, 0, 20);
+        std::shared_ptr<SearchPage> page;
+        for (int i = 0; i < 500 && !lib.search_result(gen, page); i++)
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        return page;
+    };
+    auto found = find("Two sheets");
+    REQUIRE(found);
+    REQUIRE(found->hits.size() == 1);
+    int pages = 0;
+    for (int i = 0; i < 400 && pages == 0; i++) {
+        if (auto doc = lib.document(found->hits[0].id)) pages = doc->page_count;
+        if (pages == 0) std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+    CHECK(pages == 2);
+
+    // The same two pages as separate documents.
+    Library::ScanRequest split;
+    split.pages = {make_page(regions[0]), make_page(regions[1])};
+    split.title = "Separate sheet";
+    split.pdfs_per_page = true;
+    REQUIRE(lib.scan_to_pdf(split) > 0);
+    REQUIRE(wait_event(lib, EventType::scan_done));
+    for (int i = 0; i < 400 && lib.pending_jobs() > 0; i++)
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    auto sheets = find("Separate sheet");
+    REQUIRE(sheets);
+    CHECK(sheets->hits.size() == 2);
+}
+
 TEST_CASE("integrity reports missing and orphan files") {
     TempDir dir;
     Library lib;
@@ -102,4 +241,183 @@ TEST_CASE("integrity reports missing and orphan files") {
     CHECK(report->scanned == 1);
     CHECK(report->orphans == 1);
     CHECK(report->missing == 0);
+}
+
+TEST_CASE("per-page scan creates one titled document per page") {
+    TempDir dir;
+    Library lib;
+    REQUIRE(lib.open(dir.path / "library"));
+
+    std::vector<std::filesystem::path> files;
+    for (int i = 0; i < 3; i++) {
+        const auto path = dir.path / ("page-" + std::to_string(i) + ".png");
+        REQUIRE(write_png_file(path, solid_page(120, 160, static_cast<uint8_t>(30 + i * 70),
+                                                static_cast<uint8_t>(20 + i * 50),
+                                                static_cast<uint8_t>(200 - i * 60))));
+        files.push_back(path);
+    }
+
+    Library::ScanRequest request;
+    for (const auto& path : files) request.pages.push_back({path, ImageOps{}});
+    request.title = "Page scan";
+    request.pdfs_per_page = true;
+    const uint64_t gen = lib.scan_to_pdf(request);
+    REQUIRE(gen > 0);
+
+    const auto events = collect_scan_events(lib, gen);
+    REQUIRE(events.size() == 3);
+    for (int i = 0; i < 3; i++) {
+        INFO("event " << i);
+        CHECK(events[static_cast<size_t>(i)].code == 0);
+        CHECK(events[static_cast<size_t>(i)].current == i + 1);
+        CHECK(events[static_cast<size_t>(i)].total == 3);
+        CHECK(events[static_cast<size_t>(i)].document_id != 0);
+    }
+    for (int i = 0; i < 3; i++) {
+        auto doc = lib.document(events[static_cast<size_t>(i)].document_id);
+        REQUIRE(doc);
+        CHECK(doc->title == "Page scan " + std::to_string(i + 1));
+        CHECK(wait_page_count(lib, doc->id) == 1);
+    }
+    drain_jobs(lib);
+}
+
+TEST_CASE("per-page scan skips a duplicate and keeps the new page") {
+    TempDir dir;
+    Library lib;
+    REQUIRE(lib.open(dir.path / "library"));
+
+    const auto existing = dir.path / "existing.png";
+    const auto fresh = dir.path / "fresh.png";
+    REQUIRE(write_png_file(existing, solid_page(100, 140, 200, 30, 30)));
+    REQUIRE(write_png_file(fresh, solid_page(100, 140, 30, 30, 200)));
+
+    Library::ScanRequest seed;
+    seed.pages.push_back({existing, ImageOps{}});
+    seed.title = "Seed";
+    seed.pdfs_per_page = true;
+    const uint64_t seed_gen = lib.scan_to_pdf(seed);
+    REQUIRE(seed_gen > 0);
+    auto seed_events = collect_scan_events(lib, seed_gen);
+    REQUIRE(seed_events.size() == 1);
+    REQUIRE(seed_events[0].code == 0);
+    drain_jobs(lib);
+
+    Library::ScanRequest mixed;
+    mixed.pages.push_back({existing, ImageOps{}});
+    mixed.pages.push_back({fresh, ImageOps{}});
+    mixed.title = "Mixed";
+    mixed.pdfs_per_page = true;
+    const uint64_t gen = lib.scan_to_pdf(mixed);
+    REQUIRE(gen > 0);
+
+    const auto events = collect_scan_events(lib, gen);
+    REQUIRE(events.size() == 1);
+    CHECK(events[0].code == 0);
+    CHECK(events[0].current == 1);
+    CHECK(events[0].total == 1);
+    CHECK(events[0].document_id != 0);
+    CHECK(events[0].message.find("duplicate") != std::string::npos);
+
+    auto doc = lib.document(events[0].document_id);
+    REQUIRE(doc);
+    CHECK(doc->title == "Mixed 1");   // documents are numbered by creation order
+    CHECK(wait_page_count(lib, doc->id) == 1);
+    CHECK(document_count(lib) == 2);
+    drain_jobs(lib);
+}
+
+TEST_CASE("scanning an already scanned page reports code 3 and adds nothing") {
+    TempDir dir;
+    Library lib;
+    REQUIRE(lib.open(dir.path / "library"));
+
+    const auto page = dir.path / "only.png";
+    REQUIRE(write_png_file(page, solid_page(100, 140, 40, 160, 60)));
+
+    Library::ScanRequest seed;
+    seed.pages.push_back({page, ImageOps{}});
+    seed.title = "Seed";
+    const uint64_t seed_gen = lib.scan_to_pdf(seed);
+    REQUIRE(seed_gen > 0);
+    auto seed_events = collect_scan_events(lib, seed_gen);
+    REQUIRE(seed_events.size() == 1);
+    REQUIRE(seed_events[0].code == 0);
+    drain_jobs(lib);
+
+    Library::ScanRequest again;
+    again.pages.push_back({page, ImageOps{}});
+    again.title = "Again";
+    const uint64_t gen = lib.scan_to_pdf(again);
+    REQUIRE(gen > 0);
+
+    const auto events = collect_scan_events(lib, gen);
+    REQUIRE(events.size() == 1);
+    CHECK(events[0].code == 3);
+    CHECK(events[0].current == 0);
+    CHECK(events[0].total == 0);
+    CHECK(events[0].document_id == 0);
+    CHECK(document_count(lib) == 1);
+}
+
+TEST_CASE("a scan that fails after one document reports it and cleans up") {
+    TempDir dir;
+    Library lib;
+    LibraryConfig config;
+    config.max_file_mb = 1;
+    REQUIRE(lib.open(dir.path / "library"));
+    REQUIRE(lib.save_config(config));
+
+    const auto small_path = dir.path / "small.png";
+    REQUIRE(write_png_file(small_path, solid_page(80, 100, 30, 60, 200)));
+
+    // Random pixels do not compress, so the one-page PDF lands above 1 MB.
+    Bitmap noise;
+    noise.width = 1400;
+    noise.height = 1000;
+    noise.stride = noise.width * 4;
+    noise.pixels.resize(static_cast<size_t>(noise.stride) * noise.height);
+    std::mt19937 rng(12345);
+    for (size_t i = 0; i < noise.pixels.size(); i += 4) {
+        noise.pixels[i + 0] = static_cast<uint8_t>(rng());
+        noise.pixels[i + 1] = static_cast<uint8_t>(rng());
+        noise.pixels[i + 2] = static_cast<uint8_t>(rng());
+        noise.pixels[i + 3] = 255;
+    }
+    const auto large_path = dir.path / "large.png";
+    REQUIRE(write_png_file(large_path, noise));
+
+    Library::ScanRequest request;
+    request.pages.push_back({small_path, ImageOps{}});
+    request.pages.push_back({large_path, ImageOps{}});
+    request.title = "Partial";
+    request.pdfs_per_page = true;
+    const uint64_t gen = lib.scan_to_pdf(request);
+    REQUIRE(gen > 0);
+
+    const auto events = collect_scan_events(lib, gen, 60000);
+    REQUIRE(events.size() >= 2);
+    CHECK(events.front().code == 0);
+    CHECK(events.front().current == 1);
+    CHECK(events.front().total == 2);
+    CHECK(events.front().document_id != 0);
+    CHECK(events.back().code == 1);
+    CHECK(events.back().document_id == 0);
+    CHECK(events.back().current == 1);
+    CHECK(events.back().total == 1);
+
+    auto doc = lib.document(events.front().document_id);
+    REQUIRE(doc);
+    CHECK(doc->title == "Partial 1");
+    CHECK(document_count(lib) == 1);
+
+    drain_jobs(lib);
+    const auto tmp_dir = lib.files_root() / "tmp";
+    std::error_code ec;
+    for (const auto& entry : std::filesystem::directory_iterator(tmp_dir, ec)) {
+        const std::string name = entry.path().filename().string();
+        const bool scan_pdf = name.rfind("scan-", 0) == 0 && entry.path().extension() == ".pdf";
+        CHECK_FALSE(scan_pdf);
+    }
+    CHECK_FALSE(static_cast<bool>(ec));
 }

@@ -2,11 +2,12 @@
 
 #include <mupdf/fitz.h>
 
+#include "platform.h"
+
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
-#include <unistd.h>
 #include <vector>
 
 namespace fs = std::filesystem;
@@ -183,7 +184,7 @@ Result<Bitmap> render_sheet(const ComposeInput& input, const std::vector<SourceP
     fs::path temp = fs::temp_directory_path(ec);
     if (ec) return Status::error(Error::io, "no temporary folder: " + ec.message());
     char name[64];
-    std::snprintf(name, sizeof name, "jocasta-preview-%d.pdf", static_cast<int>(::getpid()));
+    std::snprintf(name, sizeof name, "jocasta-preview-%d.pdf", process_id());
     fs::path pdf_path = temp / name;
     if (auto st = write_pdf(input, pages, pdf_path); !st) return st;
 

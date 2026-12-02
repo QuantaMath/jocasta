@@ -3,6 +3,7 @@
 #include <cmath>
 #include <filesystem>
 
+#include "imaging/detect.h"
 #include "imaging/process.h"
 #include "pdf/build_pdf.h"
 #include "render/pdf_engine.h"
@@ -182,4 +183,315 @@ TEST_CASE("write_image_pdf emits one page per image") {
     CHECK(wide.height == doctest::Approx(150.0));
 
     CHECK(write_image_pdf({}, fit, tmp.path / "empty.pdf").code == Error::invalid_argument);
+}
+
+TEST_CASE("detect_regions splits a scan holding several documents") {
+    // White desk, two black sheets; the left one is wide, the right one tall.
+    Bitmap scene = solid(400, 300, 245, 245, 245);
+    auto paint = [&](int x0, int y0, int x1, int y1) {
+        for (int y = y0; y < y1; y++)
+            for (int x = x0; x < x1; x++) {
+                uint8_t* p = &scene.pixels[(static_cast<size_t>(y) * 400 + x) * 4];
+                p[0] = p[1] = p[2] = 20;
+            }
+    };
+    paint(30, 40, 170, 260);
+    paint(230, 60, 330, 200);
+
+    auto regions = detect_regions(scene, {.sensitivity = 0.5f, .min_area = 0.01f});
+    REQUIRE(regions.size() == 2);
+    // Left sheet first, then the right one.
+    CHECK(regions[0].x0 == doctest::Approx(30.0f / 400).epsilon(0.02));
+    CHECK(regions[0].y0 == doctest::Approx(40.0f / 300).epsilon(0.02));
+    CHECK(regions[0].x1 == doctest::Approx(170.0f / 400).epsilon(0.02));
+    CHECK(regions[1].x0 == doctest::Approx(230.0f / 400).epsilon(0.02));
+
+    // A single sheet filling the frame is the whole image, not a split.
+    Bitmap full = solid(200, 200, 30, 30, 30);
+    auto whole = detect_regions(full);
+    REQUIRE(whole.size() == 1);
+    CHECK(whole[0].x0 == doctest::Approx(0.0f));
+    CHECK(whole[0].x1 == doctest::Approx(1.0f));
+
+    // Dark desk, two light sheets: the background is measured, not assumed.
+    Bitmap dark = solid(400, 300, 25, 25, 25);
+    for (int y = 40; y < 260; y++)
+        for (int x = 40; x < 160; x++) {
+            uint8_t* p = &dark.pixels[(static_cast<size_t>(y) * 400 + x) * 4];
+            p[0] = p[1] = p[2] = 235;
+        }
+    for (int y = 40; y < 260; y++)
+        for (int x = 250; x < 360; x++) {
+            uint8_t* p = &dark.pixels[(static_cast<size_t>(y) * 400 + x) * 4];
+            p[0] = p[1] = p[2] = 235;
+        }
+    auto light = detect_regions(dark, {.sensitivity = 0.5f, .min_area = 0.01f});
+    REQUIRE(light.size() == 2);
+}
+
+TEST_CASE("detect_regions ignores specks and keeps touching sheets apart") {
+    Bitmap scene = solid(300, 300, 250, 250, 250);
+    auto box = [&](int x0, int y0, int x1, int y1, uint8_t v) {
+        for (int y = y0; y < y1; y++)
+            for (int x = x0; x < x1; x++) {
+                uint8_t* p = &scene.pixels[(static_cast<size_t>(y) * 300 + x) * 4];
+                p[0] = p[1] = p[2] = v;
+            }
+    };
+    box(20, 20, 120, 200, 20);    // sheet one
+    box(140, 20, 240, 200, 20);   // sheet two, a clear gap
+    box(5, 280, 12, 288, 20);     // dust speck
+
+    auto regions = detect_regions(scene, {.sensitivity = 0.5f, .min_area = 0.02f});
+    REQUIRE(regions.size() == 2);
+    CHECK(regions[0].x1 < regions[1].x0);
+
+    // Two blocks with only a hairline between them merge into one document;
+    // a real gap such as desk between two sheets does not.
+    Bitmap touching = solid(300, 300, 250, 250, 250);
+    for (int y = 30; y < 220; y++)
+        for (int x = 30; x < 200; x++) {
+            uint8_t* p = &touching.pixels[(static_cast<size_t>(y) * 300 + x) * 4];
+            p[0] = p[1] = p[2] = (x == 115 || x == 116) ? 250 : 20;   // 2 px hairline: dilation closes it
+        }
+    auto merged = detect_regions(touching, {.sensitivity = 0.5f, .min_area = 0.01f});
+    CHECK(merged.size() == 1);
+}
+
+TEST_CASE("a region keeps only its own sub-document") {
+    Bitmap scene = solid(200, 100, 240, 240, 240);
+    for (int y = 10; y < 90; y++)
+        for (int x = 20; x < 80; x++) {
+            uint8_t* p = &scene.pixels[(static_cast<size_t>(y) * 200 + x) * 4];
+            p[0] = 200;
+            p[1] = 0;
+            p[2] = 0;
+        }
+    for (int y = 10; y < 90; y++)
+        for (int x = 120; x < 180; x++) {
+            uint8_t* p = &scene.pixels[(static_cast<size_t>(y) * 200 + x) * 4];
+            p[0] = 0;
+            p[2] = 200;
+        }
+    ImageOps ops;
+    ops.region_x0 = 0.10f;
+    ops.region_y0 = 0.10f;
+    ops.region_x1 = 0.40f;
+    ops.region_y1 = 0.90f;
+    REQUIRE(process_image(scene, ops));
+    CHECK(scene.width == 60);
+    CHECK(scene.height == 80);
+    CHECK(pixel_at(scene, 5, 5, 0) == 200);
+    CHECK(pixel_at(scene, 5, 5, 2) == 0);
+
+    ImageOps right;
+    right.region_x0 = 0.60f;
+    right.region_y0 = 0.10f;
+    right.region_x1 = 0.90f;
+    right.region_y1 = 0.90f;
+    Bitmap other = solid(200, 100, 240, 240, 240);
+    for (int y = 10; y < 90; y++)
+        for (int x = 120; x < 180; x++) {
+            uint8_t* p = &other.pixels[(static_cast<size_t>(y) * 200 + x) * 4];
+            p[0] = 0;
+            p[2] = 200;
+        }
+    REQUIRE(process_image(other, right));
+    CHECK(pixel_at(other, 5, 5, 2) == 200);
+}
+
+TEST_CASE("crop runs after autocrop so the rect applies to the trimmed page") {
+    // 200x200 page with an 80x80 content square at 60..140. Autocrop trims to
+    // 80x80, then the 25..75% crop keeps 40x40. Cropping before autocrop would
+    // return 80x80 because the crop rect would still be measured on 200x200.
+    Bitmap bitmap = solid(200, 200, 250, 250, 250);
+    for (int y = 60; y < 140; y++)
+        for (int x = 60; x < 140; x++) {
+            uint8_t* p = &bitmap.pixels[(static_cast<size_t>(y) * 200 + x) * 4];
+            p[0] = p[1] = p[2] = 0;
+        }
+    ImageOps ops;
+    ops.autocrop = true;
+    ops.crop_x0 = 0.25f;
+    ops.crop_y0 = 0.25f;
+    ops.crop_x1 = 0.75f;
+    ops.crop_y1 = 0.75f;
+    REQUIRE(process_image(bitmap, ops));
+    CHECK(bitmap.width == 40);
+    CHECK(bitmap.height == 40);
+    CHECK(pixel_at(bitmap, 0, 0, 0) == 0);
+}
+
+TEST_CASE("crop after enhance matches enhancing the preview then cropping") {
+    Bitmap source = solid(120, 80, 60, 60, 60);
+    for (int y = 0; y < 80; y++)
+        for (int x = 0; x < 120; x++) {
+            uint8_t* p = &source.pixels[(static_cast<size_t>(y) * 120 + x) * 4];
+            p[0] = p[1] = p[2] = static_cast<uint8_t>(40 + (x * 3 + y * 2) % 160);
+        }
+
+    ImageOps enhance;
+    enhance.enhance = true;
+    enhance.strength = 1.0f;
+    Bitmap preview = source;
+    REQUIRE(process_image(preview, enhance));
+    REQUIRE(crop_region(preview, 0.2f, 0.25f, 0.8f, 0.75f));
+
+    ImageOps both = enhance;
+    both.crop_x0 = 0.2f;
+    both.crop_y0 = 0.25f;
+    both.crop_x1 = 0.8f;
+    both.crop_y1 = 0.75f;
+    Bitmap actual = source;
+    REQUIRE(process_image(actual, both));
+    CHECK(actual.width == preview.width);
+    CHECK(actual.height == preview.height);
+    CHECK(actual.pixels == preview.pixels);
+}
+
+TEST_CASE("non-finite region or crop is rejected without touching the bitmap") {
+    const Bitmap original = solid(40, 30, 10, 20, 30);
+
+    Bitmap bitmap = original;
+    ImageOps region;
+    region.rotation = 90;   // would have been applied if validation came first
+    region.region_x0 = std::nanf("");
+    region.region_y0 = 0.1f;
+    region.region_x1 = 0.9f;
+    region.region_y1 = 0.9f;
+    CHECK(process_image(bitmap, region).code == Error::invalid_argument);
+    CHECK(bitmap.width == 40);
+    CHECK(bitmap.height == 30);
+    CHECK(bitmap.pixels == original.pixels);
+
+    ImageOps crop;
+    crop.crop_x0 = 0.1f;
+    crop.crop_y0 = 0.1f;
+    crop.crop_x1 = INFINITY;
+    crop.crop_y1 = 0.9f;
+    CHECK(process_image(bitmap, crop).code == Error::invalid_argument);
+    CHECK(bitmap.width == 40);
+    CHECK(bitmap.height == 30);
+    CHECK(bitmap.pixels == original.pixels);
+}
+
+TEST_CASE("paper-filled page with large graphics stays one full-frame region") {
+    // The border colour is the paper itself, so the mask is inverted: the page
+    // is the content and the ink blocks must not become separate documents.
+    Bitmap page = solid(400, 300, 245, 245, 245);
+    auto ink = [&](int x0, int y0, int x1, int y1) {
+        for (int y = y0; y < y1; y++)
+            for (int x = x0; x < x1; x++) {
+                uint8_t* p = &page.pixels[(static_cast<size_t>(y) * 400 + x) * 4];
+                p[0] = p[1] = p[2] = 20;
+            }
+    };
+    ink(40, 40, 130, 100);
+    ink(160, 70, 250, 130);
+    ink(60, 180, 150, 240);
+
+    auto regions = detect_regions(page, {.sensitivity = 0.5f, .min_area = 0.01f});
+    REQUIRE(regions.size() == 1);
+    CHECK(regions[0].x0 <= 0.01f);
+    CHECK(regions[0].y0 <= 0.01f);
+    CHECK(regions[0].x1 >= 0.99f);
+    CHECK(regions[0].y1 >= 0.99f);
+}
+
+TEST_CASE("sheets touching the frame edges are returned instead of the desk gap") {
+    // Both sheets run off the top, bottom and outside edges, like a tight
+    // flatbed crop. The desk gap is the only light content, so the mask has to
+    // invert to report the two sheets rather than the narrow strip between them.
+    Bitmap scene = solid(400, 300, 245, 245, 245);
+    auto sheet = [&](int x0, int x1) {
+        for (int y = 0; y < 300; y++)
+            for (int x = x0; x < x1; x++) {
+                uint8_t* p = &scene.pixels[(static_cast<size_t>(y) * 400 + x) * 4];
+                p[0] = p[1] = p[2] = 20;
+            }
+    };
+    sheet(0, 190);
+    sheet(210, 400);
+
+    auto regions = detect_regions(scene, {.sensitivity = 0.5f, .min_area = 0.02f});
+    REQUIRE(regions.size() == 2);
+    CHECK(regions[0].x0 <= 0.02f);
+    CHECK(regions[0].width() > 0.4f);
+    CHECK(regions[1].width() > 0.4f);
+    CHECK(regions[0].x1 < regions[1].x0);
+    CHECK(regions[0].y0 <= 0.02f);
+    CHECK(regions[1].y1 >= 0.98f);
+}
+
+TEST_CASE("detect_regions orders a tall left sheet before stacked right sheets") {
+    Bitmap scene = solid(600, 600, 250, 250, 250);
+    auto sheet = [&](int x0, int y0, int x1, int y1) {
+        for (int y = y0; y < y1; y++)
+            for (int x = x0; x < x1; x++) {
+                uint8_t* p = &scene.pixels[(static_cast<size_t>(y) * 600 + x) * 4];
+                p[0] = p[1] = p[2] = 20;
+            }
+    };
+    sheet(40, 20, 200, 580);    // tall left sheet
+    sheet(300, 20, 520, 150);   // three right sheets, top to bottom
+    sheet(300, 200, 520, 330);
+    sheet(300, 380, 520, 500);
+
+    auto regions = detect_regions(scene, {.sensitivity = 0.5f, .min_area = 0.01f});
+    REQUIRE(regions.size() == 4);
+    CHECK(regions[0].x0 < regions[1].x0);
+    CHECK(regions[1].x0 == doctest::Approx(regions[2].x0).epsilon(0.02));
+    CHECK(regions[2].x0 == doctest::Approx(regions[3].x0).epsilon(0.02));
+    CHECK(regions[1].y0 < regions[2].y0);
+    CHECK(regions[2].y0 < regions[3].y0);
+}
+
+TEST_CASE("sensitivity 0 misses a faint sheet that sensitivity 1 finds") {
+    Bitmap scene = solid(400, 300, 245, 245, 245);
+    for (int y = 80; y < 230; y++)
+        for (int x = 100; x < 330; x++) {
+            uint8_t* p = &scene.pixels[(static_cast<size_t>(y) * 400 + x) * 4];
+            p[0] = p[1] = p[2] = 230;   // only 45 luma steps from the desk
+        }
+
+    auto low = detect_regions(scene, {.sensitivity = 0.0f, .min_area = 0.02f});
+    REQUIRE(low.size() == 1);
+    CHECK(low[0].x0 <= 0.01f);
+    CHECK(low[0].x1 >= 0.99f);
+
+    auto high = detect_regions(scene, {.sensitivity = 1.0f, .min_area = 0.02f});
+    REQUIRE(high.size() == 1);
+    CHECK(high[0].x0 > 0.2f);
+    CHECK(high[0].width() < 0.8f);
+}
+
+TEST_CASE("detect_regions handles an extreme aspect ratio and a 1x1 image") {
+    Bitmap wide = solid(1000, 8, 250, 250, 250);
+    for (int y = 0; y < 8; y++)
+        for (int x = 200; x < 800; x++) {
+            uint8_t* p = &wide.pixels[(static_cast<size_t>(y) * 1000 + x) * 4];
+            p[0] = p[1] = p[2] = 20;
+        }
+    auto regions = detect_regions(wide, {.sensitivity = 0.5f, .min_area = 0.01f});
+    REQUIRE(!regions.empty());
+    for (const Region& region : regions) {
+        CHECK(std::isfinite(region.x0));
+        CHECK(std::isfinite(region.y0));
+        CHECK(std::isfinite(region.x1));
+        CHECK(std::isfinite(region.y1));
+        CHECK(region.x0 >= 0.0f);
+        CHECK(region.y0 >= 0.0f);
+        CHECK(region.x1 <= 1.0f);
+        CHECK(region.y1 <= 1.0f);
+        CHECK(region.x0 < region.x1);
+        CHECK(region.y0 < region.y1);
+    }
+
+    Bitmap one = solid(1, 1, 255, 255, 255);
+    auto tiny = detect_regions(one);
+    REQUIRE(tiny.size() == 1);
+    CHECK(tiny[0].x0 == 0.0f);
+    CHECK(tiny[0].y0 == 0.0f);
+    CHECK(tiny[0].x1 == 1.0f);
+    CHECK(tiny[0].y1 == 1.0f);
 }

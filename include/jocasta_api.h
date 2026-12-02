@@ -16,6 +16,15 @@ typedef struct jn_lib jn_lib;
 typedef struct jn_view jn_view;
 typedef struct jn_result_page jn_result_page;
 
+/* API revision history.
+ * 1: initial scan facade: jn_scan_to_pdf and jn_scan_preview with jn_image_ops.
+ * 2: added the region_* fields at the end of jn_image_ops, normalized in the
+ *    rotated frame, with crop applied inside the region; and added
+ *    jn_scan_to_pdf_ex with pdfs_per_page after generation. Both are source
+ *    compatible with version 1 callers (crop offsets and old call sites stay
+ *    in place). */
+#define JN_API_VERSION 2
+
 enum {
     JN_OK = 0,
     JN_PENDING = 1,
@@ -260,14 +269,21 @@ jn_status jn_print_export(jn_lib *lib, const jn_id *documents, int count, const 
 
 /* Scan to PDF ---------------------------------------------------------------- */
 
-/* Per-image processing for one page. `rotation` is clockwise in degrees. */
+/* Per-image processing for one page. All rectangles are normalized to the
+ * image after `rotation`, with (0,0) at the top left and (1,1) at the bottom
+ * right. `region` selects one sub-document inside a multi-page scan; `crop`
+ * trims inside that region. A rectangle is unset when all four values are
+ * zero, otherwise it must be finite, inside 0..1 with x1 > x0 and y1 > y0.
+ * `strength` 0 selects the default (0.6); other finite values are clamped to
+ * 0..1. `rotation` must be 0, 90, 180 or 270. Invalid values are rejected. */
 typedef struct jn_image_ops {
-    int rotation;             /* 0, 90, 180, 270 */
+    int rotation;             /* clockwise: 0, 90, 180 or 270 */
     int autocrop;             /* trim the uniform border */
     int enhance;              /* auto-levels plus contrast */
     int clear_shadow;         /* flatten uneven lighting from phone photos */
     float strength;           /* 0..1 for enhance and clear_shadow */
     float crop_x0, crop_y0, crop_x1, crop_y1;   /* normalized; all zero = no crop */
+    float region_x0, region_y0, region_x1, region_y1; /* sub-document; all zero = whole image */
 } jn_image_ops;
 
 typedef enum jn_page_sizing {
@@ -287,15 +303,55 @@ typedef struct jn_scan_page {
     jn_image_ops ops;
 } jn_scan_page;
 
-/* Composes the images into a PDF, imports it, then applies `category_id`
- * (0 = none) and the tags. Asynchronous: JN_EVENT_SCAN_PROGRESS while pages
- * are processed and JN_EVENT_SCAN_DONE with the new document id. */
+/* Composes the images into a single PDF, imports it, then applies `category_id`
+ * (0 = none) and the tags. Equivalent to jn_scan_to_pdf_ex with pdfs_per_page
+ * 0; kept so API version 1 call sites keep compiling unchanged. Asynchronous,
+ * with the same event contract as jn_scan_to_pdf_ex. */
 jn_status jn_scan_to_pdf(jn_lib *lib, const jn_scan_page *pages, int count, const jn_pdf_options *options,
                          const char *title, jn_id category_id, const char *const *tags, int tag_count,
                          uint64_t *generation);
 
+/* Composes the images into a PDF, imports it, then applies `category_id`
+ * (0 = none) and the tags. `pdfs_per_page` nonzero writes and imports one
+ * document per page instead of a single PDF; it comes after `generation` so
+ * old positional calls cannot shift a pointer into an int slot.
+ *
+ * Asynchronous. `*generation` is set to 0 on entry and receives the request id
+ * on success. Every event carries that id:
+ *  - JN_EVENT_SCAN_PROGRESS while pages are processed and PDFs written.
+ *  - One JN_EVENT_SCAN_DONE per created document, code 0, current 1..N and
+ *    total N, with that document's id.
+ *  - A terminal JN_EVENT_SCAN_DONE with code 1 (error) or 2 (cancelled) and a
+ *    message.
+ *  - A single code 3 event with document_id 0 when every page duplicates an
+ *    existing document; nothing new was created.
+ *
+ * Limits: count 1..4096, tag_count 0..256, title at most 4095 bytes and each
+ * tag at most 1023 bytes, excluding the NUL. Every page path must be
+ * NUL-terminated inside jn_scan_page.path. Invalid operations (rotation not
+ * 0/90/180/270, non-finite strength, a partially set or out-of-range
+ * region/crop rectangle) are rejected with JN_ERR_INVALID before any work is
+ * queued. */
+jn_status jn_scan_to_pdf_ex(jn_lib *lib, const jn_scan_page *pages, int count, const jn_pdf_options *options,
+                            const char *title, jn_id category_id, const char *const *tags, int tag_count,
+                            uint64_t *generation, int pdfs_per_page);
+
+/* Finds the separate documents inside one image (several receipts on a flatbed,
+ * two sheets photographed together). BLOCKING: it decodes the full image,
+ * rotates it and scans it on the calling thread. Rects are normalized to the
+ * rotated frame, in reading order, in the same coordinate space as
+ * jn_image_ops.region_*; pass one back as a page region to keep that piece.
+ * The result is always at least one region (the whole image when nothing is
+ * found). `*count` is set to 0 on entry and receives min(regions, cap); extra
+ * regions are silently truncated, so pass a generous cap. `sensitivity` must
+ * be finite; finite values are clamped to 0..1. An invalid rotation is
+ * rejected with JN_ERR_INVALID. */
+jn_status jn_detect_regions(jn_lib *lib, const jn_scan_page *page, float sensitivity,
+                            jn_rect *out, int cap, int *count);
+
 /* Processes one page and returns it scaled to fit `max_side` pixels, for the
- * wizard previews. Blocking. The bitmap stays valid until the next call. */
+ * wizard previews. Blocking. Invalid operations are rejected before the image
+ * is loaded. The bitmap stays valid until the next call. */
 jn_status jn_scan_preview(jn_lib *lib, const jn_scan_page *page, int max_side, jn_bitmap *out);
 
 /* Lifecycle ----------------------------------------------------------------- */

@@ -153,26 +153,34 @@ void autocrop_border(Bitmap& bitmap) {
     bitmap = std::move(out);
 }
 
-void crop_rect(Bitmap& bitmap, const ImageOps& ops) {
+}  // namespace
+
+Status crop_region(Bitmap& bitmap, float x0, float y0, float x1, float y1) {
+    if (bitmap.empty()) return Status::error(Error::invalid_argument, "nothing to crop");
+    if (!std::isfinite(x0) || !std::isfinite(y0) || !std::isfinite(x1) || !std::isfinite(y1))
+        return Status::error(Error::invalid_argument, "the crop rectangle is not finite");
+    if (!(x1 > x0) || !(y1 > y0)) return Status::error(Error::invalid_argument, "the crop rectangle is empty");
     const int w = bitmap.width, h = bitmap.height;
-    int x0 = std::clamp(static_cast<int>(ops.crop_x0 * w), 0, w - 1);
-    int y0 = std::clamp(static_cast<int>(ops.crop_y0 * h), 0, h - 1);
-    int x1 = std::clamp(static_cast<int>(ops.crop_x1 * w + 0.5f), x0 + 1, w);
-    int y1 = std::clamp(static_cast<int>(ops.crop_y1 * h + 0.5f), y0 + 1, h);
-    const int nw = x1 - x0, nh = y1 - y0;
-    if (nw == w && nh == h) return;
+    // Clamp in double before narrowing, so an out-of-range rect cannot turn into int conversion UB.
+    const int px0 = static_cast<int>(std::clamp(std::floor(static_cast<double>(x0) * w), 0.0, w - 1.0));
+    const int py0 = static_cast<int>(std::clamp(std::floor(static_cast<double>(y0) * h), 0.0, h - 1.0));
+    const int px1 = static_cast<int>(std::clamp(std::round(static_cast<double>(x1) * w), px0 + 1.0,
+                                                 static_cast<double>(w)));
+    const int py1 = static_cast<int>(std::clamp(std::round(static_cast<double>(y1) * h), py0 + 1.0,
+                                                 static_cast<double>(h)));
+    const int nw = px1 - px0, nh = py1 - py0;
+    if (nw == w && nh == h) return {};
     Bitmap out;
     out.width = nw;
     out.height = nh;
     out.stride = nw * 4;
     out.pixels.resize(static_cast<size_t>(out.stride) * nh);
     for (int y = 0; y < nh; y++)
-        std::copy_n(&bitmap.pixels[(static_cast<size_t>(y + y0) * w + x0) * 4], static_cast<size_t>(nw) * 4,
+        std::copy_n(&bitmap.pixels[(static_cast<size_t>(y + py0) * w + px0) * 4], static_cast<size_t>(nw) * 4,
                     &out.pixels[static_cast<size_t>(y) * out.stride]);
     bitmap = std::move(out);
+    return {};
 }
-
-}  // namespace
 
 Status rotate_image(Bitmap& bitmap, int degrees) {
     int r = ((degrees % 360) + 360) % 360;
@@ -203,13 +211,27 @@ Status rotate_image(Bitmap& bitmap, int degrees) {
 
 Status process_image(Bitmap& bitmap, const ImageOps& ops) {
     if (bitmap.empty()) return Status::error(Error::invalid_argument, "nothing to process");
+    // Validate both rects up front so an invalid request leaves the bitmap untouched.
+    if (!std::isfinite(ops.region_x0) || !std::isfinite(ops.region_y0) || !std::isfinite(ops.region_x1) ||
+        !std::isfinite(ops.region_y1))
+        return Status::error(Error::invalid_argument, "the region rectangle is not finite");
+    if (!std::isfinite(ops.crop_x0) || !std::isfinite(ops.crop_y0) || !std::isfinite(ops.crop_x1) ||
+        !std::isfinite(ops.crop_y1))
+        return Status::error(Error::invalid_argument, "the crop rectangle is not finite");
     if (auto st = rotate_image(bitmap, ops.rotation); !st) return st;
+    // Fixed order: rotate, region, autocrop, clear_shadow, enhance, crop. The
+    // region selects one sub-document first; the cleaning steps then work on
+    // it; crop runs last so the wizard cropper's normalized rect maps onto the
+    // cleaned preview it was drawn on.
+    if (ops.has_region()) {
+        if (auto st = crop_region(bitmap, ops.region_x0, ops.region_y0, ops.region_x1, ops.region_y1); !st) return st;
+    }
     if (ops.autocrop) autocrop_border(bitmap);
     if (ops.clear_shadow) flatten_lighting(bitmap, std::clamp(ops.strength, 0.0f, 1.0f));
     if (ops.enhance) auto_levels(bitmap, std::clamp(ops.strength, 0.0f, 1.0f));
-    // Crop last: the wizard's cropper sits over the cleaned-up preview, so its
-    // normalized rect must map to the pixels that preview shows.
-    if (ops.has_crop()) crop_rect(bitmap, ops);
+    if (ops.has_crop()) {
+        if (auto st = crop_region(bitmap, ops.crop_x0, ops.crop_y0, ops.crop_x1, ops.crop_y1); !st) return st;
+    }
     if (bitmap.empty()) return Status::error(Error::invalid_argument, "the crop removed every pixel");
     return {};
 }

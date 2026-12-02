@@ -1,8 +1,11 @@
 #include "ui.h"
 
-#include <pwd.h>
 #include <time.h>
+
+#ifndef _WIN32
+#include <pwd.h>
 #include <unistd.h>
+#endif
 
 static void import_via_dialog(app *a) {
     char path[1024];
@@ -246,10 +249,15 @@ int main(int argc, char **argv) {
     char default_root[1024];
     if (!root || !root[0]) {
         const char *home = getenv("HOME");
-        if (!home) {
+#ifdef _WIN32
+        if (!home || !home[0]) home = getenv("USERPROFILE");
+#else
+        if (!home || !home[0]) {
             struct passwd *pw = getpwuid(getuid());
             home = pw ? pw->pw_dir : ".";
         }
+#endif
+        if (!home || !home[0]) home = ".";
         snprintf(default_root, sizeof default_root, "%s/Jocasta", home);
         root = default_root;
     }

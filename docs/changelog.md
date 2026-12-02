@@ -190,26 +190,122 @@ appeared in the library and under the category, and opened as 3 pages. A second
 run started from Ctrl+A on three imported images, listed them by title, and
 produced a 3-page PDF named after the first selection.
 
+## M11 Split a scan into pages
+
+One photo or flatbed scan can hold several sheets. `core/imaging/detect.cpp`
+finds them: it isometrically downsamples to 320 px, measures the border ring
+for the desk or lid colour, thresholds against it, dilates once to close JPEG
+pin holes, takes four-way connected components, merges boxes within 1.5% of a
+box, and returns the survivors in a stable reading order (top-to-bottom bands,
+left to right inside a band, same-column rows ascending by y).
+
+Three guards keep ordinary pages from being shredded. When the border colour
+covers most of the frame the scan is paper-filled: the mask is inverted so the
+page itself is the content, and large ink blocks or text are not reported as
+separate documents. A single component covering more than 85% of the frame is
+the whole image. A page full of wide graphics, table rows or other ink blocks
+can still produce several components, so candidates must cover at least 2% of
+the frame and have a width-to-height ratio between 0.12 and 2.0 to count as
+sheets; if fewer than two survive, the page stays whole. Sheets that touch the
+frame edges are still reported as sheets, and only a real gap separates them,
+so a sheet's width is never mistaken for the narrow desk strip between two
+sheets.
+
+`ImageOps` gained a `region` rect that is applied after rotation. The pipeline
+order is rotate, region, autocrop, clear_shadow, enhance, crop: the cleaning
+steps work on the selected piece and crop runs last, so the wizard cropper's
+normalized rectangle maps onto the cleaned preview it was drawn on. Non-finite
+rectangles are rejected with `invalid_argument` before the bitmap is touched.
+
+Wizard: the Process step has **Split this scan** and an **Edge sensitivity**
+slider. A split that finds fewer than two sheets is refused and the page stays
+whole; the pieces otherwise replace the active page in reading order, each
+carrying the source path plus its own region, rotation and crop, and **Clear
+split** restores the unsplit original. **Apply to all pages** copies rotation,
+autocrop, clear_shadow, enhance and strength only; region and crop stay local
+to the page they were drawn on. The PDF step has **One PDF per page**: with it
+off the pieces become one multi-page PDF, with it on each piece is imported as
+its own document and pages already in the library are skipped as duplicates.
+
+Facade (API version 2): `JN_API_VERSION` is 2. `jn_image_ops` appends the four
+`region_*` fields after the crop fields, so version 1 initializers and call
+sites keep working. `jn_scan_to_pdf` keeps its original nine arguments and
+behaves as `jn_scan_to_pdf_ex` with `pdfs_per_page` 0;
+`jn_scan_to_pdf_ex(..., generation, pdfs_per_page)` puts the new flag after
+`generation`. `jn_detect_regions` zeroes `*count` on entry, rejects a
+non-finite sensitivity, clamps finite values to 0..1, truncates at `cap` and is
+blocking; it always returns at least one region.
+
+Event contract: `scan_progress` totals pages + batches. A success emits one
+`scan_done` per created document with code 0, `current` 1..N, `total` N and a
+summary message. A failure or cancellation after some documents were created
+reports those documents first with `total = created + 1`, then one terminal
+event with code 1/2, `document_id` 0 and `current == total == created`. A scan
+whose pages all duplicate emits a single code 3 event with current = total = 0.
+Every exit checkpoints the database, temporaries are named with pid, generation
+and a random token under `files_root/tmp/`, config is read through a snapshot,
+and exceptions become terminal events.
+
+An identical piece is a duplicate; the import loop skips it and keeps the rest
+of the pages instead of failing the whole batch.
+
+CLI: `--split` runs the detector with the library's megapixel limit and applies
+regions only when it finds at least two; `--sensitivity` sets the threshold.
+`--rotate` must be a multiple of 90. Numeric options parse strictly (finite, in
+range; a missing or option-like value exits 2). `--per-page` writes one
+document per page and skips duplicates. The command collects every `scan_done`
+event, prints every created id and the terminal message; an all-duplicate scan
+exits 0, an error or cancellation exits 1.
+
+Tests: `test_imaging` covers crop-after-autocrop (40x40, not 80x80),
+enhance-then-crop, non-finite rejection, paper-filled pages, edge-touching
+sheets, reading order, sensitivity, extreme aspect and 1x1. `test_facade` covers
+`jn_scan_to_pdf_ex` two-document creation plus the validation and truncation
+rules. `test_library` covers per-page titles and events, duplicate mixes,
+all-duplicate code 3, and partial failure with temp cleanup.
+
+Verified on Xvfb: a 900×1200 photo of two sheets, opened from the selection bar,
+split into Page 1 (dark) and Page 2 (maroon), then filed twice — with **One PDF
+per page** as "scan two 1" and "scan two 2" (two one-page A4 PDFs whose page
+middles measure RGB 18/18/18 and 60/18/18), and without it as one PDF.
+`jocasta-cli --split` produces the same two pages headless.
+
 ## Test runs
 
 ```
 $ ./build/jocasta_tests
-[doctest] test cases:  70 |  70 passed | 0 failed | 0 skipped
-[doctest] assertions: 516 | 516 passed | 0 failed
+[doctest] test cases:  89 |  89 passed | 0 failed | 0 skipped
+[doctest] assertions: 724 | 724 passed | 0 failed
 [doctest] Status: SUCCESS!
 
 $ cmake --build build-asan -j8 && ASAN_OPTIONS=detect_leaks=1 ./build-asan/jocasta_tests
-[doctest] test cases:  70 |  70 passed | 0 failed | 0 skipped
-[doctest] assertions: 516 | 516 passed | 0 failed
+[doctest] test cases:  89 |  89 passed | 0 failed | 0 skipped
+[doctest] assertions: 724 | 724 passed | 0 failed
 [doctest] Status: SUCCESS!
 ```
+
+## M12 Continuous integration and release packaging
+
+`.github/workflows/ci.yml` builds and tests Linux (including ASAN/UBSAN) and
+Windows (MSYS2 UCRT64) on every push and pull request. `release.yml` builds an
+AppImage and an NSIS installer on a `v*` tag and attaches both to the GitHub
+release; `workflow_dispatch` builds the same artifacts without publishing.
+
+The vendored MuPDF library was built on this development machine and requires
+its glibc, so CI compiles MuPDF 1.27.0 from source with the runner toolchain
+(`packaging/linux/build-mupdf.sh`) and links against that prefix. The AppImage is
+built on Ubuntu 22.04 to keep the glibc floor low. The Windows build uses the
+MSYS2 `libmupdf` package, bundles the runtime DLLs with
+`packaging/windows/collect-dlls.sh`, and NSIS writes the installer.
 
 ## Known gaps
 
 - Drag and drop from a file manager is unverified; Xvfb has no drag source.
 - Duplicates smart view is missing; the counter is kept in `meta`.
 - Tag autocomplete uses the plain text field, not `cui_tag_input`.
-- Windows and macOS builds are untested; the vendored MuPDF binary is Linux.
+- macOS builds are untested; Windows builds and runs the test suite in CI.
+- The vendored MuPDF binary under `third_party/mupdf/lib` is Linux-only and
+  needs a recent glibc; release builds use the source-built library instead.
 - Scan-only PDFs need OCR, which is not built.
 - The scan wizard adds one image per file-dialog pick, or a whole folder; the
   native dialog is single-select.

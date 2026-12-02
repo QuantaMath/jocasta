@@ -2,6 +2,11 @@ cmake_minimum_required(VERSION 3.20)
 
 project(jocasta VERSION 0.1.0 LANGUAGES C CXX)
 
+# In an MSYS2 shell this points CMake at the chosen MINGW_PREFIX (/ucrt64).
+if(DEFINED ENV{MINGW_PREFIX})
+    list(APPEND CMAKE_PREFIX_PATH "$ENV{MINGW_PREFIX}")
+endif()
+
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
@@ -33,17 +38,39 @@ add_subdirectory(third_party/cui EXCLUDE_FROM_ALL)
 find_package(SQLite3 REQUIRED)
 find_package(Threads REQUIRED)
 
-# MuPDF is vendored as a shared library and headers under third_party/mupdf.
-# The Ubuntu package is AGPL-3.0; see THIRD_PARTY.md.
+# MuPDF is vendored as a shared library on Linux and comes from the system
+# (MSYS2 pkg-config) on Windows. Release builds point JOCASTA_MUPDF_ROOT at a
+# MuPDF compiled on the build machine, which keeps the AppImage's glibc floor
+# aligned with the runner instead of this development machine.
+# The library is AGPL-3.0; see THIRD_PARTY.md.
+set(JOCASTA_MUPDF_ROOT "" CACHE PATH "MuPDF prefix with include/ and lib/ (Linux)")
 set(JOCASTA_MUPDF_DIR "${CMAKE_CURRENT_SOURCE_DIR}/third_party/mupdf")
-add_library(mupdf SHARED IMPORTED)
-set_target_properties(mupdf PROPERTIES
-    IMPORTED_LOCATION "${JOCASTA_MUPDF_DIR}/lib/libmupdf.so.27.0"
-    IMPORTED_SONAME "libmupdf.so.27"
-    INTERFACE_INCLUDE_DIRECTORIES "${JOCASTA_MUPDF_DIR}/include")
-add_library(gumbo SHARED IMPORTED)
-set_target_properties(gumbo PROPERTIES
-    IMPORTED_LOCATION "${JOCASTA_MUPDF_DIR}/lib/libgumbo.so.3")
+if(WIN32)
+    find_package(PkgConfig REQUIRED)
+    pkg_check_modules(MUPDF REQUIRED IMPORTED_TARGET mupdf)
+    set(JOCASTA_PDF_LIBS PkgConfig::MUPDF)
+elseif(JOCASTA_MUPDF_ROOT)
+    add_library(mupdf SHARED IMPORTED)
+    set_target_properties(mupdf PROPERTIES
+        IMPORTED_LOCATION "${JOCASTA_MUPDF_ROOT}/lib/libmupdf.so"
+        INTERFACE_INCLUDE_DIRECTORIES "${JOCASTA_MUPDF_ROOT}/include")
+    set(JOCASTA_PDF_LIBS mupdf)
+else()
+    add_library(mupdf SHARED IMPORTED)
+    set_target_properties(mupdf PROPERTIES
+        IMPORTED_LOCATION "${JOCASTA_MUPDF_DIR}/lib/libmupdf.so.27.0"
+        IMPORTED_SONAME "libmupdf.so.27"
+        INTERFACE_INCLUDE_DIRECTORIES "${JOCASTA_MUPDF_DIR}/include")
+    add_library(gumbo SHARED IMPORTED)
+    set_target_properties(gumbo PROPERTIES
+        IMPORTED_LOCATION "${JOCASTA_MUPDF_DIR}/lib/libgumbo.so.3")
+    set(JOCASTA_PDF_LIBS mupdf gumbo)
+endif()
+if(JOCASTA_MUPDF_ROOT AND NOT WIN32)
+    set(JOCASTA_MUPDF_RPATH "${JOCASTA_MUPDF_ROOT}/lib")
+else()
+    set(JOCASTA_MUPDF_RPATH "${JOCASTA_MUPDF_DIR}/lib")
+endif()
 
 add_library(jocasta_core STATIC
     core/common.cpp
@@ -59,6 +86,7 @@ add_library(jocasta_core STATIC
     core/print/composer.cpp
     core/imaging/process.cpp
     core/imaging/load.cpp
+    core/imaging/detect.cpp
     core/pdf/build_pdf.cpp
     core/rules/regex.cpp
     core/ingest/text_extract.cpp
@@ -80,9 +108,11 @@ target_include_directories(jocasta_core PUBLIC
     "${CMAKE_CURRENT_SOURCE_DIR}/core"
     "${CMAKE_CURRENT_SOURCE_DIR}/include"
     "${CMAKE_CURRENT_SOURCE_DIR}/third_party/stb")
-target_link_libraries(jocasta_core PUBLIC SQLite::SQLite3 Threads::Threads mupdf gumbo)
-# libmupdf needs libgumbo at load time; keep it as a direct dependency.
-target_link_options(jocasta_core INTERFACE "LINKER:--no-as-needed")
+target_link_libraries(jocasta_core PUBLIC SQLite::SQLite3 Threads::Threads ${JOCASTA_PDF_LIBS})
+if(NOT WIN32)
+    # libmupdf needs libgumbo at load time; keep it as a direct dependency.
+    target_link_options(jocasta_core INTERFACE "LINKER:--no-as-needed")
+endif()
 target_compile_options(jocasta_core PRIVATE -Wall -Wextra -Wpedantic -Wno-unused-parameter)
 target_compile_definitions(jocasta_core PUBLIC JOCASTA_VERSION="${PROJECT_VERSION}")
 
@@ -97,31 +127,47 @@ add_executable(jocasta
     ui/dialog_scan.c
     ui/canvas_viewer.c
 )
+if(WIN32)
+    enable_language(RC)
+    configure_file(packaging/windows/jocasta.rc.in
+                   "${CMAKE_CURRENT_BINARY_DIR}/jocasta.rc" @ONLY)
+    target_sources(jocasta PRIVATE "${CMAKE_CURRENT_BINARY_DIR}/jocasta.rc")
+endif()
 target_include_directories(jocasta PRIVATE
     "${CMAKE_CURRENT_SOURCE_DIR}/include"
     "${CMAKE_CURRENT_SOURCE_DIR}/ui")
-target_link_libraries(jocasta PRIVATE jocasta_core cui::cui gumbo)
+target_link_libraries(jocasta PRIVATE jocasta_core cui::cui ${JOCASTA_PDF_LIBS})
 target_compile_options(jocasta PRIVATE -Wall -Wextra -Wno-unused-parameter)
-target_compile_definitions(jocasta PRIVATE _POSIX_C_SOURCE=200809L)
+if(NOT WIN32)
+    target_compile_definitions(jocasta PRIVATE _POSIX_C_SOURCE=200809L)
+endif()
 cui_app_target(jocasta)
-set_target_properties(jocasta PROPERTIES
-    BUILD_RPATH "${JOCASTA_MUPDF_DIR}/lib"
-    INSTALL_RPATH "$ORIGIN/../third_party/mupdf/lib")
+if(NOT WIN32)
+    set_target_properties(jocasta PROPERTIES
+        BUILD_RPATH "${JOCASTA_MUPDF_RPATH}"
+        INSTALL_RPATH "$ORIGIN/../third_party/mupdf/lib")
+endif()
 
 # Small CLI harness: import a folder without a window (M1 acceptance).
 add_executable(jocasta-cli tools/jocasta_cli.cpp)
 target_link_libraries(jocasta-cli PRIVATE jocasta_core)
-set_target_properties(jocasta-cli PROPERTIES BUILD_RPATH "${JOCASTA_MUPDF_DIR}/lib")
+if(NOT WIN32)
+    set_target_properties(jocasta-cli PROPERTIES BUILD_RPATH "${JOCASTA_MUPDF_RPATH}")
+endif()
 
 add_executable(jocasta-bench tools/jocasta_bench.cpp)
 target_link_libraries(jocasta-bench PRIVATE jocasta_core)
-set_target_properties(jocasta-bench PROPERTIES BUILD_RPATH "${JOCASTA_MUPDF_DIR}/lib")
+if(NOT WIN32)
+    set_target_properties(jocasta-bench PROPERTIES BUILD_RPATH "${JOCASTA_MUPDF_RPATH}")
+endif()
 
 # M0 spike program: proves textures, worker wakeups, PDF rendering, Turkish text.
 add_executable(spike tests/spike.c)
-target_link_libraries(spike PRIVATE jocasta_core cui::cui gumbo)
+target_link_libraries(spike PRIVATE jocasta_core cui::cui ${JOCASTA_PDF_LIBS})
 cui_app_target(spike)
-set_target_properties(spike PROPERTIES BUILD_RPATH "${JOCASTA_MUPDF_DIR}/lib")
+if(NOT WIN32)
+    set_target_properties(spike PROPERTIES BUILD_RPATH "${JOCASTA_MUPDF_RPATH}")
+endif()
 
 if(JOCASTA_BUILD_TESTS)
     enable_testing()
@@ -144,6 +190,6 @@ if(JOCASTA_BUILD_TESTS)
         "${CMAKE_CURRENT_SOURCE_DIR}/third_party/doctest")
     target_link_libraries(jocasta_tests PRIVATE jocasta_core)
     target_compile_definitions(jocasta_tests PRIVATE JOCASTA_SOURCE_DIR="${CMAKE_CURRENT_SOURCE_DIR}")
-    set_target_properties(jocasta_tests PROPERTIES BUILD_RPATH "${JOCASTA_MUPDF_DIR}/lib")
+    set_target_properties(jocasta_tests PROPERTIES BUILD_RPATH "${JOCASTA_MUPDF_RPATH}")
     add_test(NAME core COMMAND jocasta_tests)
 endif()

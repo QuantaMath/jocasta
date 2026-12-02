@@ -1,0 +1,97 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  linux:
+    name: Linux build and tests
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            cmake ninja-build g++ make pkg-config \
+            libsqlite3-dev libx11-dev libxext-dev
+
+      - name: Cache MuPDF
+        uses: actions/cache@v4
+        with:
+          path: build-ci/mupdf
+          key: mupdf-1.27.0-ubuntu-24.04
+
+      - name: Build MuPDF
+        run: |
+          if [ ! -f build-ci/mupdf/lib/libmupdf.so ]; then
+            bash packaging/linux/build-mupdf.sh "$PWD/build-ci/mupdf" "$PWD/build-ci/mupdf-src"
+          fi
+
+      - name: Configure
+        run: |
+          cmake -S . -B build-ci/app -G Ninja \
+            -DCMAKE_BUILD_TYPE=RelWithDebInfo \
+            -DJOCASTA_MUPDF_ROOT="$PWD/build-ci/mupdf"
+
+      - name: Build
+        run: cmake --build build-ci/app -j"$(nproc)"
+
+      - name: Test
+        run: ctest --test-dir build-ci/app --output-on-failure
+
+      - name: Configure sanitizer build
+        run: |
+          cmake -S . -B build-ci/asan -G Ninja \
+            -DCMAKE_BUILD_TYPE=Debug \
+            -DJOCASTA_SANITIZE=ON \
+            -DJOCASTA_MUPDF_ROOT="$PWD/build-ci/mupdf"
+
+      - name: Build sanitizer binaries
+        run: cmake --build build-ci/asan -j"$(nproc)"
+
+      - name: Run sanitizer tests
+        env:
+          ASAN_OPTIONS: detect_leaks=1
+        run: ./build-ci/asan/jocasta_tests
+
+  windows:
+    name: Windows build and tests
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: msys2 {0}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: msys2/setup-msys2@v2
+        with:
+          msystem: UCRT64
+          update: true
+          install: >-
+            mingw-w64-ucrt-x86_64-gcc
+            mingw-w64-ucrt-x86_64-cmake
+            mingw-w64-ucrt-x86_64-ninja
+            mingw-w64-ucrt-x86_64-pkgconf
+            mingw-w64-ucrt-x86_64-sqlite3
+            mingw-w64-ucrt-x86_64-libmupdf
+
+      - name: Configure
+        run: cmake -S . -B build-win -G Ninja -DCMAKE_BUILD_TYPE=RelWithDebInfo
+
+      - name: Build
+        run: cmake --build build-win -j"$(nproc)"
+
+      - name: Test
+        run: ./build-win/jocasta_tests.exe

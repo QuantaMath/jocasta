@@ -50,7 +50,7 @@ TEST_CASE("ingest imports, deduplicates and records metadata") {
     auto duplicate = ingest.import_one(data_path("sample.pdf"), options);
     CHECK(duplicate.kind == ImportOutcome::Kind::duplicate);
     CHECK(duplicate.duplicate_of == pdf.document_id);
-    CHECK(store.absolute(repo->get_document(pdf.document_id)->rel_path).string().find("files/") !=
+    CHECK(store.absolute(repo->get_document(pdf.document_id)->rel_path).generic_string().find("files/") !=
           std::string::npos);
 
     auto stats = repo->stats();

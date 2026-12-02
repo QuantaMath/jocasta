@@ -1,12 +1,71 @@
 #include "doctest.h"
 
 #include <chrono>
+#include <cmath>
+#include <filesystem>
+#include <string>
 #include <thread>
+#include <vector>
 
 #include "jocasta_api.h"
+#include "render/thumbs.h"
 #include "test_util.h"
 
 using namespace jocasta::test;
+
+namespace {
+
+jocasta::Bitmap solid_bitmap(int w, int h, uint8_t r, uint8_t g, uint8_t b) {
+    jocasta::Bitmap bitmap;
+    bitmap.width = w;
+    bitmap.height = h;
+    bitmap.stride = w * 4;
+    bitmap.pixels.assign(static_cast<size_t>(w) * h * 4, 0);
+    for (int y = 0; y < h; y++)
+        for (int x = 0; x < w; x++) {
+            uint8_t* p = &bitmap.pixels[(static_cast<size_t>(y) * w + x) * 4];
+            p[0] = r;
+            p[1] = g;
+            p[2] = b;
+            p[3] = 255;
+        }
+    return bitmap;
+}
+
+// White desk with two dark sheets side by side, used by the detector calls.
+jocasta::Bitmap two_sheet_scene() {
+    jocasta::Bitmap scene = solid_bitmap(400, 300, 245, 245, 245);
+    auto paint = [&](int x0, int y0, int x1, int y1) {
+        for (int y = y0; y < y1; y++)
+            for (int x = x0; x < x1; x++) {
+                uint8_t* p = &scene.pixels[(static_cast<size_t>(y) * 400 + x) * 4];
+                p[0] = p[1] = p[2] = 20;
+            }
+    };
+    paint(40, 40, 190, 260);
+    paint(210, 40, 360, 260);
+    return scene;
+}
+
+// Collects the scan_done events of one generation until the terminal one.
+std::vector<jn_event> poll_scan_done(jn_lib* lib, uint64_t generation, int timeout_ms = 15000) {
+    std::vector<jn_event> done;
+    auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms);
+    while (std::chrono::steady_clock::now() < deadline) {
+        jn_event events[16];
+        int count = 0;
+        if (jn_poll_events(lib, events, 16, &count).code != JN_OK) break;
+        for (int i = 0; i < count; i++) {
+            if (events[i].type != JN_EVENT_SCAN_DONE || events[i].generation != generation) continue;
+            done.push_back(events[i]);
+            if (events[i].code != 0 || events[i].current >= events[i].total) return done;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    }
+    return done;
+}
+
+}  // namespace
 
 TEST_CASE("C facade: open, import, search, view") {
     TempDir dir;
@@ -145,5 +204,137 @@ TEST_CASE("C facade: selected images become one PDF") {
     CHECK(std::string(doc.mime) == "application/pdf");
     CHECK(doc.page_count == 2);
     CHECK(std::string(doc.tags).find("album") != std::string::npos);
+    jn_close(lib);
+}
+
+TEST_CASE("C facade: scan_to_pdf_ex files one document per page") {
+    TempDir dir;
+    jn_lib* lib = nullptr;
+    REQUIRE(jn_open((dir.path / "lib").c_str(), &lib).code == JN_OK);
+
+    const auto first = dir.path / "first.png";
+    const auto second = dir.path / "second.png";
+    REQUIRE(jocasta::write_png_file(first, solid_bitmap(60, 80, 220, 40, 40)));
+    REQUIRE(jocasta::write_png_file(second, solid_bitmap(80, 60, 40, 40, 220)));
+
+    jn_scan_page pages[2] = {};
+    snprintf(pages[0].path, sizeof pages[0].path, "%s", first.c_str());
+    snprintf(pages[1].path, sizeof pages[1].path, "%s", second.c_str());
+
+    jn_pdf_options options = {};
+    options.sizing = JN_PAGE_FIT;
+    options.page_width_mm = 210.0f;
+    options.page_height_mm = 297.0f;
+    options.margin_mm = 10.0f;
+    const char* tags[] = {"split"};
+
+    uint64_t gen = 0;
+    REQUIRE(jn_scan_to_pdf_ex(lib, pages, 2, &options, "Album", 0, tags, 1, &gen, 1).code == JN_OK);
+    REQUIRE(gen > 0);
+
+    const auto events = poll_scan_done(lib, gen);
+    REQUIRE(events.size() == 2);
+    CHECK(events[0].code == 0);
+    CHECK(events[0].current == 1);
+    CHECK(events[0].total == 2);
+    CHECK(events[1].code == 0);
+    CHECK(events[1].current == 2);
+    CHECK(events[1].total == 2);
+    CHECK(events[0].document_id != events[1].document_id);
+
+    jn_doc first_doc{};
+    jn_doc second_doc{};
+    REQUIRE(jn_get_doc(lib, events[0].document_id, &first_doc).code == JN_OK);
+    REQUIRE(jn_get_doc(lib, events[1].document_id, &second_doc).code == JN_OK);
+    CHECK(std::string(first_doc.title) == "Album 1");
+    CHECK(std::string(second_doc.title) == "Album 2");
+    jn_close(lib);
+}
+
+TEST_CASE("C facade: scan validation rejects bad operations and arguments") {
+    TempDir dir;
+    jn_lib* lib = nullptr;
+    REQUIRE(jn_open((dir.path / "lib").c_str(), &lib).code == JN_OK);
+
+    std::string path = data_path("photo.png").string();
+    jn_scan_page page = {};
+    snprintf(page.path, sizeof page.path, "%s", path.c_str());
+    jn_pdf_options options = {};
+    uint64_t gen = 123;
+
+    page.ops.rotation = 45;
+    CHECK(jn_scan_to_pdf_ex(lib, &page, 1, &options, "x", 0, nullptr, 0, &gen, 0).code == JN_ERR_INVALID);
+    CHECK(gen == 0);
+
+    page.ops = {};
+    page.ops.region_x0 = 0.1f;   // partially set
+    CHECK(jn_scan_to_pdf_ex(lib, &page, 1, &options, "x", 0, nullptr, 0, &gen, 0).code == JN_ERR_INVALID);
+
+    page.ops = {};
+    page.ops.region_x0 = 0.5f;
+    page.ops.region_y0 = 0.0f;
+    page.ops.region_x1 = 1.5f;   // outside 0..1
+    page.ops.region_y1 = 1.0f;
+    CHECK(jn_scan_to_pdf_ex(lib, &page, 1, &options, "x", 0, nullptr, 0, &gen, 0).code == JN_ERR_INVALID);
+
+    page.ops = {};
+    page.ops.crop_x0 = 0.5f;
+    page.ops.crop_y0 = 0.5f;
+    page.ops.crop_x1 = 0.4f;     // x1 <= x0
+    page.ops.crop_y1 = 1.0f;
+    CHECK(jn_scan_to_pdf_ex(lib, &page, 1, &options, "x", 0, nullptr, 0, &gen, 0).code == JN_ERR_INVALID);
+
+    page.ops = {};
+    page.ops.strength = std::nanf("");
+    CHECK(jn_scan_to_pdf_ex(lib, &page, 1, &options, "x", 0, nullptr, 0, &gen, 0).code == JN_ERR_INVALID);
+
+    page.ops = {};
+    CHECK(jn_scan_to_pdf_ex(nullptr, &page, 1, &options, "x", 0, nullptr, 0, &gen, 0).code == JN_ERR_INVALID);
+    CHECK(jn_scan_to_pdf_ex(lib, nullptr, 1, &options, "x", 0, nullptr, 0, &gen, 0).code == JN_ERR_INVALID);
+    CHECK(jn_scan_to_pdf_ex(lib, &page, 1, &options, "x", 0, nullptr, 0, nullptr, 0).code == JN_ERR_INVALID);
+
+    jn_bitmap bmp = {};
+    CHECK(jn_scan_preview(lib, nullptr, 100, &bmp).code == JN_ERR_INVALID);
+    CHECK(jn_scan_preview(lib, &page, 100, nullptr).code == JN_ERR_INVALID);
+    jn_close(lib);
+}
+
+TEST_CASE("C facade: detect_regions validates, zeroes the count and truncates") {
+    TempDir dir;
+    jn_lib* lib = nullptr;
+    REQUIRE(jn_open((dir.path / "lib").c_str(), &lib).code == JN_OK);
+
+    const auto scene_path = dir.path / "two-sheets.png";
+    REQUIRE(jocasta::write_png_file(scene_path, two_sheet_scene()));
+    jn_scan_page page = {};
+    snprintf(page.path, sizeof page.path, "%s", scene_path.c_str());
+    jn_rect rects[8] = {};
+
+    int count = -1;
+    REQUIRE(jn_detect_regions(lib, &page, 0.5f, rects, 8, &count).code == JN_OK);
+    CHECK(count == 2);
+    CHECK(rects[0].width > 0.0f);
+    CHECK(rects[0].x < rects[1].x);
+
+    int capped = -1;
+    REQUIRE(jn_detect_regions(lib, &page, 0.5f, rects, 1, &capped).code == JN_OK);
+    CHECK(capped == 1);
+
+    count = 77;
+    CHECK(jn_detect_regions(lib, &page, std::nanf(""), rects, 8, &count).code == JN_ERR_INVALID);
+    CHECK(count == 0);
+
+    count = 77;
+    CHECK(jn_detect_regions(lib, &page, 0.5f, nullptr, 8, &count).code == JN_ERR_INVALID);
+    CHECK(count == 0);
+
+    page.ops.rotation = 45;
+    count = 77;
+    CHECK(jn_detect_regions(lib, &page, 0.5f, rects, 8, &count).code == JN_ERR_INVALID);
+    CHECK(count == 0);
+
+    page.ops = {};
+    CHECK(jn_detect_regions(lib, &page, 0.5f, rects, 8, nullptr).code == JN_ERR_INVALID);
+    CHECK(jn_detect_regions(lib, nullptr, 0.5f, rects, 8, &count).code == JN_ERR_INVALID);
     jn_close(lib);
 }

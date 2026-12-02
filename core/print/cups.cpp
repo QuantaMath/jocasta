@@ -1,10 +1,13 @@
 #include "print/cups.h"
 
+#ifdef _WIN32
+#include <stdio.h>
+#else
 #include <sys/wait.h>
 #include <unistd.h>
+#endif
 
 #include <cerrno>
-#include <cstdio>
 #include <cstring>
 
 #include "print/layout.h"
@@ -109,6 +112,31 @@ std::vector<std::string> lp_arguments(const PrintOptions& options, const std::st
 }
 
 Result<std::string> run_capture(const std::string& program, const std::vector<std::string>& args) {
+#ifdef _WIN32
+    // CUPS is not present on Windows; this path mostly reports the missing
+    // tool. _popen still lets the rest of the core build and run unchanged.
+    auto quote = [](const std::string& value) {
+        std::string out = "\"";
+        for (char c : value) {
+            if (c == '"') out += '\\';
+            out += c;
+        }
+        out += '"';
+        return out;
+    };
+    std::string command = quote(program);
+    for (const auto& arg : args) command += " " + quote(arg);
+    FILE* pipe = _popen(command.c_str(), "rb");
+    if (!pipe) return Status::error(Error::io, "cannot run " + program);
+    std::string output;
+    char buf[4096];
+    size_t n;
+    while ((n = fread(buf, 1, sizeof buf, pipe)) > 0) output.append(buf, n);
+    const int code = _pclose(pipe);
+    if (code == 0) return output;
+    const std::string detail = trim(output);
+    return Status::error(Error::io, detail.empty() ? program + " failed" : detail);
+#else
     int pipefd[2];
     if (::pipe(pipefd) != 0) return Status::error(Error::io, std::string("pipe: ") + std::strerror(errno));
 
@@ -151,6 +179,7 @@ Result<std::string> run_capture(const std::string& program, const std::vector<st
     if (WIFEXITED(status) && WEXITSTATUS(status) == 127)
         return Status::error(Error::not_found, program + " is not installed");
     return Status::error(Error::io, trim(output).empty() ? program + " failed" : trim(output));
+#endif
 }
 
 Result<std::vector<PrinterInfo>> list_printers() {

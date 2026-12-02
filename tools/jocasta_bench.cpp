@@ -7,6 +7,7 @@
 #include <vector>
 
 #include "db/repo.h"
+#include "platform.h"
 #include "search/query_parser.h"
 #include "search/search_service.h"
 
@@ -20,7 +21,7 @@ static double ms(Clock::time_point a, Clock::time_point b) {
 int main(int argc, char** argv) {
     int n = argc > 1 ? std::atoi(argv[1]) : 100000;
     if (n <= 0) n = 100000;
-    auto dir = std::filesystem::temp_directory_path() / ("jocasta-bench-" + std::to_string(getpid()));
+    auto dir = std::filesystem::temp_directory_path() / ("jocasta-bench-" + std::to_string(process_id()));
     std::filesystem::remove_all(dir);
     std::filesystem::create_directories(dir);
     auto repo = make_sqlite_repo();

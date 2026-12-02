@@ -1,9 +1,14 @@
 #include "app/library.h"
 
+#include "platform.h"
+
 #include <algorithm>
 #include <cctype>
 #include <cmath>
+#include <cstdio>
+#include <exception>
 #include <fstream>
+#include <random>
 #include <sstream>
 #include <thread>
 
@@ -32,6 +37,33 @@ std::string json_string(std::string_view json, std::string_view key, std::string
     return std::string(json.substr(q1 + 1, q2 - q1 - 1));
 }
 
+// Distinct per process, generation and call: printing and scanning share tmp/.
+std::string temp_token() {
+    static thread_local std::mt19937_64 rng{std::random_device{}()};
+    char buf[24];
+    std::snprintf(buf, sizeof buf, "%016llx", static_cast<unsigned long long>(rng()));
+    return buf;
+}
+
+// Removes a temporary file on scope exit unless it was consumed already.
+class ScopedTempFile {
+public:
+    explicit ScopedTempFile(fs::path path) : path_(std::move(path)) {}
+    ~ScopedTempFile() { dismiss(); }
+    ScopedTempFile(const ScopedTempFile&) = delete;
+    ScopedTempFile& operator=(const ScopedTempFile&) = delete;
+
+    void dismiss() {
+        if (path_.empty()) return;
+        std::error_code ec;
+        fs::remove(path_, ec);
+        path_.clear();
+    }
+
+private:
+    fs::path path_;
+};
+
 int json_int(std::string_view json, std::string_view key, int fallback) {
     std::string needle = "\"" + std::string(key) + "\"";
     size_t at = json.find(needle);
@@ -57,40 +89,54 @@ Library::Library() : cache_(256ull * 1024 * 1024) {}
 Library::~Library() { close(); }
 
 void Library::load_config() {
-    config_ = LibraryConfig{};
+    LibraryConfig config;
     std::ifstream in(root_ / "config.json");
-    if (!in) return;
+    if (!in) {
+        std::lock_guard lock(config_mu_);
+        config_ = std::move(config);
+        return;
+    }
     std::ostringstream ss;
     ss << in.rdbuf();
     std::string json = ss.str();
-    config_.import_mode = json_string(json, "import_mode", config_.import_mode);
-    config_.thumbnail_size = std::clamp(json_int(json, "thumbnail_size", 256), 64, 1024);
-    config_.cache_mb = std::clamp(json_int(json, "cache_mb", 256), 32, 4096);
-    config_.trash_retention_days = std::clamp(json_int(json, "trash_retention_days", 30), 0, 3650);
-    config_.max_file_mb = std::clamp(json_int(json, "max_file_mb", 2048), 1, 65536);
-    config_.workers = std::clamp(json_int(json, "workers", 0), 0, 32);
-    config_.files_dir = json_string(json, "files_dir", "");
+    config.import_mode = json_string(json, "import_mode", config.import_mode);
+    config.thumbnail_size = std::clamp(json_int(json, "thumbnail_size", 256), 64, 1024);
+    config.cache_mb = std::clamp(json_int(json, "cache_mb", 256), 32, 4096);
+    config.trash_retention_days = std::clamp(json_int(json, "trash_retention_days", 30), 0, 3650);
+    config.max_file_mb = std::clamp(json_int(json, "max_file_mb", 2048), 1, 65536);
+    config.workers = std::clamp(json_int(json, "workers", 0), 0, 32);
+    config.files_dir = json_string(json, "files_dir", "");
+    std::lock_guard lock(config_mu_);
+    config_ = std::move(config);
 }
 
 Status Library::save_config(const LibraryConfig& config) {
     if (!open_) return Status::error(Error::conflict, "library is not open");
-    config_ = config;
+    {
+        std::lock_guard lock(config_mu_);
+        config_ = config;
+    }
     std::ofstream out(root_ / "config.json", std::ios::trunc);
     if (!out) return Status::error(Error::io, "cannot write config.json");
     out << "{\n"
-        << "  \"import_mode\": \"" << config_.import_mode << "\",\n"
-        << "  \"thumbnail_size\": " << config_.thumbnail_size << ",\n"
-        << "  \"cache_mb\": " << config_.cache_mb << ",\n"
-        << "  \"trash_retention_days\": " << config_.trash_retention_days << ",\n"
-        << "  \"max_file_mb\": " << config_.max_file_mb << ",\n"
-        << "  \"workers\": " << config_.workers << ",\n"
-        << "  \"files_dir\": \"" << json_escape(config_.files_dir) << "\"\n"
+        << "  \"import_mode\": \"" << config.import_mode << "\",\n"
+        << "  \"thumbnail_size\": " << config.thumbnail_size << ",\n"
+        << "  \"cache_mb\": " << config.cache_mb << ",\n"
+        << "  \"trash_retention_days\": " << config.trash_retention_days << ",\n"
+        << "  \"max_file_mb\": " << config.max_file_mb << ",\n"
+        << "  \"workers\": " << config.workers << ",\n"
+        << "  \"files_dir\": \"" << json_escape(config.files_dir) << "\"\n"
         << "}\n";
-    cache_.set_budget(static_cast<size_t>(config_.cache_mb) * 1024 * 1024);
+    cache_.set_budget(static_cast<size_t>(config.cache_mb) * 1024 * 1024);
     return out ? Status{} : Status::error(Error::io, "could not write config.json");
 }
 
-LibraryConfig Library::config() const { return config_; }
+LibraryConfig Library::config_snapshot() const {
+    std::lock_guard lock(config_mu_);
+    return config_;
+}
+
+LibraryConfig Library::config() const { return config_snapshot(); }
 
 const fs::path& Library::files_root() const {
     static const fs::path none;
@@ -137,15 +183,18 @@ Status Library::open(const fs::path& root, LibraryConfig config) {
     // dropped: the source path may no longer exist.
     auto pending = repo_->pending_jobs(500);
     if (pending) {
+        const LibraryConfig cfg = config_snapshot();
         for (const JobRecord& job : *pending) {
             if (job.kind == "thumb" && job.document_id) {
                 int64_t id = *job.document_id;
-                jobs_->post("thumb:" + std::to_string(id), [this, id, job_id = job.id](std::stop_token stop) {
+                jobs_->post("thumb:" + std::to_string(id),
+                            [this, id, job_id = job.id, thumbnail_size = cfg.thumbnail_size,
+                             limits = cfg.limits](std::stop_token stop) {
                     (void)stop;
                     auto d = repo_->get_document(id);
                     if (!d) { repo_->fail_job(job_id, "document missing"); return; }
                     fs::path abs = store_->absolute(d->rel_path);
-                    auto png = render_thumbnail_png(d->mime, abs, config_.thumbnail_size, config_.limits);
+                    auto png = render_thumbnail_png(d->mime, abs, thumbnail_size, limits);
                     if (!png) { repo_->fail_job(job_id, png.status().message); return; }
                     std::string bytes(reinterpret_cast<const char*>(png->data()), png->size());
                     auto written = store_->write_thumbnail(d->sha256, bytes);
@@ -158,11 +207,12 @@ Status Library::open(const fs::path& root, LibraryConfig config) {
                 });
             } else if (job.kind == "extract" && job.document_id) {
                 int64_t id = *job.document_id;
-                jobs_->post("extract:" + std::to_string(id), [this, id, job_id = job.id](std::stop_token stop) {
+                jobs_->post("extract:" + std::to_string(id),
+                            [this, id, job_id = job.id, limits = cfg.limits](std::stop_token stop) {
                     auto d = repo_->get_document(id);
                     if (!d) { repo_->fail_job(job_id, "document missing"); return; }
                     fs::path abs = store_->absolute(d->rel_path);
-                    auto text = extract_text(d->mime, abs, config_.limits);
+                    auto text = extract_text(d->mime, abs, limits);
                     if (!text) { repo_->fail_job(job_id, text.status().message); return; }
                     repo_->set_text(id, text->body, text->has_text_layer);
                     if (text->page_count) repo_->set_page_count(id, text->page_count);
@@ -204,12 +254,15 @@ std::string Library::last_error() const {
 uint64_t Library::import_paths(const std::vector<std::string>& paths, std::optional<bool> move) {
     uint64_t gen = next_generation_.fetch_add(1);
     if (!open_ || paths.empty()) return 0;
-    bool do_move = move.value_or(config_.import_mode == "move");
-    jobs_->post("batch:" + std::to_string(gen), [this, paths, gen, do_move](std::stop_token stop) {
+    const LibraryConfig cfg = config_snapshot();
+    bool do_move = move.value_or(cfg.import_mode == "move");
+    const uint64_t max_bytes = static_cast<uint64_t>(cfg.max_file_mb) * 1024 * 1024;
+    const RenderLimits limits = cfg.limits;
+    jobs_->post("batch:" + std::to_string(gen), [this, paths, gen, do_move, max_bytes, limits](std::stop_token stop) {
         IngestOptions options;
         options.move = do_move;
-        options.max_bytes = static_cast<uint64_t>(config_.max_file_mb) * 1024 * 1024;
-        options.limits = config_.limits;
+        options.max_bytes = max_bytes;
+        options.limits = limits;
         IngestService ingest(*repo_, *store_);
         int imported = 0, duplicates = 0, failed = 0, cancelled = 0;
         const int total = static_cast<int>(paths.size());
@@ -252,19 +305,25 @@ uint64_t Library::import_paths(const std::vector<std::string>& paths, std::optio
 }
 
 void Library::cancel_batch(uint64_t generation) {
-    if (jobs_) jobs_->cancel_prefix("batch:" + std::to_string(generation));
+    if (!jobs_) return;
+    jobs_->cancel_prefix("batch:" + std::to_string(generation));
+    jobs_->cancel("scan:" + std::to_string(generation));
 }
 
 void Library::queue_followups(int64_t document_id, std::string_view mime) {
+    const LibraryConfig cfg = config_snapshot();
     if (mime_is_image(mime) || mime_is_pdf(mime)) {
         auto job = repo_->enqueue_job("thumb", document_id, "");
         int64_t job_id = job.value_or(0);
-        jobs_->post("thumb:" + std::to_string(document_id), [this, document_id, job_id](std::stop_token stop) {
+        const int thumbnail_size = cfg.thumbnail_size;
+        const RenderLimits limits = cfg.limits;
+        jobs_->post("thumb:" + std::to_string(document_id),
+                    [this, document_id, job_id, thumbnail_size, limits](std::stop_token stop) {
             (void)stop;
             auto d = repo_->get_document(document_id);
             if (!d) { if (job_id) repo_->fail_job(job_id, "document missing"); return; }
             fs::path abs = store_->absolute(d->rel_path);
-            auto png = render_thumbnail_png(d->mime, abs, config_.thumbnail_size, config_.limits);
+            auto png = render_thumbnail_png(d->mime, abs, thumbnail_size, limits);
             if (!png) {
                 if (job_id) repo_->fail_job(job_id, png.status().message);
                 events_.push(make_event(EventType::job_error, document_id, 0, 0, 0, 1, png.status().message));
@@ -283,12 +342,14 @@ void Library::queue_followups(int64_t document_id, std::string_view mime) {
     if (mime_is_pdf(mime) || mime_is_text(mime)) {
         auto job = repo_->enqueue_job("extract", document_id, "");
         int64_t job_id = job.value_or(0);
-        jobs_->post("extract:" + std::to_string(document_id), [this, document_id, job_id](std::stop_token stop) {
+        const RenderLimits limits = cfg.limits;
+        jobs_->post("extract:" + std::to_string(document_id),
+                    [this, document_id, job_id, limits](std::stop_token stop) {
             (void)stop;
             auto d = repo_->get_document(document_id);
             if (!d) { if (job_id) repo_->fail_job(job_id, "document missing"); return; }
             fs::path abs = store_->absolute(d->rel_path);
-            auto text = extract_text(d->mime, abs, config_.limits);
+            auto text = extract_text(d->mime, abs, limits);
             if (!text) {
                 if (job_id) repo_->fail_job(job_id, text.status().message);
                 events_.push(make_event(EventType::job_error, document_id, 0, 0, 0, 1, text.status().message));
@@ -622,9 +683,10 @@ std::shared_ptr<ViewHandle> Library::open_view(int64_t document_id) {
     view->document_id = document_id;
     view->mime = doc->mime;
     view->path = store_->absolute(doc->rel_path);
-    jobs_->post("viewopen:" + std::to_string(document_id), [this, view](std::stop_token stop) {
+    const RenderLimits limits = config_snapshot().limits;
+    jobs_->post("viewopen:" + std::to_string(document_id), [this, view, limits](std::stop_token stop) {
         if (stop.stop_requested() || view->closed) return;
-        auto engine = make_view_engine(view->mime, config_.limits);
+        auto engine = make_view_engine(view->mime, limits);
         if (!engine) {
             view->error = "no viewer for this file type";
             view->failed = true;
@@ -902,64 +964,182 @@ Status Library::print_export(const std::vector<int64_t>& documents, const PrintO
 uint64_t Library::scan_to_pdf(ScanRequest request) {
     uint64_t gen = next_generation_.fetch_add(1);
     if (!open_ || request.pages.empty()) return 0;
-    jobs_->post("scan:" + std::to_string(gen), [this, request = std::move(request), gen](std::stop_token stop) {
-        const int total = static_cast<int>(request.pages.size()) + 1;
-        std::vector<Bitmap> pages;
-        pages.reserve(request.pages.size());
-        for (int i = 0; i < static_cast<int>(request.pages.size()); i++) {
-            if (stop.stop_requested()) return;
-            const auto& page = request.pages[static_cast<size_t>(i)];
-            events_.push(make_event(EventType::scan_progress, 0, gen, i + 1, total, 0, "Processing " + page.path.filename().string()));
-            auto bitmap = load_image_rgba(page.path, config_.limits.max_image_megapixels);
-            if (!bitmap) {
-                events_.push(make_event(EventType::scan_done, 0, gen, i + 1, total, 1, bitmap.status().message));
+    const LibraryConfig cfg = config_snapshot();
+    jobs_->post("scan:" + std::to_string(gen),
+                [this, request = std::move(request), gen, cfg](std::stop_token stop) {
+        const int page_count = static_cast<int>(request.pages.size());
+        const int batches = request.pdfs_per_page ? page_count : 1;
+        const int progress_total = page_count + batches;
+        std::vector<int64_t> created;
+        int skipped = 0;
+        std::string warnings;
+        bool checkpointed = false;
+
+        auto add_warning = [&warnings](std::string text) {
+            if (text.empty()) return;
+            if (!warnings.empty()) warnings += "; ";
+            warnings += std::move(text);
+        };
+
+        // Every exit checkpoints once. A failing checkpoint is reported, not
+        // retried, and never hides the documents that were imported.
+        auto checkpoint_now = [&]() {
+            if (checkpointed) return;
+            checkpointed = true;
+            if (auto st = repo_->checkpoint(); !st) add_warning("checkpoint failed: " + st.message);
+        };
+
+        auto summary = [&](size_t count) {
+            std::string text = std::to_string(count) + (count == 1 ? " PDF created" : " PDFs created");
+            if (skipped) text += ", " + std::to_string(skipped) + " duplicate(s) skipped";
+            if (!warnings.empty()) text += "; " + warnings;
+            return text;
+        };
+
+        // Success: one event per created document, terminal at current == total.
+        auto succeed = [&]() {
+            checkpoint_now();
+            const int count = static_cast<int>(created.size());
+            const std::string message = summary(created.size());
+            for (int i = 0; i < count; i++)
+                events_.push(make_event(EventType::scan_done, created[static_cast<size_t>(i)], gen, i + 1, count,
+                                        0, message));
+        };
+
+        // Failure or cancellation: report the documents that do exist with a
+        // total of created + 1 so they are not terminal, then one terminal event.
+        auto fail = [&](int code, std::string message) {
+            checkpoint_now();
+            if (!warnings.empty()) message += "; " + warnings;
+            const int count = static_cast<int>(created.size());
+            for (int i = 0; i < count; i++)
+                events_.push(make_event(EventType::scan_done, created[static_cast<size_t>(i)], gen, i + 1,
+                                        count + 1, 0, "PDF created"));
+            events_.push(make_event(EventType::scan_done, 0, gen, count, count, code, message));
+        };
+
+        auto cancelled_message = [&]() {
+            return "Scan cancelled; " + std::to_string(created.size()) + " document(s) created";
+        };
+
+        try {
+            std::vector<Bitmap> pages;
+            pages.reserve(request.pages.size());
+            for (int i = 0; i < page_count; i++) {
+                if (stop.stop_requested()) { fail(2, cancelled_message()); return; }
+                const auto& page = request.pages[static_cast<size_t>(i)];
+                events_.push(make_event(EventType::scan_progress, 0, gen, i + 1, progress_total, 0,
+                                        "Processing " + page.path.filename().string()));
+                auto bitmap = load_image_rgba(page.path, cfg.limits.max_image_megapixels);
+                if (!bitmap) { fail(1, "Scan failed: " + bitmap.status().message); return; }
+                if (auto st = process_image(*bitmap, page.ops); !st) { fail(1, "Scan failed: " + st.message); return; }
+                pages.push_back(std::move(*bitmap));
+            }
+            if (stop.stop_requested()) { fail(2, cancelled_message()); return; }
+
+            std::error_code ec;
+            const fs::path tmp_dir = store_->files_root() / "tmp";
+            fs::create_directories(tmp_dir, ec);
+            if (ec) {
+                fail(1, "Scan failed: cannot create " + tmp_dir.string() + ": " + ec.message());
                 return;
             }
-            if (auto st = process_image(*bitmap, page.ops); !st) {
-                events_.push(make_event(EventType::scan_done, 0, gen, i + 1, total, 1, st.message));
+
+            IngestOptions options;
+            options.max_bytes = static_cast<uint64_t>(cfg.max_file_mb) * 1024 * 1024;
+            options.limits = cfg.limits;
+            IngestService ingest(*repo_, *store_);
+
+            // One page per document: each page becomes its own PDF and entry.
+            for (int b = 0; b < batches; b++) {
+                if (stop.stop_requested()) { fail(2, cancelled_message()); return; }
+
+                // Build into tmp/ so a failure never leaves a half-written PDF in files/.
+                const fs::path temp = tmp_dir / ("scan-" + std::to_string(process_id()) + "-" + std::to_string(gen) +
+                                                 "-" + std::to_string(b) + "-" + temp_token() + ".pdf");
+                ScopedTempFile remove_temp(temp);
+
+                events_.push(make_event(
+                    EventType::scan_progress, 0, gen, page_count + b + 1, progress_total, 0,
+                    batches > 1 ? "Writing PDF " + std::to_string(b + 1) + " of " + std::to_string(batches)
+                                : "Writing the PDF"));
+
+                Status written;
+                if (request.pdfs_per_page) {
+                    std::vector<Bitmap> slice;
+                    slice.push_back(std::move(pages[static_cast<size_t>(b)]));
+                    written = write_image_pdf(slice, request.build, temp);
+                } else {
+                    written = write_image_pdf(pages, request.build, temp);
+                }
+                if (!written) { fail(1, "Scan failed: " + written.message); return; }
+
+                if (stop.stop_requested()) {
+                    remove_temp.dismiss();
+                    fail(2, cancelled_message());
+                    return;
+                }
+
+                // Import through the normal path so hashing, dedup, thumbnails
+                // and text extraction all apply.
+                ImportOutcome outcome = ingest.import_one(temp, options, stop);
+                remove_temp.dismiss();
+                if (outcome.kind == ImportOutcome::Kind::cancelled) { fail(2, cancelled_message()); return; }
+                if (outcome.kind == ImportOutcome::Kind::duplicate) {
+                    // Two pieces of one scan can be pixel-identical; the rest
+                    // of the pages still deserve a document.
+                    skipped++;
+                    continue;
+                }
+                if (outcome.kind != ImportOutcome::Kind::imported) {
+                    fail(1, "Scan failed: " +
+                                (outcome.error.empty() ? std::string("import failed") : outcome.error));
+                    return;
+                }
+
+                std::string title = request.title;
+                if (request.pdfs_per_page) {
+                    if (title.empty()) title = "Page";
+                    // Number the documents that were actually created so a
+                    // skipped duplicate does not leave a gap in the titles.
+                    title += " " + std::to_string(created.size() + 1);
+                }
+                if (!title.empty()) {
+                    DocPatch patch;
+                    patch.title = title;
+                    if (auto st = repo_->update_document(outcome.document_id, patch); !st)
+                        add_warning("title update failed: " + st.message);
+                }
+                if (request.category_id) {
+                    if (auto st = repo_->set_category(outcome.document_id, request.category_id); !st)
+                        add_warning("category update failed: " + st.message);
+                }
+                if (!request.tags.empty()) {
+                    if (auto st = repo_->set_tags(outcome.document_id, request.tags); !st)
+                        add_warning("tag update failed: " + st.message);
+                }
+                queue_followups(outcome.document_id, outcome.mime);
+                created.push_back(outcome.document_id);
+            }
+
+            if (created.empty()) {
+                if (skipped) {
+                    checkpoint_now();
+                    std::string message = "Every page already exists in the library";
+                    if (!warnings.empty()) message += "; " + warnings;
+                    events_.push(make_event(EventType::scan_done, 0, gen, 0, 0, 3, message));
+                    return;
+                }
+                fail(1, "Scan failed: no document was created");
                 return;
             }
-            pages.push_back(std::move(*bitmap));
+            succeed();
+        } catch (const std::exception& e) {
+            fail(1, "Scan failed: " + std::string(e.what()));
+        } catch (...) {
+            fail(1, "Scan failed");
         }
-        if (stop.stop_requested()) return;
-
-        // Build into tmp/ so a failure never leaves a half-written PDF in files/.
-        std::error_code ec;
-        fs::path temp = store_->root() / "tmp" / ("scan-" + std::to_string(gen) + ".pdf");
-        fs::create_directories(temp.parent_path(), ec);
-        events_.push(make_event(EventType::scan_progress, 0, gen, total, total, 0, "Writing the PDF"));
-        if (auto st = write_image_pdf(pages, request.build, temp); !st) {
-            events_.push(make_event(EventType::scan_done, 0, gen, total, total, 1, st.message));
-            return;
-        }
-
-        // Import the composed file through the normal path so hashing, dedup,
-        // thumbnails and text extraction all apply.
-        IngestOptions options;
-        options.max_bytes = static_cast<uint64_t>(config_.max_file_mb) * 1024 * 1024;
-        options.limits = config_.limits;
-        IngestService ingest(*repo_, *store_);
-        ImportOutcome outcome = ingest.import_one(temp, options);
-        fs::remove(temp, ec);
-        if (outcome.kind != ImportOutcome::Kind::imported) {
-            std::string message = outcome.kind == ImportOutcome::Kind::duplicate
-                                      ? "This PDF already exists in the library"
-                                      : (outcome.error.empty() ? "Import failed" : outcome.error);
-            events_.push(make_event(EventType::scan_done, 0, gen, total, total, 1, message));
-            return;
-        }
-
-        if (!request.title.empty())
-            repo_->update_document(outcome.document_id, DocPatch{.title = request.title});
-        if (request.category_id)
-            repo_->set_category(outcome.document_id, request.category_id);
-        if (!request.tags.empty()) repo_->set_tags(outcome.document_id, request.tags);
-        queue_followups(outcome.document_id, outcome.mime);
-        repo_->checkpoint();
-        Event done = make_event(EventType::scan_done, outcome.document_id, gen, total, total, 0, "PDF created");
-        events_.push(std::move(done));
     });
     return gen;
 }
-
 }  // namespace jocasta

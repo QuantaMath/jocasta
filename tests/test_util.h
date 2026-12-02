@@ -3,9 +3,8 @@
 #include <filesystem>
 #include <string>
 
-#include <unistd.h>
-
 #include "common.h"
+#include "platform.h"
 #include "db/repo.h"
 
 namespace jocasta {
@@ -16,7 +15,7 @@ struct TempDir {
     inline static std::atomic<int> counter{0};
     TempDir() {
         path = std::filesystem::temp_directory_path() /
-               ("jocasta-test-" + std::to_string(::getpid()) + "-" + std::to_string(counter++));
+               ("jocasta-test-" + std::to_string(process_id()) + "-" + std::to_string(counter++));
         std::filesystem::remove_all(path);
         std::filesystem::create_directories(path);
     }

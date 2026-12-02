@@ -3,6 +3,11 @@ build/
 build-*/
 cmake-build-*/
 
+# Packaging outputs
+dist-win/
+*.AppImage
+Jocasta-*-Setup.exe
+
 # Local libraries created by the CLI or the app
 *.db
 *.db-wal

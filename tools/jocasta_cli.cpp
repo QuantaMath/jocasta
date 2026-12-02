@@ -1,7 +1,9 @@
 // Headless harness for M1 acceptance and maintenance: import a folder,
 // search, inspect stats and run integrity without opening a window.
+#include <algorithm>
 #include <cctype>
 #include <chrono>
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -11,6 +13,9 @@
 #include <vector>
 
 #include "app/library.h"
+#include "imaging/detect.h"
+#include "imaging/load.h"
+#include "imaging/process.h"
 #include "ingest/mime_sniff.h"
 
 using namespace jocasta;
@@ -55,6 +60,7 @@ int usage() {
                  "       With --send instead of --pdf the composed job goes to CUPS.\n"
                  "       jocasta-cli <library> makepdf --images a.jpg,b.png [--rotate 90] [--autocrop]\n"
                  "                              [--enhance] [--shadow] [--strength F] [--page a4|letter|image]\n"
+                 "                              [--split] [--sensitivity F] [--per-page]\n"
                  "                              [--margin MM] [--category ID] [--tags a,b] [--title TEXT]\n");
     return 2;
 }
@@ -76,6 +82,31 @@ bool parse_ids(const std::string& text, std::vector<int64_t>& out) {
         out.push_back(value);
     }
     return !out.empty();
+}
+
+// Strict numeric parsing: the whole token must be one finite number in range.
+bool parse_float(const char* name, const char* text, float min, float max, float& out) {
+    if (!text || !text[0]) {
+        std::fprintf(stderr, "%s needs a number\n", name);
+        return false;
+    }
+    char* end = nullptr;
+    const float value = std::strtof(text, &end);
+    if (end == text || *end != '\0') {
+        std::fprintf(stderr, "%s is not a number: \"%s\"\n", name, text);
+        return false;
+    }
+    if (!std::isfinite(value)) {
+        std::fprintf(stderr, "%s must be a finite number\n", name);
+        return false;
+    }
+    if (value < min || value > max) {
+        std::fprintf(stderr, "%s must be between %g and %g\n", name, static_cast<double>(min),
+                     static_cast<double>(max));
+        return false;
+    }
+    out = value;
+    return true;
 }
 
 int print_command(Library& lib, int argc, char** argv) {
@@ -232,8 +263,8 @@ int makepdf_command(Library& lib, int argc, char** argv) {
     // Options first, then apply them to every page. Keeps --rotate and friends
     // simple and order independent.
     int rotation = 0;
-    bool autocrop = false, enhance = false, shadow = false;
-    float strength = 0.6f;
+    bool autocrop = false, enhance = false, shadow = false, split = false, per_page = false;
+    float strength = 0.6f, sensitivity = 0.5f;
     std::string page = "a4";
     std::string tags;
     for (int i = 3; i < argc; i++) {
@@ -245,15 +276,54 @@ int makepdf_command(Library& lib, int argc, char** argv) {
             }
             return argv[++i];
         };
+        // Numeric options reject a following option token as a missing value.
+        auto next_number = [&](const char* name) -> const char* {
+            if (i + 1 >= argc || (argv[i + 1][0] == '-' && argv[i + 1][1] == '-')) {
+                std::fprintf(stderr, "%s needs a value\n", name);
+                return nullptr;
+            }
+            return argv[++i];
+        };
         if (arg == "--images") images = next("--images");
-        else if (arg == "--rotate") rotation = std::atoi(next("--rotate").c_str());
+        else if (arg == "--rotate") {
+            const char* text = next_number("--rotate");
+            float value = 0.0f;
+            if (!text || !parse_float("--rotate", text, -36000.0f, 36000.0f, value)) return 2;
+            if (std::fmod(value, 90.0f) != 0.0f) {
+                std::fprintf(stderr, "--rotate must be a multiple of 90\n");
+                return 2;
+            }
+            rotation = (static_cast<int>(value) % 360 + 360) % 360;
+        }
         else if (arg == "--autocrop") autocrop = true;
         else if (arg == "--enhance") enhance = true;
         else if (arg == "--shadow") shadow = true;
-        else if (arg == "--strength") strength = static_cast<float>(std::atof(next("--strength").c_str()));
+        else if (arg == "--split") split = true;
+        else if (arg == "--per-page") per_page = true;
+        else if (arg == "--sensitivity") {
+            const char* text = next_number("--sensitivity");
+            if (!text || !parse_float("--sensitivity", text, 0.0f, 1.0f, sensitivity)) return 2;
+        }
+        else if (arg == "--strength") {
+            const char* text = next_number("--strength");
+            if (!text || !parse_float("--strength", text, 0.0f, 1.0f, strength)) return 2;
+        }
         else if (arg == "--page") page = next("--page");
-        else if (arg == "--margin") request.build.margin_mm = static_cast<float>(std::atof(next("--margin").c_str()));
-        else if (arg == "--category") request.category_id = std::atoll(next("--category").c_str());
+        else if (arg == "--margin") {
+            const char* text = next_number("--margin");
+            if (!text || !parse_float("--margin", text, 0.0f, 1000.0f, request.build.margin_mm)) return 2;
+        }
+        else if (arg == "--category") {
+            const char* text = next_number("--category");
+            if (!text) return 2;
+            char* end = nullptr;
+            const long long id = std::strtoll(text, &end, 10);
+            if (end == text || *end != '\0') {
+                std::fprintf(stderr, "--category is not a number: \"%s\"\n", text);
+                return 2;
+            }
+            request.category_id = id;
+        }
         else if (arg == "--tags") tags = next("--tags");
         else if (arg == "--title") request.title = next("--title");
         else {
@@ -282,35 +352,109 @@ int makepdf_command(Library& lib, int argc, char** argv) {
         scan_page.ops.enhance = enhance;
         scan_page.ops.clear_shadow = shadow;
         scan_page.ops.strength = strength;
-        request.pages.push_back(std::move(scan_page));
+        if (!split) {
+            request.pages.push_back(std::move(scan_page));
+            continue;
+        }
+        // Detection measures in the rotated frame, so rotate the copy first.
+        auto bitmap = load_image_rgba(path, lib.config().limits.max_image_megapixels);
+        if (!bitmap) {
+            std::fprintf(stderr, "cannot read %s: %s\n", path.c_str(), bitmap.status().message.c_str());
+            return 1;
+        }
+        if (auto st = rotate_image(*bitmap, rotation); !st) {
+            std::fprintf(stderr, "cannot rotate %s: %s\n", path.c_str(), st.message.c_str());
+            return 1;
+        }
+        auto regions = detect_regions(*bitmap, {.sensitivity = sensitivity, .min_area = 0.02f});
+        // One region is the whole page; cropping to it (or to the gap above the
+        // desk) would turn an ordinary scan into an ink block. Leave it whole.
+        if (regions.size() < 2) {
+            request.pages.push_back(std::move(scan_page));
+            std::printf("%s: no split found, keeping the whole page\n", path.c_str());
+            continue;
+        }
+        for (const auto& region : regions) {
+            Library::ScanPage piece = scan_page;
+            piece.ops.region_x0 = region.x0;
+            piece.ops.region_y0 = region.y0;
+            piece.ops.region_x1 = region.x1;
+            piece.ops.region_y1 = region.y1;
+            request.pages.push_back(std::move(piece));
+        }
+        std::printf("%s: split into %zu page(s)\n", path.c_str(), regions.size());
     }
     for (const auto& tag : split_list(tags)) request.tags.push_back(tag);
+    request.pdfs_per_page = per_page;
 
     uint64_t gen = lib.scan_to_pdf(std::move(request));
     if (!gen) {
         std::fprintf(stderr, "scan request rejected\n");
         return 1;
     }
-    int64_t doc_id = 0;
-    std::string failure;
+    // The backend emits one success event per created document (current 1..N,
+    // total N), then a terminal error/cancel event, or a single code 3 event
+    // when every page duplicates an existing document.
+    std::vector<int64_t> created;
+    std::string terminal_message;
+    int terminal_code = 0;
+    bool finished = false;
     const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(600);
-    while (std::chrono::steady_clock::now() < deadline) {
+    while (!finished && std::chrono::steady_clock::now() < deadline) {
         Event ev;
         while (lib.events().pop(ev)) {
             if (ev.type != EventType::scan_done || ev.generation != gen) continue;
-            doc_id = ev.document_id;
-            if (ev.code != 0) failure = ev.message;
+            terminal_message = ev.message;
+            if (ev.code == 0) {
+                if (ev.document_id && std::find(created.begin(), created.end(), ev.document_id) == created.end())
+                    created.push_back(ev.document_id);
+                if (ev.current >= ev.total) {
+                    terminal_code = 0;
+                    finished = true;
+                    break;
+                }
+            } else {
+                terminal_code = ev.code;
+                finished = true;
+                break;
+            }
         }
-        if (doc_id || !failure.empty()) break;
-        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        if (!finished) std::this_thread::sleep_for(std::chrono::milliseconds(10));
     }
     wait_jobs(lib);
-    if (doc_id) {
-        std::printf("created document %lld\n", static_cast<long long>(doc_id));
+    if (!finished) {
+        std::fprintf(stderr, "scan failed: timed out\n");
+        return 1;
+    }
+    if (!created.empty()) {
+        if (created.size() == 1) {
+            std::printf("created document %lld\n", static_cast<long long>(created.front()));
+        } else {
+            std::printf("created %zu documents:", created.size());
+            for (int64_t id : created) std::printf(" %lld", static_cast<long long>(id));
+            std::printf("\n");
+        }
+    }
+    if (terminal_code == 0) {
+        if (!terminal_message.empty()) std::printf("%s\n", terminal_message.c_str());
         return 0;
     }
-    std::fprintf(stderr, "scan failed: %s\n", failure.empty() ? "timed out" : failure.c_str());
-    return 1;
+    if (terminal_code == 3) {
+        std::printf("%s\n", terminal_message.empty() ? "nothing new to create" : terminal_message.c_str());
+        return 0;
+    }
+    if (terminal_code != 0) {
+        std::fprintf(stderr, "scan failed: %s\n",
+                     terminal_message.empty() ? "the scan was stopped" : terminal_message.c_str());
+        return 1;
+    }
+    if (created.empty()) {
+        std::fprintf(stderr, "scan failed: %s\n",
+                     terminal_message.empty() ? "no document was created" : terminal_message.c_str());
+        return 1;
+    }
+    if (!terminal_message.empty()) std::printf("%s\n", terminal_message.c_str());
+    return 0;
 }
 
 }  // namespace

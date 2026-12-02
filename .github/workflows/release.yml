@@ -1,0 +1,139 @@
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+    inputs:
+      version:
+        description: Version without the leading v
+        required: false
+        default: "0.1.0"
+
+permissions:
+  contents: write
+
+jobs:
+  appimage:
+    name: Linux AppImage
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            cmake ninja-build g++ make pkg-config \
+            libsqlite3-dev libx11-dev libxext-dev \
+            squashfs-tools file wget
+
+      - name: Resolve version
+        id: version
+        run: |
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            echo "value=${{ inputs.version }}" >> "$GITHUB_OUTPUT"
+          else
+            echo "value=${GITHUB_REF_NAME#v}" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Cache MuPDF
+        uses: actions/cache@v4
+        with:
+          path: build/appimage/mupdf
+          key: mupdf-1.27.0-ubuntu-22.04
+
+      - name: Build AppImage
+        run: bash packaging/linux/build-appimage.sh "${{ steps.version.outputs.value }}"
+
+      - name: Upload AppImage
+        uses: actions/upload-artifact@v4
+        with:
+          name: Jocasta-Linux-AppImage
+          path: Jocasta-*-x86_64.AppImage
+          if-no-files-found: error
+          retention-days: 14
+
+  windows:
+    name: Windows installer
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: msys2/setup-msys2@v2
+        with:
+          msystem: UCRT64
+          update: true
+          install: >-
+            mingw-w64-ucrt-x86_64-gcc
+            mingw-w64-ucrt-x86_64-cmake
+            mingw-w64-ucrt-x86_64-ninja
+            mingw-w64-ucrt-x86_64-pkgconf
+            mingw-w64-ucrt-x86_64-sqlite3
+            mingw-w64-ucrt-x86_64-libmupdf
+
+      - name: Resolve version
+        id: version
+        shell: bash
+        run: |
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            echo "value=${{ inputs.version }}" >> "$GITHUB_OUTPUT"
+          else
+            echo "value=${GITHUB_REF_NAME#v}" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Configure
+        shell: msys2 {0}
+        run: |
+          cmake -S . -B build-release -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release
+
+      - name: Build
+        shell: msys2 {0}
+        run: cmake --build build-release --target jocasta -j"$(nproc)"
+
+      - name: Collect application and runtime DLLs
+        shell: msys2 {0}
+        run: |
+          bash packaging/windows/collect-dlls.sh build-release/jocasta.exe dist-win
+          cp packaging/jocasta.ico dist-win/
+          cp THIRD_PARTY.md dist-win/
+          mkdir -p dist-win/licenses
+          cp third_party/mupdf/licenses/COPYRIGHT dist-win/licenses/MuPDF-COPYRIGHT
+          cp third_party/cui/LICENSE dist-win/licenses/CUI-LICENSE
+
+      - name: Install NSIS
+        shell: pwsh
+        run: choco install nsis -y --no-progress
+
+      - name: Build installer
+        shell: pwsh
+        run: |
+          pwsh -NoProfile -ExecutionPolicy Bypass -File packaging/windows/build-installer.ps1 `
+            -Version "${{ steps.version.outputs.value }}" -DistDir dist-win -OutDir .
+
+      - name: Upload installer
+        uses: actions/upload-artifact@v4
+        with:
+          name: Jocasta-Windows-Installer
+          path: Jocasta-*-Setup.exe
+          if-no-files-found: error
+          retention-days: 14
+
+  publish:
+    name: Publish release assets
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [appimage, windows]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+          merge-multiple: true
+
+      - name: Publish GitHub release
+        uses: softprops/action-gh-release@v2
+        with:
+          files: artifacts/*
+          generate_release_notes: true

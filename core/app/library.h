@@ -87,6 +87,8 @@ public:
     // Where originals live: <root>/files unless config files_dir points elsewhere.
     const std::filesystem::path& files_root() const;
     LibraryConfig config() const;
+    // Same as config(), named for workers that must not touch config_ directly.
+    LibraryConfig config_snapshot() const;
     Status save_config(const LibraryConfig& config);
 
     EventSink& events() { return events_; }
@@ -162,9 +164,20 @@ public:
     Status print_export(const std::vector<int64_t>& documents, const PrintOptions& options,
                         const std::filesystem::path& path);
 
-    // Scan to PDF: process images, assemble one PDF, import it into the library
-    // and apply a category and tags. Runs on a worker; the result arrives as
-    // JN_EVENT_PDF_DONE with the new document id and any error message.
+    // Scan to PDF: process images, assemble one PDF (or one per page when
+    // pdfs_per_page is set), import it into the library and apply a category
+    // and tags. Runs on a worker.
+    //
+    // scan_progress events report total = pages + batches (processing the pages
+    // plus writing the batches). Results arrive as scan_done events; an event
+    // with current == total is terminal. On success one scan_done per created
+    // document is emitted (code 0, current = i + 1, total = created count) and
+    // the message is the summary. A failure or a cancellation after some
+    // documents were created first emits those documents with
+    // total = created count + 1, then one terminal event with document_id 0,
+    // current = total = created count and code 1 (failed) or 2 (cancelled). A
+    // batch where every page already exists emits one terminal event code 3; a
+    // failure before anything was created emits one terminal event code 1.
     struct ScanPage {
         std::filesystem::path path;   // source image on disk
         ImageOps ops;                 // per-page processing
@@ -172,9 +185,12 @@ public:
     struct ScanRequest {
         std::vector<ScanPage> pages;
         PdfBuildOptions build;
-        std::string title;            // empty = from the first image name
+        // Empty: per-page documents are titled "Page N"; otherwise the document
+        // keeps the title derived from the imported temp name.
+        std::string title;
         int64_t category_id = 0;      // 0 leaves the imported PDF uncategorized
         std::vector<std::string> tags;
+        bool pdfs_per_page = false;   // one PDF (and document) per page
     };
     uint64_t scan_to_pdf(ScanRequest request);
 
@@ -186,6 +202,7 @@ private:
 
     std::filesystem::path root_;
     LibraryConfig config_;
+    mutable std::mutex config_mu_;
     bool open_ = false;
     std::unique_ptr<IDocumentRepo> repo_;
     std::unique_ptr<BlobStore> store_;

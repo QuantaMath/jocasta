@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=Jocasta
+GenericName=Document Library
+Comment=Search, read and file documents, and turn scans into PDFs
+Exec=jocasta
+Icon=jocasta
+Terminal=false
+Categories=Office;Utility;
+Keywords=documents;library;pdf;scan;search;
+StartupNotify=true

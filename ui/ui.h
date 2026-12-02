@@ -236,6 +236,8 @@ typedef struct app {
     int scan_tex_page;
     bool scan_crop_mode;           /* the cropper is open for the active page */
     cui_rect scan_crop_rect;       /* cropper rect in preview pixels */
+    bool scan_pdf_per_page;        /* one PDF per page instead of a single file */
+    float scan_sensitivity;        /* how faint a sheet edge detection accepts */
 
     char toast[256];
     int toast_tone;

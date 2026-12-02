@@ -1,5 +1,7 @@
 # Jocasta
 
+[![CI](https://github.com/QuantaMath/jocasta/actions/workflows/ci.yml/badge.svg)](https://github.com/QuantaMath/jocasta/actions/workflows/ci.yml)
+
 Desktop document manager: one library, content-addressed storage, full-text
 search, a PDF and image viewer, classification rules, and storage control.
 
@@ -9,7 +11,9 @@ plain C facade (`include/jocasta_api.h`). Data lives in SQLite with FTS5.
 ## Build
 
 Requirements: CMake 3.20+, a C++20 compiler, a C99 compiler, SQLite3
-development files. Everything else is vendored under `third_party/`.
+development files. CUI, stb and doctest are vendored under `third_party/`;
+Linux uses the vendored MuPDF, Windows uses the MSYS2 `libmupdf` package, and
+release builds compile MuPDF from source.
 
 ```
 cmake -S . -B build -DCMAKE_BUILD_TYPE=RelWithDebInfo
@@ -22,6 +26,32 @@ Sanitizer build:
 cmake -S . -B build-asan -DJOCASTA_SANITIZE=ON
 cmake --build build-asan -j && ASAN_OPTIONS=detect_leaks=1 ./build-asan/jocasta_tests
 ```
+
+Windows (MSYS2 UCRT64; MuPDF comes from the package manager):
+
+```
+pacman -S --needed mingw-w64-ucrt-x86_64-{gcc,cmake,ninja,pkgconf,sqlite3,libmupdf}
+cmake -S . -B build-win -G Ninja
+cmake --build build-win -j
+./build-win/jocasta_tests.exe
+```
+
+## Packaging
+
+`packaging/linux/build-appimage.sh` builds MuPDF with the host toolchain, then
+packs `Jocasta-<version>-x86_64.AppImage`; building on the oldest supported
+runner keeps the glibc requirement low. The Windows installer is built from an
+MSYS2 UCRT64 tree with NSIS:
+
+```
+bash packaging/windows/collect-dlls.sh build-release/jocasta.exe dist-win
+pwsh packaging/windows/build-installer.ps1 -Version 0.1.0
+```
+
+GitHub Actions runs CI on every push and pull request. A `v*` tag builds both
+packages and attaches them to a GitHub release; `workflow_dispatch` builds the
+same artifacts without publishing. MuPDF is AGPL-3.0, so distributed binaries
+carry that license; see `THIRD_PARTY.md`.
 
 ## Run
 
@@ -83,8 +113,21 @@ Four steps:
 1. **Images** — add files or a whole folder of images; drag the rows to set the
    page order.
 2. **Process** — per page: rotate, autocrop, clear shadows, enhance contrast,
-   strength, and a free cropper. **Apply to all pages** copies the setup.
+   strength, and a free cropper. The steps always run in that order, with the
+   crop last, so the cropper's rectangle maps onto the cleaned preview.
+   **Apply to all pages** copies rotation, autocrop, clear shadows, enhance and
+   strength; the region and crop stay local to the page they were drawn on.
+   **Split this scan** cuts one photo that holds several sheets into one page
+   per sheet, using the edge sensitivity slider; the pages replace the original
+   in the list and keep their own rotation and crop. **Clear split** restores
+   the unsplit original. A split that finds fewer than two sheets is refused:
+   the page is left whole, and a paper-filled single page stays one document
+   instead of becoming an ink block. Sheets that touch the frame edges are
+   still separated.
 3. **PDF** — A4, Letter, or a page per image aspect ratio, plus the margin.
+   **One PDF per page** files every page as its own document instead of one
+   multi-page PDF; pages that already exist in the library are skipped as
+   duplicates rather than failing the run.
 4. **Organize** — title, category and tags.
 
 The PDF is built in the background, imported like any other document (hash,
@@ -95,8 +138,14 @@ Headless:
 ```
 ./build/jocasta-cli <library> makepdf --images a.jpg,b.png [--rotate 90] [--autocrop]
                     [--enhance] [--shadow] [--strength 0.6] [--page a4|letter|image]
+                    [--split] [--sensitivity 0.5] [--per-page]
                     [--margin 10] [--category ID] [--tags a,b] [--title "Album"]
 ```
+
+`--split` runs the same detector on each input before building, so one photo of
+two sheets becomes two pages; a page where the detector finds fewer than two
+sheets is kept whole. `--per-page` writes one document per page and skips pages
+that already exist in the library.
 
 ## Test and benchmark
 
