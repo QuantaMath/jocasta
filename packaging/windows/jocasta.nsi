@@ -12,6 +12,9 @@ Unicode true
 !ifndef OUT_DIR
     !define OUT_DIR "."
 !endif
+!ifndef ICON_FILE
+    !define ICON_FILE "jocasta.ico"
+!endif
 
 Name "Jocasta"
 Caption "Jocasta ${VERSION}"
@@ -20,8 +23,8 @@ InstallDir "$PROGRAMFILES64\Jocasta"
 InstallDirRegKey HKLM "Software\Jocasta" "InstallDir"
 RequestExecutionLevel admin
 SetCompressor /SOLID lzma
-Icon "${__FILEDIR__}\..\jocasta.ico"
-UninstallIcon "${__FILEDIR__}\..\jocasta.ico"
+Icon "${ICON_FILE}"
+UninstallIcon "${ICON_FILE}"
 
 VIProductVersion "${VERSION4}"
 VIAddVersionKey "ProductName" "Jocasta"

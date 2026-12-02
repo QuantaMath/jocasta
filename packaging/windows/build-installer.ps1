@@ -19,7 +19,9 @@ if (-not $makensis) { throw "makensis.exe not found; install NSIS first" }
 
 $dist = (Resolve-Path $DistDir).Path
 $out = (Resolve-Path $OutDir).Path
+$icon = (Resolve-Path "packaging/jocasta.ico").Path
 
 & $makensis "/DVERSION=$Version" "/DVERSION4=$version4" `
-    "/DDIST_DIR=$dist" "/DOUT_DIR=$out" "packaging/windows/jocasta.nsi"
+    "/DDIST_DIR=$dist" "/DOUT_DIR=$out" "/DICON_FILE=$icon" `
+    "packaging/windows/jocasta.nsi"
 if ($LASTEXITCODE -ne 0) { throw "makensis failed with exit code $LASTEXITCODE" }
