@@ -12,6 +12,7 @@
 #include <sstream>
 
 #include "db/migrations.h"
+#include "platform.h"
 #include "search/fold.h"
 
 namespace jocasta {
@@ -218,8 +219,9 @@ public:
         std::error_code ec;
         if (db_path.has_parent_path()) std::filesystem::create_directories(db_path.parent_path(), ec);
         sqlite3* db = nullptr;
-        int rc = sqlite3_open_v2(db_path.c_str(), &db, SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE | SQLITE_OPEN_FULLMUTEX,
-                                 nullptr);
+        const std::string db_path_utf8 = path_to_utf8(db_path);
+        int rc = sqlite3_open_v2(db_path_utf8.c_str(), &db,
+                                 SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE | SQLITE_OPEN_FULLMUTEX, nullptr);
         if (rc != SQLITE_OK) {
             std::string msg = db ? sqlite3_errmsg(db) : "cannot open database";
             sqlite3_close(db);
@@ -952,7 +954,8 @@ private:
     Status open_search_reader() {
         if (search_) { sqlite3_close(search_); search_ = nullptr; }
         if (path_.empty()) return Status::error(Error::database, "no database path");
-        int rc = sqlite3_open_v2(path_.c_str(), &search_, SQLITE_OPEN_READONLY | SQLITE_OPEN_FULLMUTEX, nullptr);
+        const std::string path_utf8 = path_to_utf8(path_);
+        int rc = sqlite3_open_v2(path_utf8.c_str(), &search_, SQLITE_OPEN_READONLY | SQLITE_OPEN_FULLMUTEX, nullptr);
         if (rc != SQLITE_OK) {
             std::string msg = search_ ? sqlite3_errmsg(search_) : "cannot open search connection";
             sqlite3_close(search_);
@@ -969,7 +972,8 @@ private:
     Status open_reader() {
         if (read_) { sqlite3_close(read_); read_ = nullptr; }
         if (path_.empty()) return Status::error(Error::database, "no database path");
-        int rc = sqlite3_open_v2(path_.c_str(), &read_, SQLITE_OPEN_READONLY | SQLITE_OPEN_FULLMUTEX, nullptr);
+        const std::string path_utf8 = path_to_utf8(path_);
+        int rc = sqlite3_open_v2(path_utf8.c_str(), &read_, SQLITE_OPEN_READONLY | SQLITE_OPEN_FULLMUTEX, nullptr);
         if (rc != SQLITE_OK) {
             std::string msg = read_ ? sqlite3_errmsg(read_) : "cannot open reader";
             sqlite3_close(read_);

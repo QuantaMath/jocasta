@@ -107,7 +107,7 @@ Result<StagedFile> BlobStore::stage(const fs::path& source, uint64_t max_bytes, 
     dst.close();
 
     // Make the stage durable before the database can learn about it.
-    int fd = open_read_only(out.tmp_path.c_str());
+    int fd = open_read_only(out.tmp_path);
     if (fd >= 0) {
         flush_fd(fd);
         close_fd(fd);
@@ -138,7 +138,7 @@ Result<CommitInfo> BlobStore::commit(const StagedFile& staged, std::string_view 
             if (ec2) return Status::error(Error::io, "cannot store file: " + ec.message());
             fs::remove(staged.tmp_path, ec2);
         }
-        int fd = open_read_only(dest.c_str());
+        int fd = open_read_only(dest);
         if (fd >= 0) {
             flush_fd(fd);
             close_fd(fd);

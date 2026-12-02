@@ -243,7 +243,7 @@ Status write_pdf(const ComposeInput& input, const std::vector<SourcePage>& pages
     fz_device* volatile dev = nullptr;
     fz_font* volatile font = nullptr;
     Status result;
-    const std::string path = out_path.string();
+    const std::string path = path_to_utf8(out_path);
 
     fz_try(session.ctx) {
         writer = fz_new_document_writer(session.ctx, path.c_str(), "pdf", "compress");

@@ -2,6 +2,8 @@
 
 #include <mupdf/fitz.h>
 
+#include "platform.h"
+
 #include <algorithm>
 #include <atomic>
 #include <chrono>
@@ -36,7 +38,7 @@ Status PdfEngine::open_nolock(const std::filesystem::path& path) {
     if (ec) return Status::error(Error::io, "cannot stat PDF: " + ec.message());
     if (size > static_cast<uint64_t>(limits_.max_pdf_bytes))
         return Status::error(Error::limit_exceeded, "PDF is larger than the configured limit");
-    path_ = path.string();
+    path_ = path_to_utf8(path);
 
     ctx_ = fz_new_context(nullptr, nullptr, FZ_STORE_DEFAULT);
     if (!ctx_) return Status::error(Error::internal, "cannot create the PDF rendering context");

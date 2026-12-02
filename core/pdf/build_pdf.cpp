@@ -2,6 +2,8 @@
 
 #include <mupdf/fitz.h>
 
+#include "platform.h"
+
 #include <algorithm>
 #include <cmath>
 
@@ -46,7 +48,7 @@ Status write_image_pdf(const std::vector<Bitmap>& pages, const PdfBuildOptions& 
     fz_document_writer* volatile writer = nullptr;
     fz_device* volatile dev = nullptr;
     Status result;
-    const std::string path = out_path.string();
+    const std::string path = path_to_utf8(out_path);
 
     fz_try(ctx) {
         writer = fz_new_document_writer(ctx, path.c_str(), "pdf", "compress");
