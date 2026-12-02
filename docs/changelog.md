@@ -294,8 +294,10 @@ release; `workflow_dispatch` builds the same artifacts without publishing.
 The vendored MuPDF library was built on this development machine and requires
 its glibc, so CI compiles MuPDF 1.27.0 from source with the runner toolchain
 (`packaging/linux/build-mupdf.sh`) and links against that prefix. The AppImage is
-built on Ubuntu 22.04 to keep the glibc floor low. The Windows build uses the
-MSYS2 `libmupdf` package, bundles the runtime DLLs with
+built on Ubuntu 22.04 to keep the glibc floor low. Ubuntu 22.04's SQLite 3.37
+predates FTS5 `contentless_delete`, so the AppImage also builds SQLite 3.46.1
+with FTS5 (`packaging/linux/build-sqlite.sh`) and links it statically. The
+Windows build uses the MSYS2 `libmupdf` package, bundles the runtime DLLs with
 `packaging/windows/collect-dlls.sh`, and NSIS writes the installer.
 
 ## Known gaps

@@ -9,16 +9,21 @@ build_dir="${BUILD_DIR:-$root/build-release}"
 work_dir="${WORK_DIR:-$root/build/appimage}"
 tools_dir="${TOOLS_DIR:-$root/build/appimage-tools}"
 mupdf_root="${MUPDF_ROOT:-$work_dir/mupdf}"
+sqlite_root="${SQLITE_ROOT:-$work_dir/sqlite}"
 appdir="$work_dir/AppDir"
 output_dir="${OUTPUT_DIR:-$root}"
 
 if [ ! -f "$mupdf_root/lib/libmupdf.so" ]; then
     "$root/packaging/linux/build-mupdf.sh" "$mupdf_root" "$work_dir/mupdf-build"
 fi
+if [ ! -f "$sqlite_root/lib/libsqlite3.a" ]; then
+    "$root/packaging/linux/build-sqlite.sh" "$sqlite_root" "$work_dir/sqlite-build"
+fi
 
 cmake -S "$root" -B "$build_dir" -G Ninja \
     -DCMAKE_BUILD_TYPE=Release \
-    -DJOCASTA_MUPDF_ROOT="$mupdf_root"
+    -DJOCASTA_MUPDF_ROOT="$mupdf_root" \
+    -DJOCASTA_SQLITE_ROOT="$sqlite_root"
 cmake --build "$build_dir" --target jocasta -j"$(nproc)"
 
 rm -rf "$appdir"

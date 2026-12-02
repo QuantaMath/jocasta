@@ -35,6 +35,11 @@ set(CUI_STB_IMAGE ON CACHE BOOL "" FORCE)
 set(CUI_IMAGE_ALL_FORMATS ON CACHE BOOL "" FORCE)   # BMP and GIF previews
 add_subdirectory(third_party/cui EXCLUDE_FROM_ALL)
 
+set(JOCASTA_SQLITE_ROOT "" CACHE PATH "SQLite prefix with include/ and lib/ (Linux release builds)")
+if(JOCASTA_SQLITE_ROOT)
+    set(SQLite3_INCLUDE_DIR "${JOCASTA_SQLITE_ROOT}/include")
+    set(SQLite3_LIBRARY "${JOCASTA_SQLITE_ROOT}/lib/libsqlite3.a")
+endif()
 find_package(SQLite3 REQUIRED)
 find_package(Threads REQUIRED)
 

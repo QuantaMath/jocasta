@@ -38,10 +38,10 @@ cmake --build build-win -j
 
 ## Packaging
 
-`packaging/linux/build-appimage.sh` builds MuPDF with the host toolchain, then
-packs `Jocasta-<version>-x86_64.AppImage`; building on the oldest supported
-runner keeps the glibc requirement low. The Windows installer is built from an
-MSYS2 UCRT64 tree with NSIS:
+`packaging/linux/build-appimage.sh` builds MuPDF and a static FTS5 SQLite with
+the host toolchain, then packs `Jocasta-<version>-x86_64.AppImage`; building on
+the oldest supported runner keeps the glibc requirement low. The Windows
+installer is built from an MSYS2 UCRT64 tree with NSIS:
 
 ```
 bash packaging/windows/collect-dlls.sh build-release/jocasta.exe dist-win
