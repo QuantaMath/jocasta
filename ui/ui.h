@@ -428,6 +428,9 @@ int index_of_id(const jn_id *ids, int count, jn_id id);
 /* canvas_viewer.c ---------------------------------------------------------- */
 void viewer_canvas_single(cui_ctx *ui, app *a, doc_tab *tab);
 void viewer_canvas_continuous(cui_ctx *ui, app *a, doc_tab *tab);
+void viewer_zoom_at(doc_tab *tab, float factor, float mx, float my);
+void viewer_zoom_center(doc_tab *tab, float factor);
+void viewer_clamp(doc_tab *tab, cui_rect rect);
 void viewer_ensure_texture(cui_ctx *ui, app *a, doc_tab *tab, int page, float render_scale);
 page_tex *viewer_find_texture(doc_tab *tab, int page, int bucket, int rotation);
 void viewer_drop_textures(cui_ctx *ui, doc_tab *tab);

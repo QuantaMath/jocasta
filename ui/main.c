@@ -164,6 +164,8 @@ static void handle_shortcuts(cui_ctx *ui, app *a) {
         a->grid_mode = !a->grid_mode;
         app_save_view_prefs(a);
     }
+    if (cui_shortcut(ui, CUI_MOD_PRIMARY, CUI_KEY_W) && a->active_tab >= 0 && !any_dialog_open(a))
+        app_close_tab(a, a->active_tab);
 
     if (a->active_tab >= 0) {
         doc_tab *t = &a->tabs[a->active_tab];
@@ -217,6 +219,7 @@ static void handle_shortcuts(cui_ctx *ui, app *a) {
 }
 
 static void top_bar(cui_ctx *ui, app *a) {
+    int close_tab = -1;
     cui_row(ui, .width = CUI_FILL, .pad_x = 12, .pad_y = 8, .gap = 8, .bg = CUI_COLOR_SURFACE) {
         cui_row(ui, .gap = 6) {
             cui_icon(ui, CUI_ICON_LAYERS, 20, CUI_COLOR_ACCENT);
@@ -234,16 +237,25 @@ static void top_bar(cui_ctx *ui, app *a) {
             app_reload_storage(a);
         }
         for (int i = 0; i < a->ntab; i++) {
-            cui_push_id_int(ui, i + 100);
-            char label[280];
-            snprintf(label, sizeof label, "%.22s", a->tabs[i].title);
-            if (cui_button(ui, label, .size = CUI_SIZE_SM, .selected = a->active_tab == i,
-                           .variant = CUI_BUTTON_GHOST)) {
-                a->active_tab = i;
-                a->screen = 0;
+            cui_row(ui, .gap = 2) {
+                cui_push_id_int(ui, i + 100);
+                char label[280];
+                snprintf(label, sizeof label, "%.22s", a->tabs[i].title);
+                if (cui_button(ui, label, .size = CUI_SIZE_SM, .selected = a->active_tab == i,
+                               .variant = CUI_BUTTON_GHOST)) {
+                    a->active_tab = i;
+                    a->screen = 0;
+                }
+                cui_pop_id(ui);
+                cui_push_id_int(ui, i + 1000);
+                if (cui_icon_button(ui, CUI_ICON_X, .size = CUI_SIZE_SM, .tooltip = "Close tab",
+                                    .shortcut = "Ctrl W",
+                                    .color = a->active_tab == i ? CUI_COLOR_FOREGROUND : CUI_COLOR_TEXT_MUTED))
+                    close_tab = i;
+                cui_pop_id(ui);
             }
-            cui_pop_id(ui);
         }
+        if (close_tab >= 0) app_close_tab(a, close_tab);
         cui_spacer(ui);
         if (cui_button(ui, "Command", .icon = CUI_ICON_COMMAND, .size = CUI_SIZE_SM,
                        .variant = CUI_BUTTON_GHOST, .tooltip = "Command palette", .shortcut = "Ctrl K"))

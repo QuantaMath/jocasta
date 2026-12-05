@@ -2,6 +2,9 @@
 
 #include <math.h>
 
+#define VIEWER_MIN_ZOOM 0.08f
+#define VIEWER_MAX_ZOOM 12.0f
+
 typedef struct paint_args {
     app *a;
     doc_tab *t;
@@ -148,12 +151,12 @@ static void paint_page(cui_ctx *ui, cui_rect r, void *user) {
 static void fit_to_rect(doc_tab *t, cui_rect r) {
     if (!t->size_known || t->pw <= 0 || t->ph <= 0 || r.w < 40 || r.h < 40) return;
     if (t->fit == 0) {
-        t->zoom = (r.w - 32) / t->pw;
+        t->zoom = (r.w - 16) / t->pw;
         t->cx = t->pw / 2;
         t->cy = t->ph / 2;
     } else if (t->fit == 1) {
-        float zx = (r.w - 32) / t->pw;
-        float zy = (r.h - 32) / t->ph;
+        float zx = (r.w - 16) / t->pw;
+        float zy = (r.h - 16) / t->ph;
         t->zoom = zx < zy ? zx : zy;
         t->cx = t->pw / 2;
         t->cy = t->ph / 2;
@@ -163,6 +166,60 @@ static void fit_to_rect(doc_tab *t, cui_rect r) {
         t->cy = t->ph / 2;
     }
     if (t->zoom < 0.05f) t->zoom = 0.05f;
+}
+
+void viewer_clamp(doc_tab *tab, cui_rect rect) {
+    if (!tab || !tab->size_known || tab->pw <= 0 || tab->ph <= 0 || rect.w < 2 || rect.h < 2) return;
+    float dw = tab->pw * tab->zoom;
+    float dh = tab->ph * tab->zoom;
+    if (dw <= rect.w) {
+        tab->cx = tab->pw / 2;
+    } else {
+        float half = rect.w / (2 * tab->zoom);
+        if (tab->cx < half) tab->cx = half;
+        if (tab->cx > tab->pw - half) tab->cx = tab->pw - half;
+    }
+    if (dh <= rect.h) {
+        tab->cy = tab->ph / 2;
+    } else {
+        float half = rect.h / (2 * tab->zoom);
+        if (tab->cy < half) tab->cy = half;
+        if (tab->cy > tab->ph - half) tab->cy = tab->ph - half;
+    }
+}
+
+void viewer_zoom_at(doc_tab *tab, float factor, float mx, float my) {
+    if (!tab || !tab->size_known || tab->pw <= 0 || tab->ph <= 0) return;
+    cui_rect rect = tab->last_rect;
+    float old_zoom = tab->zoom;
+    float zoom = old_zoom * factor;
+    if (zoom < VIEWER_MIN_ZOOM) zoom = VIEWER_MIN_ZOOM;
+    if (zoom > VIEWER_MAX_ZOOM) zoom = VIEWER_MAX_ZOOM;
+    if (zoom == old_zoom) return;
+    int valid = rect.w >= 2 && rect.h >= 2;
+    float old_dw = tab->pw * old_zoom;
+    float old_dh = tab->ph * old_zoom;
+    if (valid && old_dw <= rect.w && old_dh <= rect.h) {
+        tab->cx = tab->pw / 2;
+        tab->cy = tab->ph / 2;
+    } else if (valid && mx >= 0 && my >= 0 && mx <= rect.w && my <= rect.h) {
+        float ox = mx - rect.w / 2;
+        float oy = my - rect.h / 2;
+        float px = tab->cx + ox / old_zoom;
+        float py = tab->cy + oy / old_zoom;
+        tab->cx = px - ox / zoom;
+        tab->cy = py - oy / zoom;
+    } else {
+        tab->cx = tab->pw / 2;
+        tab->cy = tab->ph / 2;
+    }
+    tab->zoom = zoom;
+    tab->fit = 3;
+    viewer_clamp(tab, rect);
+}
+
+void viewer_zoom_center(doc_tab *tab, float factor) {
+    viewer_zoom_at(tab, factor, -1, -1);
 }
 
 void viewer_canvas_single(cui_ctx *ui, app *a, doc_tab *t) {
@@ -187,6 +244,7 @@ void viewer_canvas_single(cui_ctx *ui, app *a, doc_tab *t) {
         }
     }
     fit_to_rect(t, t->last_rect);
+    viewer_clamp(t, t->last_rect);
     float dpi = cui_dpi_scale(ui);
     float render_scale = t->zoom * dpi;
     if (render_scale > 8) render_scale = 8;
@@ -201,21 +259,14 @@ void viewer_canvas_single(cui_ctx *ui, app *a, doc_tab *t) {
     cui_wheel_region(ui, cid, cr.rect);
     cui_vec2 wheel;
     if (cui_wheel_take(ui, cid, &wheel) && wheel.y != 0) {
-        float mx = cr.mouse.x, my = cr.mouse.y;
-        float px = t->cx + (mx - cr.rect.w / 2) / t->zoom;
-        float py = t->cy + (my - cr.rect.h / 2) / t->zoom;
         float factor = powf(1.15f, wheel.y);
-        t->zoom *= factor;
-        if (t->zoom < 0.08f) t->zoom = 0.08f;
-        if (t->zoom > 12.0f) t->zoom = 12.0f;
-        t->cx = px - (mx - cr.rect.w / 2) / t->zoom;
-        t->cy = py - (my - cr.rect.h / 2) / t->zoom;
-        t->fit = 3;
+        viewer_zoom_at(t, factor, cr.mouse.x, cr.mouse.y);
     }
 
     if (cr.hovered && cui_mouse_down(ui, CUI_MOUSE_LEFT)) {
         if (!t->dragging) {
             t->dragging = true;
+            t->fit = 3;   /* a drag is manual positioning; stop the fit modes recentering */
             t->last_mx = cr.mouse.x;
             t->last_my = cr.mouse.y;
         } else {
@@ -225,6 +276,7 @@ void viewer_canvas_single(cui_ctx *ui, app *a, doc_tab *t) {
             t->cy -= dy / t->zoom;
             t->last_mx = cr.mouse.x;
             t->last_my = cr.mouse.y;
+            viewer_clamp(t, cr.rect);
         }
     } else {
         t->dragging = false;

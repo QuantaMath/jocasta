@@ -176,7 +176,6 @@ static void viewer_details_draw(cui_ctx *ui, app *a, doc_tab *t) {
 }
 
 void viewer_draw(cui_ctx *ui, app *a, doc_tab *t) {
-    int close_tab = -1;
     int nav_step = 0;
     viewer_poll(t, a);
     float dpi = cui_dpi_scale(ui);
@@ -221,18 +220,20 @@ void viewer_draw(cui_ctx *ui, app *a, doc_tab *t) {
                 if (cui_button(ui, "100%", .size = CUI_SIZE_SM, .selected = t->fit == 2)) {
                     t->fit = 2;
                 }
-                if (cui_icon_button(ui, CUI_ICON_ZOOM_OUT, .size = CUI_SIZE_SM, .tooltip = "Zoom out")) {
-                    t->zoom *= 0.85f;
-                    if (t->zoom < 0.08f) t->zoom = 0.08f;
-                    t->fit = 3;
-                }
-                if (cui_icon_button(ui, CUI_ICON_ZOOM_IN, .size = CUI_SIZE_SM, .tooltip = "Zoom in")) {
-                    t->zoom *= 1.15f;
-                    if (t->zoom > 12.0f) t->zoom = 12.0f;
-                    t->fit = 3;
-                }
+                if (cui_icon_button(ui, CUI_ICON_ZOOM_OUT, .size = CUI_SIZE_SM, .tooltip = "Zoom out"))
+                    viewer_zoom_center(t, 0.85f);
+                if (cui_icon_button(ui, CUI_ICON_ZOOM_IN, .size = CUI_SIZE_SM, .tooltip = "Zoom in"))
+                    viewer_zoom_center(t, 1.15f);
                 if (cui_icon_button(ui, CUI_ICON_ROTATE_CCW, .size = CUI_SIZE_SM, .tooltip = "Rotate 90°")) {
                     t->rotation = (t->rotation + 90) % 360;
+                    if (t->pw > 0 && t->ph > 0) {
+                        float tmp = t->pw;
+                        t->pw = t->ph;
+                        t->ph = tmp;
+                        t->cx = t->pw / 2;
+                        t->cy = t->ph / 2;
+                        viewer_clamp(t, t->last_rect);
+                    }
                     viewer_drop_textures(ui, t);
                 }
                 bool cont = t->continuous;
@@ -255,8 +256,6 @@ void viewer_draw(cui_ctx *ui, app *a, doc_tab *t) {
                 if (cui_button(ui, "Print", .icon = CUI_ICON_PRINTER, .size = CUI_SIZE_SM,
                                .tooltip = "Print this document (Ctrl P)", .shortcut = "Ctrl P"))
                     dialog_open_print_doc(a, t->doc_id);
-                if (cui_icon_button(ui, CUI_ICON_X, .size = CUI_SIZE_SM, .tooltip = "Close tab"))
-                    close_tab = (int)(t - a->tabs);   /* defer: the canvas below still uses t */
             }
 
             cui_row(ui, .gap = 8) {
@@ -322,5 +321,4 @@ void viewer_draw(cui_ctx *ui, app *a, doc_tab *t) {
         if (a->viewer_details) viewer_details_draw(ui, a, t);
     }
     if (nav_step) app_nav_doc(a, nav_step);
-    if (close_tab >= 0) app_close_tab(a, close_tab);
 }
