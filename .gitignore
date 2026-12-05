@@ -13,6 +13,9 @@ Jocasta-*-Setup.exe
 *.db-wal
 *.db-shm
 
+# Local agent workflows
+.grok/
+
 # Editor and OS noise
 .vscode/
 .idea/
