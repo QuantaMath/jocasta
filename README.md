@@ -127,9 +127,11 @@ Four steps:
    **Apply to all pages** copies rotation, autocrop, clear shadows, enhance and
    strength; the region and crop stay local to the page they were drawn on.
    **Split this scan** cuts one photo that holds several sheets into one page
-   per sheet, using the edge sensitivity slider; the pages replace the original
-   in the list and keep their own rotation and crop. **Clear split** restores
-   the unsplit original. A split that finds fewer than two sheets is refused:
+   per sheet, using the edge sensitivity slider; the pieces replace the
+   original in the list and can be rotated and cropped independently.
+   **Clear split** removes the region from the current page; the pieces already
+   added stay in the list.
+   A split that finds fewer than two sheets is refused:
    the page is left whole, and a paper-filled single page stays one document
    instead of becoming an ink block. Sheets that touch the frame edges are
    still separated.

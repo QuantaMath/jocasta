@@ -693,10 +693,10 @@ static int cui__hexv(char c) {
 /* text/uri-list: one URI per line, "file://host/path" with %XX escapes */
 static void cui__x11_xdnd_deliver(cui_app *app, const char *data, size_t len) {
     cui__x11 *x = cui__x(app);
-    char *paths[64];
+    char *paths[1024];
     int n = 0;
     size_t i = 0;
-    while (i < len && n < 64) {
+    while (i < len && n < 1024) {
         size_t e = i;
         while (e < len && data[e] != '\n' && data[e] != '\r') e++;
         if (e > i && data[i] != '#' && e - i > 7 && strncmp(data + i, "file://", 7) == 0) {
@@ -813,6 +813,7 @@ static void cui__x11_event(cui_app *app, XEvent *ev) {
     case ButtonRelease: {
         bool down = ev->type == ButtonPress;
         unsigned int b = ev->xbutton.button;
+        cui__input_mods(ui, cui__x11_mods(ev->xbutton.state));
         cui_input_mouse_move(ui, ev->xbutton.x / s, ev->xbutton.y / s);
         if (b == Button1) cui_input_mouse_button(ui, CUI_MOUSE_LEFT, down);
         else if (b == Button2) cui_input_mouse_button(ui, CUI_MOUSE_MIDDLE, down);

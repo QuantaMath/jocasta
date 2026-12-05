@@ -18,13 +18,19 @@ std::string unquote(std::string_view s) {
 }
 
 bool is_date(std::string_view s) {
-    if (s.size() < 4) return false;
-    int dashes = 0;
-    for (char c : s) {
-        if (c == '-') dashes++;
-        else if (!std::isdigit(static_cast<unsigned char>(c))) return false;
-    }
-    return dashes >= 2;
+    if (s.size() != 10 || s[4] != '-' || s[7] != '-') return false;
+    auto digit = [](char c) { return std::isdigit(static_cast<unsigned char>(c)) != 0; };
+    if (!digit(s[0]) || !digit(s[1]) || !digit(s[2]) || !digit(s[3]) ||
+        !digit(s[5]) || !digit(s[6]) || !digit(s[8]) || !digit(s[9]))
+        return false;
+    const int year = (s[0] - '0') * 1000 + (s[1] - '0') * 100 + (s[2] - '0') * 10 + (s[3] - '0');
+    const int month = (s[5] - '0') * 10 + (s[6] - '0');
+    const int day = (s[8] - '0') * 10 + (s[9] - '0');
+    if (year < 1 || month < 1 || month > 12 || day < 1) return false;
+    static const int month_days[] = {31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31};
+    int limit = month_days[month - 1];
+    if (month == 2 && (year % 4 == 0 && (year % 100 != 0 || year % 400 == 0))) limit = 29;
+    return day <= limit;
 }
 
 }  // namespace

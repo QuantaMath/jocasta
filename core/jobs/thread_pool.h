@@ -20,7 +20,8 @@ public:
     ThreadPool(const ThreadPool&) = delete;
     ThreadPool& operator=(const ThreadPool&) = delete;
 
-    void submit(std::function<void(std::stop_token)> job, std::stop_token token = {});
+    // False when the pool is stopping and the job was not queued at all.
+    bool submit(std::function<void(std::stop_token)> job, std::stop_token token = {});
     int worker_count() const { return static_cast<int>(workers_.size()); }
     void stop();
 

@@ -16,11 +16,12 @@ ThreadPool::ThreadPool(int workers) {
 
 ThreadPool::~ThreadPool() { stop(); }
 
-void ThreadPool::submit(std::function<void(std::stop_token)> job, std::stop_token token) {
+bool ThreadPool::submit(std::function<void(std::stop_token)> job, std::stop_token token) {
     std::lock_guard lock(mu_);
-    if (stopping_) return;
+    if (stopping_) return false;
     queue_.push_back(Task{std::move(job), token});
     cv_.notify_one();
+    return true;
 }
 
 void ThreadPool::stop() {
@@ -45,8 +46,9 @@ void ThreadPool::worker_loop(std::stop_token pool_stop) {
             task = std::move(queue_.front());
             queue_.pop_front();
         }
-        if (task.token.stop_requested()) continue;
         try {
+            // Run cancelled jobs too: their wrappers rely on this call to
+            // release bookkeeping such as the pending count.
             task.fn(task.token);
         } catch (...) {
             // A job must never take down a worker (Section 12 safety).

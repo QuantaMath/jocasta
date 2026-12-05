@@ -89,6 +89,38 @@ fz_matrix page_transform_points(const PlacedPage& placed, const fz_rect& bounds)
     return fz_concat(fz_scale(scale_x, scale_y), fz_translate(x, y));
 }
 
+// The cell a placed page belongs to, in PDF points. Fill, Actual and custom
+// scales can grow a page past its cell; clipping keeps the overflow off the
+// neighbouring pages. `plan_sheet` centres every page in its cell, so the cell
+// is recovered from the page centre.
+fz_rect page_cell_points(const PrintOptions& options, const SheetPlan& plan, const PlacedPage& placed) {
+    const bool has_header = options.header_rule || !options.header.empty();
+    const bool has_footer = options.page_numbers || !options.footer.empty();
+    const float chrome_mm = 7.0f;
+    const float top = options.margins.top_mm + (has_header ? chrome_mm : 0.0f);
+    const float bottom = options.margins.bottom_mm + (has_footer ? chrome_mm : 0.0f);
+    const float left = options.margins.left_mm;
+    const float right = options.margins.right_mm;
+    const float avail_w = std::max(1.0f, plan.width_mm - left - right);
+    const float avail_h = std::max(1.0f, plan.height_mm - top - bottom);
+    const float gap = (plan.columns > 1 || plan.rows > 1) ? 3.0f : 0.0f;
+    float cell_w = (avail_w - gap * (plan.columns - 1)) / plan.columns;
+    float cell_h = (avail_h - gap * (plan.rows - 1)) / plan.rows;
+    if (cell_w <= 0) cell_w = 1.0f;
+    if (cell_h <= 0) cell_h = 1.0f;
+    const float stride_x = cell_w + gap;
+    const float stride_y = cell_h + gap;
+    const float center_x = placed.x_mm + placed.width_mm / 2.0f;
+    const float center_y = placed.y_mm + placed.height_mm / 2.0f;
+    int column = static_cast<int>(std::floor((center_x - left) / stride_x));
+    int row = static_cast<int>(std::floor((center_y - top) / stride_y));
+    column = std::clamp(column, 0, std::max(0, plan.columns - 1));
+    row = std::clamp(row, 0, std::max(0, plan.rows - 1));
+    const float x0 = (left + column * stride_x) * kPointsPerMm;
+    const float y0 = (top + row * stride_y) * kPointsPerMm;
+    return fz_make_rect(x0, y0, x0 + cell_w * kPointsPerMm, y0 + cell_h * kPointsPerMm);
+}
+
 void draw_text_line(fz_context* ctx, fz_device* dev, fz_font* font, const std::string& text, float x,
                     float y, float size, bool right_align) {
     if (text.empty()) return;
@@ -262,11 +294,24 @@ Status write_pdf(const ComposeInput& input, const std::vector<SourcePage>& pages
                 }
                 if (d < 0) continue;
                 fz_page* page = fz_load_page(session.ctx, session.docs[static_cast<size_t>(d)], placed.page);
+                const bool clipped = input.options.fit != FitMode::fit;
+                if (clipped) {
+                    const fz_rect cell = page_cell_points(input.options, plan, placed);
+                    fz_path* clip = fz_new_path(session.ctx);
+                    fz_moveto(session.ctx, clip, cell.x0, cell.y0);
+                    fz_lineto(session.ctx, clip, cell.x1, cell.y0);
+                    fz_lineto(session.ctx, clip, cell.x1, cell.y1);
+                    fz_lineto(session.ctx, clip, cell.x0, cell.y1);
+                    fz_closepath(session.ctx, clip);
+                    fz_clip_path(session.ctx, dev, clip, 0, fz_identity, fz_infinite_rect);
+                    fz_drop_path(session.ctx, clip);
+                }
                 fz_run_page(session.ctx, page, dev,
                             page_transform_points(
                                 placed,
                                 session.bounds[static_cast<size_t>(d)][static_cast<size_t>(placed.page)]),
                             nullptr);
+                if (clipped) fz_pop_clip(session.ctx, dev);
                 fz_drop_page(session.ctx, page);
             }
             draw_chrome(session.ctx, dev, font, input.options, plan, sheet, total, kPointsPerMm);

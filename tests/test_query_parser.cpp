@@ -40,6 +40,21 @@ TEST_CASE("field filters parse and are removed from FTS terms") {
     CHECK(q.terms.empty());
 }
 
+TEST_CASE("date bounds must be real YYYY-MM-DD calendar dates") {
+    auto leap = parse_query("after:2024-02-29 before:2024-12-31");
+    REQUIRE(leap.after);
+    CHECK(*leap.after == "2024-02-29");
+    REQUIRE(leap.before);
+    CHECK(*leap.before == "2024-12-31");
+
+    for (const char* text : {"after:2024-1-1", "after:12-34-56", "after:2024-99-99",
+                             "after:2023-02-29", "after:2024-04-31", "before:2024-00-10"}) {
+        auto q = parse_query(text);
+        CHECK_FALSE(q.after);
+        CHECK_FALSE(q.before);
+    }
+}
+
 TEST_CASE("Turkish query terms are folded identically to the index") {
     auto q = parse_query("Çağrı");
     CHECK(q.terms.size() == 1);

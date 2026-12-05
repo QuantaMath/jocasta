@@ -1,8 +1,10 @@
 #include "doctest.h"
 
+#include <atomic>
 #include <chrono>
 #include <filesystem>
 #include <fstream>
+#include <mutex>
 #include <random>
 #include <string>
 #include <thread>
@@ -10,6 +12,7 @@
 
 #include "app/library.h"
 #include "imaging/detect.h"
+#include "jobs/job_queue.h"
 #include "render/thumbs.h"
 #include "test_util.h"
 
@@ -91,6 +94,50 @@ Bitmap solid_page(int w, int h, uint8_t r, uint8_t g, uint8_t b) {
 
 }  // namespace
 
+TEST_CASE("a dropped folder imports every file inside it, including subfolders") {
+    TempDir dir;
+    Library lib;
+    REQUIRE(lib.open(dir.path / "library"));
+    std::filesystem::create_directories(dir.path / "dropped" / "nested");
+    std::filesystem::copy_file(data_path("notes.txt"), dir.path / "dropped" / "notes.txt");
+    std::filesystem::copy_file(data_path("photo.png"), dir.path / "dropped" / "nested" / "photo.png");
+
+    uint64_t batch = lib.import_paths({(dir.path / "dropped").string()});
+    REQUIRE(batch > 0);
+    REQUIRE(wait_event(lib, EventType::ingest_done));
+    for (int i = 0; i < 400 && lib.pending_jobs() > 0; i++)
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+
+    lib.refresh_stats();
+    for (int i = 0; i < 200 && !lib.stats(); i++) std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    auto stats = lib.stats();
+    REQUIRE(stats);
+    CHECK(stats->total_documents == 2);
+}
+
+TEST_CASE("a folder with more than 64 files imports all of them") {
+    TempDir dir;
+    Library lib;
+    REQUIRE(lib.open(dir.path / "library"));
+    std::filesystem::create_directories(dir.path / "many");
+    for (int i = 0; i < 70; i++) {
+        std::ofstream out(dir.path / "many" / ("doc-" + std::to_string(i) + ".txt"));
+        out << "unique document " << i << "\n";
+    }
+
+    uint64_t batch = lib.import_paths({(dir.path / "many").string()});
+    REQUIRE(batch > 0);
+    REQUIRE(wait_event(lib, EventType::ingest_done));
+    for (int i = 0; i < 400 && lib.pending_jobs() > 0; i++)
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+
+    lib.refresh_stats();
+    for (int i = 0; i < 200 && !lib.stats(); i++) std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    auto stats = lib.stats();
+    REQUIRE(stats);
+    CHECK(stats->total_documents == 70);
+}
+
 TEST_CASE("library imports end to end, indexes text and creates thumbnails") {
     TempDir dir;
     Library lib;
@@ -139,6 +186,17 @@ TEST_CASE("library imports end to end, indexes text and creates thumbnails") {
     auto restored = lib.document(doc->id);
     REQUIRE(restored);
     CHECK(restored->status == "active");
+    CHECK(restored->category_id == category_id);
+    REQUIRE(restored->tags.size() == 2);
+    CHECK(std::filesystem::exists(lib.files_root() / restored->rel_path));
+
+    // Metadata survives a second round trip and stays visible in search.
+    REQUIRE(lib.trash_document(doc->id));
+    REQUIRE(lib.restore_document(doc->id));
+    restored = lib.document(doc->id);
+    REQUIRE(restored);
+    CHECK(restored->category_id == category_id);
+    REQUIRE(restored->tags.size() == 2);
 
     auto thumb = lib.thumbnail_path(doc->id);
     CHECK(std::filesystem::exists(thumb));
@@ -146,6 +204,75 @@ TEST_CASE("library imports end to end, indexes text and creates thumbnails") {
     REQUIRE(lib.trash_document(doc->id));
     REQUIRE(lib.purge_document(doc->id));
     CHECK(lib.document(doc->id).status().code == Error::not_found);
+}
+
+TEST_CASE("trash and restore keeps tags and category for a whole batch") {
+    TempDir dir;
+    Library lib;
+    REQUIRE(lib.open(dir.path / "library"));
+    uint64_t batch = lib.import_paths({data_path("sample.pdf").string(), data_path("notes.txt").string()});
+    REQUIRE(batch > 0);
+    REQUIRE(wait_event(lib, EventType::ingest_done));
+    for (int i = 0; i < 400 && lib.pending_jobs() > 0; i++)
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+
+    auto find = [&](const char* query) {
+        uint64_t gen = lib.search(query, 0, 20);
+        std::shared_ptr<SearchPage> page;
+        for (int i = 0; i < 500 && !lib.search_result(gen, page); i++)
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        return page;
+    };
+    auto page = find("");
+    REQUIRE(page);
+    REQUIRE(page->hits.size() == 2);
+    std::vector<int64_t> ids;
+    for (const auto& hit : page->hits) ids.push_back(hit.id);
+
+    int64_t category_id = 0;
+    REQUIRE(lib.create_category("Archive", std::nullopt, &category_id));
+    for (int64_t id : ids) {
+        REQUIRE(lib.set_category(id, category_id));
+        REQUIRE(lib.set_tags(id, {"Important", "2026"}));
+        REQUIRE(lib.trash_document(id));
+    }
+
+    for (int64_t id : ids) {
+        auto trashed = lib.document(id);
+        REQUIRE(trashed);
+        CHECK(trashed->status == "trashed");
+        CHECK(trashed->category_id == category_id);
+        CHECK(trashed->tags.size() == 2);
+        CHECK(lib.trash_document(id));   // already trashed: a no-op, not an error
+    }
+
+    // The UI restores every selected document in turn.
+    for (int64_t id : ids) REQUIRE(lib.restore_document(id));
+
+    for (int64_t id : ids) {
+        auto restored = lib.document(id);
+        REQUIRE(restored);
+        CHECK(restored->status == "active");
+        CHECK(restored->category_id == category_id);
+        REQUIRE(restored->tags.size() == 2);
+        CHECK(std::filesystem::exists(lib.files_root() / restored->rel_path));
+    }
+
+    auto listed = find("");
+    REQUIRE(listed);
+    CHECK(listed->hits.size() == 2);
+
+    // Tags and category stay searchable after the round trip.
+    auto tagged = find("tag:2026");
+    REQUIRE(tagged);
+    CHECK(tagged->hits.size() == 2);
+
+    uint64_t gen = lib.search("", 0, 20, category_id);
+    std::shared_ptr<SearchPage> by_category;
+    for (int i = 0; i < 500 && !lib.search_result(gen, by_category); i++)
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    REQUIRE(by_category);
+    CHECK(by_category->hits.size() == 2);
 }
 
 TEST_CASE("one photo of two sheets becomes two pages or two documents") {
@@ -420,4 +547,282 @@ TEST_CASE("a scan that fails after one document reports it and cleans up") {
         CHECK_FALSE(scan_pdf);
     }
     CHECK_FALSE(static_cast<bool>(ec));
+}
+
+TEST_CASE("superseded queued jobs still settle the pending count") {
+    JobQueue queue(1);
+    std::atomic<bool> started{false};
+    std::atomic<bool> release{false};
+    queue.post("block", [&started, &release](std::stop_token) {
+        started = true;
+        while (!release.load()) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    });
+    auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    while (!started && std::chrono::steady_clock::now() < deadline)
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    REQUIRE(started.load());
+
+    // Same key: every earlier post is superseded and its token already stopped
+    // while the single worker is still busy, so they sit in the queue.
+    std::atomic<int> cleaned{0};
+    for (int i = 0; i < 16; i++)
+        queue.post("key", [](std::stop_token) {}, [&cleaned] { cleaned.fetch_add(1); });
+    release = true;
+
+    deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    while (queue.pending() > 0 && std::chrono::steady_clock::now() < deadline)
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    CHECK(queue.pending() == 0);
+    // Cleanup runs even for the jobs whose bodies were skipped as superseded.
+    CHECK(cleaned.load() == 16);
+}
+
+TEST_CASE("closing a view mid-render lets the reopened document render again") {
+    TempDir dir;
+    Library lib;
+    LibraryConfig config;
+    config.workers = 1;
+    REQUIRE(lib.open(dir.path / "library", config));
+    REQUIRE(lib.import_paths({data_path("sample.pdf").string()}) > 0);
+    REQUIRE(wait_event(lib, EventType::ingest_done));
+    drain_jobs(lib);
+
+    uint64_t gen = lib.search("", 0, 20);
+    std::shared_ptr<SearchPage> page;
+    for (int i = 0; i < 500 && !lib.search_result(gen, page); i++)
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    REQUIRE(page);
+    REQUIRE(page->hits.size() == 1);
+    const int64_t id = page->hits[0].id;
+
+    auto wait_ready = [](const std::shared_ptr<ViewHandle>& view) {
+        auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+        while (!view->ready && !view->failed && std::chrono::steady_clock::now() < deadline)
+            std::this_thread::sleep_for(std::chrono::milliseconds(2));
+        return view->ready.load();
+    };
+
+    auto first = lib.open_view(id);
+    REQUIRE(first);
+    REQUIRE(wait_ready(first));
+    bool pending = false, failed = false;
+    std::string error;
+    lib.get_page(first, 0, 1.0f, &pending, &failed, &error);
+    lib.close_view(first);
+
+    auto second = lib.open_view(id);
+    REQUIRE(second);
+    REQUIRE(wait_ready(second));
+    bool got = false;
+    auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+    while (!got && std::chrono::steady_clock::now() < deadline) {
+        pending = failed = false;
+        auto bitmap = lib.get_page(second, 0, 1.0f, &pending, &failed, &error);
+        if (bitmap && !bitmap->empty()) got = true;
+        else if (failed) break;
+        else std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    }
+    CHECK(got);
+    lib.close_view(second);
+}
+
+TEST_CASE("a closed library answers reads safely") {
+    TempDir dir;
+    Library lib;
+    REQUIRE(lib.open(dir.path / "library"));
+    lib.close();
+    CHECK_FALSE(lib.is_open());
+    CHECK(lib.pending_jobs() == 0);
+
+    auto doc = lib.document(1);
+    CHECK_FALSE(doc);
+    CHECK(doc.status().code == Error::conflict);
+    CHECK(doc.status().message == "library is not open");
+
+    auto cats = lib.categories();
+    CHECK_FALSE(cats);
+    CHECK(cats.status().code == Error::conflict);
+
+    auto tags = lib.tags();
+    CHECK_FALSE(tags);
+    CHECK(tags.status().code == Error::conflict);
+
+    auto rules = lib.rules();
+    CHECK_FALSE(rules);
+    CHECK(rules.status().code == Error::conflict);
+
+    auto audit = lib.audit();
+    CHECK_FALSE(audit);
+    CHECK(audit.status().code == Error::conflict);
+
+    CHECK(lib.search("", 0, 20) == 0);
+    CHECK(lib.import_paths({data_path("notes.txt").string()}) == 0);
+}
+
+TEST_CASE("an open that fails leaves the library safe and can be retried") {
+    TempDir dir;
+    const auto file = dir.path / "not-a-library";
+    { std::ofstream out(file); out << "not a folder"; }
+
+    Library lib;
+    CHECK_FALSE(lib.open(file));
+    CHECK_FALSE(lib.is_open());
+    CHECK(lib.pending_jobs() == 0);
+
+    auto doc = lib.document(1);
+    CHECK_FALSE(doc);
+    CHECK(doc.status().code == Error::conflict);
+    CHECK_FALSE(lib.categories());
+
+    REQUIRE(lib.open(dir.path / "library"));
+    CHECK(lib.is_open());
+    REQUIRE(lib.categories());
+}
+
+TEST_CASE("closing a library drops cached results from the previous library") {
+    TempDir dir;
+    Library lib;
+    REQUIRE(lib.open(dir.path / "first"));
+    lib.refresh_stats();
+    for (int i = 0; i < 500 && !lib.stats(); i++) std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    REQUIRE(lib.stats());
+
+    uint64_t gen = lib.search("", 0, 10);
+    std::shared_ptr<SearchPage> page;
+    for (int i = 0; i < 500 && !lib.search_result(gen, page); i++)
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    REQUIRE(page);
+
+    lib.close();
+    REQUIRE(lib.open(dir.path / "second"));
+    CHECK_FALSE(lib.stats());
+    std::shared_ptr<SearchPage> stale;
+    CHECK_FALSE(lib.search_result(gen, stale));
+    CHECK_FALSE(stale);
+}
+
+TEST_CASE("a superseded render does not poison the replacement view") {
+    TempDir dir;
+    Library lib;
+    LibraryConfig config;
+    config.workers = 2;
+    REQUIRE(lib.open(dir.path / "library", config));
+    REQUIRE(lib.import_paths({data_path("sample.pdf").string()}) > 0);
+    REQUIRE(wait_event(lib, EventType::ingest_done));
+    drain_jobs(lib);
+
+    uint64_t gen = lib.search("", 0, 20);
+    std::shared_ptr<SearchPage> page;
+    for (int i = 0; i < 500 && !lib.search_result(gen, page); i++)
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    REQUIRE(page);
+    REQUIRE(page->hits.size() == 1);
+    const int64_t id = page->hits[0].id;
+    drain_jobs(lib);
+
+    auto wait_ready = [](const std::shared_ptr<ViewHandle>& view) {
+        auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+        while (!view->ready && !view->failed && std::chrono::steady_clock::now() < deadline)
+            std::this_thread::sleep_for(std::chrono::milliseconds(2));
+        return view->ready.load();
+    };
+    auto drain_events = [&lib] {
+        Event ev;
+        while (lib.events().pop(ev)) {}
+    };
+
+    auto first = lib.open_view(id);
+    REQUIRE(first);
+    REQUIRE(wait_ready(first));
+    drain_events();
+
+    // Hold the engine so the first render is still in flight when its view is
+    // closed and a replacement view queues a render of the same page.
+    std::unique_lock<std::mutex> hold_first(first->engine_mu);
+    bool pending = false, failed = false;
+    std::string error;
+    lib.get_page(first, 0, 1.0f, &pending, &failed, &error);
+    REQUIRE(pending);
+    std::this_thread::sleep_for(std::chrono::milliseconds(100));
+    lib.close_view(first);
+
+    auto second = lib.open_view(id);
+    REQUIRE(second);
+    REQUIRE(wait_ready(second));
+    drain_events();
+
+    std::unique_lock<std::mutex> hold_second(second->engine_mu);
+    lib.get_page(second, 0, 1.0f, &pending, &failed, &error);
+    REQUIRE(pending);
+
+    // Make the abandoned render fail without caching a page.
+    first->engine.reset();
+    hold_first.unlock();
+    for (int i = 0; i < 500 && lib.pending_jobs() > 1; i++)
+        std::this_thread::sleep_for(std::chrono::milliseconds(2));
+    CHECK(lib.pending_jobs() == 1);
+    drain_events();
+
+    // The replacement's render still owns the page: pending, not failed, and
+    // no duplicate render was queued by the stale cleanup.
+    pending = failed = false;
+    lib.get_page(second, 0, 1.0f, &pending, &failed, &error);
+    CHECK_FALSE(failed);
+    CHECK(pending);
+
+    hold_second.unlock();
+    for (int i = 0; i < 500 && lib.pending_jobs() > 0; i++)
+        std::this_thread::sleep_for(std::chrono::milliseconds(2));
+    CHECK(lib.pending_jobs() == 0);
+
+    int renders = 0;
+    Event ev;
+    while (lib.events().pop(ev))
+        if (ev.type == EventType::render_done && ev.document_id == id && ev.current == 0) renders++;
+    CHECK(renders == 1);
+    lib.close_view(second);
+}
+
+TEST_CASE("page text extraction runs on a worker and reports completion") {
+    TempDir dir;
+    Library lib;
+    LibraryConfig config;
+    config.workers = 2;
+    REQUIRE(lib.open(dir.path / "library", config));
+    REQUIRE(lib.import_paths({data_path("sample.pdf").string()}) > 0);
+    REQUIRE(wait_event(lib, EventType::ingest_done));
+    drain_jobs(lib);
+
+    uint64_t gen = lib.search("", 0, 20);
+    std::shared_ptr<SearchPage> page;
+    for (int i = 0; i < 500 && !lib.search_result(gen, page); i++)
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    REQUIRE(page);
+    REQUIRE(page->hits.size() == 1);
+    const int64_t id = page->hits[0].id;
+
+    auto view = lib.open_view(id);
+    REQUIRE(view);
+    auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+    while (!view->ready && !view->failed && std::chrono::steady_clock::now() < deadline)
+        std::this_thread::sleep_for(std::chrono::milliseconds(2));
+    REQUIRE(view->ready.load());
+
+    CHECK(lib.request_page_text(nullptr, 0) == 0);
+
+    uint64_t copy_gen = lib.request_page_text(view, 0);
+    REQUIRE(copy_gen > 0);
+    bool pending = false;
+    std::string text;
+    Status st = lib.take_page_text(view, copy_gen, text, &pending);
+    CHECK((pending || st.ok()));
+
+    REQUIRE(wait_event(lib, EventType::copy_text_done));
+    st = lib.take_page_text(view, copy_gen, text, &pending);
+    REQUIRE(st);
+    CHECK_FALSE(pending);
+    CHECK(text.find("Jocasta") != std::string::npos);
+
+    lib.close_view(view);
+    CHECK(lib.request_page_text(view, 0) == 0);
 }

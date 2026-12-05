@@ -607,6 +607,7 @@ struct cui_ctx {
     bool kdown[CUI_KEY_COUNT];
     uint8_t kpressed[CUI_KEY_COUNT];
     int mods;
+    int click_mods;                 /* modifiers held when the current click started */
     char text_in[256]; int text_in_len;
     bool window_focused;
     bool input_this_frame;
@@ -678,7 +679,7 @@ struct cui_ctx {
     cui_id tf_select_all;      /* this field selects all of its text when it next has focus */
     /* files dropped from the OS, valid for one frame */
     char *drop_buf; size_t drop_used, drop_cap;
-    int drop_off[64]; int drop_count;
+    int drop_off[1024]; int drop_count;
     float drop_x, drop_y;
     bool drop_claimed;
     bool drag_hover; float drag_x, drag_y;
@@ -784,6 +785,8 @@ int cui__initials(const char *name, char *out);   /* up to two initials of a nam
  * fit and the caller should leave it out. Without a toolbar there is always room. */
 bool cui__toolbar_reserve(cui_ctx *ui, float w);
 int cui__text_field(cui_ctx *ui, cui_id id, char *buf, size_t cap, const cui_input_opts *o, bool multiline, int style, const char *trailing_icon_default);
+/* Platform backends report the modifiers carried by a pointer event. */
+void cui__input_mods(cui_ctx *ui, int mods);
 int cui__edit_lines(cui_ctx *ui, cui_font f, float size, const char *buf, int len, float width, bool password, cui_text_layout_line **out);   /* wrapped lines of an edit buffer, masked ones by code point */
 void cui__label_text(cui_ctx *ui, const char *label, cui_font font, float size, cui_color color);
 void cui__icon_node(cui_ctx *ui, const char *icon, float size, cui_color color);

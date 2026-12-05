@@ -12,6 +12,7 @@
 #include "imaging/detect.h"
 #include "imaging/load.h"
 #include "imaging/process.h"
+#include "ingest/mime_sniff.h"
 #include "db/repo.h"
 
 using jocasta::Document;
@@ -277,6 +278,31 @@ Status validate_ops(const jn_image_ops& in) {
     if (auto st = validate_rotation(in.rotation); !st) return st;
     if (!std::isfinite(in.strength))
         return Status::error(Error::invalid_argument, "strength must be finite");
+    if (!std::isfinite(in.enhance_strength) || in.enhance_strength < 0.0f || in.enhance_strength > 1.0f)
+        return Status::error(Error::invalid_argument, "enhance_strength must be within 0..1");
+    if (!std::isfinite(in.brightness) || in.brightness < -1.0f || in.brightness > 1.0f)
+        return Status::error(Error::invalid_argument, "brightness must be within -1..1");
+    const float quad[8] = {in.quad_x0, in.quad_y0, in.quad_x1, in.quad_y1,
+                           in.quad_x2, in.quad_y2, in.quad_x3, in.quad_y3};
+    bool quad_set = false;
+    for (float value : quad) {
+        if (!std::isfinite(value))
+            return Status::error(Error::invalid_argument, "the page corners must be finite");
+        if (value < 0.0f || value > 1.0f)
+            return Status::error(Error::invalid_argument, "the page corners must stay within 0..1");
+        if (value != 0.0f) quad_set = true;
+    }
+    // A quad with no area would warp from a line; the shoelace test rejects it.
+    if (quad_set) {
+        double area = 0;
+        for (int i = 0; i < 4; i++) {
+            const int j = (i + 1) % 4;
+            area += static_cast<double>(quad[i * 2]) * quad[j * 2 + 1] -
+                    static_cast<double>(quad[j * 2]) * quad[i * 2 + 1];
+        }
+        if (std::abs(area) < 1e-4)
+            return Status::error(Error::invalid_argument, "the page corners enclose no area");
+    }
     const float region[4] = {in.region_x0, in.region_y0, in.region_x1, in.region_y1};
     if (auto st = validate_rect(region, "region"); !st) return st;
     const float crop[4] = {in.crop_x0, in.crop_y0, in.crop_x1, in.crop_y1};
@@ -300,6 +326,16 @@ jocasta::ImageOps to_image_ops(const jn_image_ops& in) {
     ops.crop_y0 = in.crop_y0;
     ops.crop_x1 = in.crop_x1;
     ops.crop_y1 = in.crop_y1;
+    ops.quad[0] = in.quad_x0;
+    ops.quad[1] = in.quad_y0;
+    ops.quad[2] = in.quad_x1;
+    ops.quad[3] = in.quad_y1;
+    ops.quad[4] = in.quad_x2;
+    ops.quad[5] = in.quad_y2;
+    ops.quad[6] = in.quad_x3;
+    ops.quad[7] = in.quad_y3;
+    ops.enhance_strength = in.enhance_strength;
+    ops.brightness = in.brightness;
     return ops;
 }
 
@@ -375,13 +411,16 @@ jn_status jn_scan_preview(jn_lib* lib, const jn_scan_page* page, int max_side, j
         if (auto st = validate_ops(page->ops); !st) return make_status(st);
         auto bitmap = jocasta::load_image_rgba(page->path, lib->lib.config().limits.max_image_megapixels);
         if (!bitmap) return make_status(bitmap.status());
-        if (auto st = jocasta::process_image(*bitmap, to_image_ops(page->ops)); !st) return make_status(st);
+        // Shrink before processing: the filter passes are the expensive part,
+        // and a preview only needs `max_side` pixels. Normalized rects and
+        // corners are scale-invariant, so the result matches the saved file.
         if (max_side > 0 && (bitmap->width > max_side || bitmap->height > max_side)) {
             const float scale = static_cast<float>(max_side) /
                                 static_cast<float>(std::max(bitmap->width, bitmap->height));
             *bitmap = jocasta::resize_rgba(*bitmap, static_cast<int>(bitmap->width * scale),
                                            static_cast<int>(bitmap->height * scale));
         }
+        if (auto st = jocasta::process_image(*bitmap, to_image_ops(page->ops)); !st) return make_status(st);
         lib->preview = std::make_shared<const jocasta::Bitmap>(std::move(*bitmap));
         out->pixels = lib->preview->pixels.data();
         out->width = lib->preview->width;
@@ -432,6 +471,21 @@ jn_status jn_detect_regions(jn_lib* lib, const jn_scan_page* page, float sensiti
     } catch (...) {
         return make_status(Status::error(Error::internal, "detect failed"));
     }
+}
+
+jn_status jn_save_image_edit(jn_lib* lib, jn_id id, const jn_image_ops* ops, uint64_t* generation) {
+    if (generation) *generation = 0;
+    if (!lib || !ops || !generation)
+        return make_status(Status::error(Error::invalid_argument, "bad image edit request"));
+    if (auto st = validate_ops(*ops); !st) return make_status(st);
+    auto doc = lib->lib.document(id);
+    if (!doc) return make_status(doc.status());
+    if (!jocasta::mime_is_image(doc->mime))
+        return make_status(Status::error(Error::unsupported, "only images can be edited"));
+    uint64_t gen = lib->lib.save_image_edit(id, to_image_ops(*ops));
+    if (!gen) return make_status(Status::error(Error::conflict, "the image could not be edited"));
+    *generation = gen;
+    return ok_status();
 }
 
 const char* jn_last_error(jn_lib* lib) {
@@ -489,8 +543,20 @@ const char* jn_files_root(jn_lib* lib) {
 jn_status jn_switch_library(jn_lib* lib, const char* root) {
     if (!lib || !root || !root[0])
         return make_status(Status::error(Error::invalid_argument, "a library folder is required"));
+    const std::filesystem::path previous = lib->lib.root();
+    const bool was_open = lib->lib.is_open();
     lib->lib.close();
-    return make_status(lib->lib.open(root));
+    Status opened = lib->lib.open(root);
+    if (opened) return make_status(opened);
+
+    // A failed switch must not leave the handle unusable: reopen the previous
+    // library and report the error for the requested root.
+    if (was_open && !previous.empty()) {
+        if (!lib->lib.open(previous)) lib->lib.close();
+    } else {
+        lib->lib.close();
+    }
+    return make_status(opened);
 }
 
 jn_status jn_poll_events(jn_lib* lib, jn_event* events, int cap, int* count) {
@@ -960,8 +1026,10 @@ jn_status jn_view_info(jn_view* view, int* pages, int* ready, int* failed, char*
     if (pages) *pages = view->handle->pages;
     if (ready) *ready = view->handle->ready ? 1 : 0;
     if (failed) *failed = view->handle->failed ? 1 : 0;
-    if (error && cap > 0) copy_str(error, static_cast<size_t>(cap), view->handle->error);
-    return view->handle->failed ? make_status(Status::error(Error::unsupported, view->handle->error)) : ok_status();
+    // The open worker publishes error under state_mu.
+    std::string err = view->handle->error_text();
+    if (error && cap > 0) copy_str(error, static_cast<size_t>(cap), err);
+    return view->handle->failed ? make_status(Status::error(Error::unsupported, err)) : ok_status();
 }
 
 jn_status jn_view_get_page(jn_view* view, int page, float scale, jn_bitmap* out) {
@@ -1009,6 +1077,23 @@ void jn_view_page_text(jn_view* view, int page, char* out, int cap) {
     if (!view || !out || cap <= 0) return;
     std::string text = view->owner->lib.page_text(view->handle, page);
     copy_str(out, static_cast<size_t>(cap), text);
+}
+
+uint64_t jn_view_request_page_text(jn_view* view, int page) {
+    if (!view) return 0;
+    return view->owner->lib.request_page_text(view->handle, page);
+}
+
+jn_status jn_view_take_page_text(jn_view* view, uint64_t generation, char* out, int cap) {
+    if (!view || !out || cap <= 0 || generation == 0)
+        return make_status(Status::error(Error::invalid_argument, "bad page text request"));
+    bool pending = false;
+    std::string text;
+    Status st = view->owner->lib.take_page_text(view->handle, generation, text, &pending);
+    if (pending) return pending_status();
+    if (!st) return make_status(st);
+    copy_str(out, static_cast<size_t>(cap), text);
+    return ok_status();
 }
 
 }  // extern "C"

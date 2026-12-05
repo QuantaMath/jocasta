@@ -108,6 +108,7 @@ add_library(jocasta_core STATIC
     core/jobs/job_queue.cpp
     core/api/jocasta_api.cpp
     core/app/library.cpp
+    core/app/view_prefs.cpp
 )
 target_include_directories(jocasta_core PUBLIC
     "${CMAKE_CURRENT_SOURCE_DIR}/core"
@@ -130,6 +131,7 @@ add_executable(jocasta
     ui/dialogs.c
     ui/dialog_print.c
     ui/dialog_scan.c
+    ui/dialog_image_edit.c
     ui/canvas_viewer.c
 )
 if(WIN32)
@@ -190,6 +192,7 @@ if(JOCASTA_BUILD_TESTS)
         tests/test_facade.cpp
         tests/test_print.cpp
         tests/test_imaging.cpp
+        tests/test_view_prefs.cpp
     )
     target_include_directories(jocasta_tests PRIVATE
         "${CMAKE_CURRENT_SOURCE_DIR}/third_party/doctest")

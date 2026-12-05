@@ -37,6 +37,28 @@ std::string replace_all(std::string text, const std::string& needle, const std::
     return text;
 }
 
+int logical_sheet_count(const PrintOptions& options, int page_count) {
+    int columns = 1, rows = 1;
+    nup_grid(options.pages_per_sheet, &columns, &rows);
+    const int per_sheet = columns * rows;
+    if (page_count <= 0 || per_sheet < 1) return 0;
+    return (page_count + per_sheet - 1) / per_sheet;
+}
+
+// Zero-based output sheets in the order they are composed. An empty range
+// keeps every sheet; a malformed one behaves as if the range were empty. A
+// range whose entries are all outside the job selects no sheets.
+std::vector<int> selected_sheets(const PrintOptions& options, int total) {
+    std::vector<int> selected;
+    if (total <= 0) return selected;
+    if (options.sheet_range.empty() ||
+        !parse_sheet_range(options.sheet_range, total, selected)) {
+        selected.resize(static_cast<size_t>(total));
+        for (int i = 0; i < total; i++) selected[static_cast<size_t>(i)] = i;
+    }
+    return selected;
+}
+
 }  // namespace
 
 PaperSize paper_from_kind(PaperKind kind) {
@@ -95,12 +117,8 @@ void nup_grid(int pages_per_sheet, int* columns, int* rows) {
 }
 
 int sheet_count_for(const PrintOptions& options, int page_count) {
-    int columns = 1, rows = 1;
-    nup_grid(options.pages_per_sheet, &columns, &rows);
-    int per_sheet = columns * rows;
-    if (per_sheet < 1) per_sheet = 1;
-    if (page_count <= 0) return 0;
-    return (page_count + per_sheet - 1) / per_sheet;
+    const int total = logical_sheet_count(options, page_count);
+    return static_cast<int>(selected_sheets(options, total).size());
 }
 
 SheetPlan plan_sheet(const PrintOptions& options, const std::vector<SourcePage>& pages, int sheet_index) {
@@ -135,7 +153,16 @@ SheetPlan plan_sheet(const PrintOptions& options, const std::vector<SourcePage>&
     if (cell_h <= 0) cell_h = 1.0f;
 
     const int per_sheet = columns * rows;
-    const int first = sheet_index * per_sheet;
+    int logical_sheet = sheet_index;
+    if (!options.sheet_range.empty()) {
+        // `sheet_index` is an ordinal in the selected range; map it back to the
+        // source sheet so the range selects and renumbers the composed pages.
+        const std::vector<int> selected =
+            selected_sheets(options, logical_sheet_count(options, static_cast<int>(pages.size())));
+        if (sheet_index < 0 || sheet_index >= static_cast<int>(selected.size())) return plan;
+        logical_sheet = selected[static_cast<size_t>(sheet_index)];
+    }
+    const int first = logical_sheet * per_sheet;
     for (int slot = 0; slot < per_sheet; slot++) {
         int index = first + slot;
         if (index < 0 || index >= static_cast<int>(pages.size())) break;

@@ -177,3 +177,140 @@ TEST_CASE("backup writes a consistent database snapshot") {
     CHECK(std::filesystem::exists(backup));
     CHECK_FALSE(repo->backup_to(backup));
 }
+
+TEST_CASE("document dates are normalized and invalid dates rejected") {
+    TempDir dir;
+    auto repo = make_sqlite_repo();
+    REQUIRE(repo->open(dir.path / "library.db"));
+
+    Document d = make_doc(sha('a'), "Dated");
+    d.doc_date = "2026-3-7";
+    DocText t;
+    auto id = repo->insert_document(d, t, {});
+    REQUIRE(id);
+    CHECK(repo->get_document(*id)->doc_date == "2026-03-07");
+
+    DocPatch invalid;
+    invalid.doc_date = "March 7";
+    auto bad = repo->update_document(*id, invalid);
+    CHECK_FALSE(bad);
+    CHECK(bad.code == Error::invalid_argument);
+    CHECK(repo->get_document(*id)->doc_date == "2026-03-07");
+
+    DocPatch timestamp;
+    timestamp.doc_date = "2025-12-31T10:00:00Z";
+    REQUIRE(repo->update_document(*id, timestamp));
+    CHECK(repo->get_document(*id)->doc_date == "2025-12-31");
+
+    DocPatch clear;
+    clear.clear_doc_date = true;
+    REQUIRE(repo->update_document(*id, clear));
+    CHECK(repo->get_document(*id)->doc_date.empty());
+
+    Document invalid_doc = make_doc(sha('b'), "Bad date");
+    invalid_doc.doc_date = "2026-13-01";
+    auto rejected = repo->insert_document(invalid_doc, t, {});
+    CHECK_FALSE(rejected);
+    CHECK(rejected.status().code == Error::invalid_argument);
+}
+
+TEST_CASE("corrupt relative paths are not handed out by document reads") {
+    TempDir dir;
+    auto repo = make_sqlite_repo();
+    REQUIRE(repo->open(dir.path / "library.db"));
+
+    Document d = make_doc(sha('a'), "Escape");
+    d.rel_path = "files/../../../../etc/passwd";
+    auto id = repo->insert_document(d, DocText{}, {});
+    REQUIRE(id);
+
+    auto got = repo->get_document(*id);
+    REQUIRE(got);
+    CHECK(got->rel_path.empty());
+
+    auto files = repo->document_files();
+    REQUIRE(files);
+    REQUIRE(files->size() == 1);
+    CHECK(files->front().rel_path.empty());
+}
+
+TEST_CASE("category names are unique case-insensitively on create and rename") {
+    TempDir dir;
+    auto repo = make_sqlite_repo();
+    REQUIRE(repo->open(dir.path / "library.db"));
+    auto finance = repo->create_category("Finance", std::nullopt);
+    REQUIRE(finance);
+    CHECK_FALSE(repo->create_category("finance", std::nullopt));
+
+    auto archive = repo->create_category("Archive", std::nullopt);
+    REQUIRE(archive);
+    auto duplicate_root = repo->rename_category(*archive, "FINANCE");
+    CHECK_FALSE(duplicate_root);
+    CHECK(duplicate_root.code == Error::already_exists);
+
+    auto invoices = repo->create_category("Invoices", *finance);
+    REQUIRE(invoices);
+    CHECK_FALSE(repo->create_category("invoices", *finance));
+
+    // The same name is allowed under a different parent.
+    auto other_invoices = repo->create_category("Invoices", *archive);
+    REQUIRE(other_invoices);
+
+    auto receipts = repo->create_category("Receipts", *finance);
+    REQUIRE(receipts);
+    auto duplicate_child = repo->rename_category(*receipts, "invoices");
+    CHECK_FALSE(duplicate_child);
+    CHECK(duplicate_child.code == Error::already_exists);
+
+    // Changing only the case of its own name is not a conflict.
+    REQUIRE(repo->rename_category(*invoices, "INVOICES"));
+    auto categories = repo->categories();
+    REQUIRE(categories);
+    bool renamed = false;
+    for (const auto& category : *categories)
+        if (category.id == *invoices) renamed = category.name == "INVOICES";
+    CHECK(renamed);
+}
+
+TEST_CASE("tag matches rank above body matches") {
+    TempDir dir;
+    auto repo = make_sqlite_repo();
+    REQUIRE(repo->open(dir.path / "library.db"));
+
+    Document body = make_doc(sha('a'), "Body only");
+    DocText body_text;
+    body_text.body = "needle";
+    auto body_id = repo->insert_document(body, body_text, {});
+    REQUIRE(body_id);
+
+    Document tagged = make_doc(sha('b'), "Tagged only");
+    DocText tagged_text;
+    tagged_text.body = "unrelated";
+    auto tagged_id = repo->insert_document(tagged, tagged_text, {"needle"});
+    REQUIRE(tagged_id);
+
+    auto page = repo->search(parse_query("needle"), 0, 10);
+    REQUIRE(page);
+    REQUIRE(page->hits.size() == 2);
+    CHECK(page->hits[0].id == *tagged_id);
+}
+
+TEST_CASE("title sort is case-insensitive across the chosen page") {
+    TempDir dir;
+    auto repo = make_sqlite_repo();
+    REQUIRE(repo->open(dir.path / "library.db"));
+    const char* titles[] = {"apple", "Banana", "cherry"};
+    for (int i = 0; i < 3; i++) {
+        Document d = make_doc(sha(static_cast<char>('a' + i)), titles[i]);
+        REQUIRE(repo->insert_document(d, DocText{}, {}));
+    }
+
+    ParsedQuery q;
+    q.sort = "title";
+    auto page = repo->search(q, 0, 10);
+    REQUIRE(page);
+    REQUIRE(page->hits.size() == 3);
+    CHECK(page->hits[0].title == "apple");
+    CHECK(page->hits[1].title == "Banana");
+    CHECK(page->hits[2].title == "cherry");
+}

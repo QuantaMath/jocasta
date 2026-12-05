@@ -9,6 +9,10 @@ static const char *const kFitLabels[] = {"Fit", "Fill", "100%", "Scale"};
 static const char *const kNupLabels[] = {"1", "2", "4", "6", "9", "16"};
 static const char *const kDuplexLabels[] = {"Single-sided", "Long edge", "Short edge"};
 
+// Generation of the print job in flight; preview generations live in
+// a->print_gen. Events from an older job must not close or retarget this dialog.
+static uint64_t s_print_gen;
+
 static void print_release_preview(app *a) {
     if (a->print_tex) {
         // The texture belongs to this frame's context; the caller destroys it.
@@ -47,6 +51,7 @@ void dialog_open_print_doc(app *a, jn_id focus) {
     a->print_sheet = 0;
     a->print_sheets = 1;
     a->print_gen = 0;
+    s_print_gen = 0;
     a->print_pending = false;
     a->print_sending = false;
     a->print_dirty = true;
@@ -90,7 +95,18 @@ static void poll_preview(cui_ctx *ui, app *a) {
     if (!a->print_pending) return;
     jn_bitmap bitmap = {0};
     jn_status st = jn_print_preview_page(a->lib, a->print_gen, &bitmap);
-    if (st.code == JN_PENDING) return;
+    if (st.code == JN_PENDING) {
+        // The worker publishes the bitmap only on success. Once the queue is
+        // idle the preview can never arrive; stop the spinner and allow a retry.
+        // The worker's job_error event carries the actual message.
+        if (jn_pending_jobs(a->lib) == 0) {
+            // The job was dropped before it produced a bitmap; the old sheet
+            // no longer matches the request, so show the retry state.
+            a->print_pending = false;
+            print_release_preview(a);
+        }
+        return;
+    }
     a->print_pending = false;
     if (st.code != JN_OK) {
         app_status(a, st.msg);
@@ -103,14 +119,31 @@ static void poll_preview(cui_ctx *ui, app *a) {
 }
 
 void app_print_events(app *a, const jn_event *ev) {
+    if (ev->type == JN_EVENT_JOB_ERROR) {
+        // jn_print_preview_page() stays PENDING when the preview job fails, so
+        // the job's error is the only signal that ends the wait. Match the
+        // generation so an older preview cannot stop the current spinner.
+        if (a->print_pending && ev->generation == a->print_gen) {
+            a->print_pending = false;
+            print_release_preview(a);
+        }
+        return;
+    }
     if (ev->type == JN_EVENT_PRINT_PROGRESS) {
+        if (strcmp(ev->message, "preview") == 0) {
+            if (ev->generation != a->print_gen) return;
+            if (ev->total > 0) a->print_sheets = ev->total;
+            return;
+        }
+        if (ev->generation != s_print_gen) return;
         if (ev->total > 0) a->print_sheets = ev->total;
-        if (strcmp(ev->message, "preview") == 0) return;
         if (!a->print_sending && ev->current > 0) a->print_sheet = ev->current - 1;
         if (ev->message[0]) app_status(a, ev->message);
         return;
     }
     if (ev->type == JN_EVENT_PRINT_DONE) {
+        if (ev->generation != s_print_gen) return;
+        s_print_gen = 0;
         a->print_sending = false;
         if (ev->code == 0) {
             // lp prints "request id is NAME-N (1 file(s))"; say what happened.
@@ -148,6 +181,7 @@ static void submit_print(app *a) {
         app_notify(a, st.msg, CUI_TONE_DANGER);
         return;
     }
+    s_print_gen = gen;
     a->print_sending = true;
     app_status(a, "Composing the print job…");
 }
@@ -200,6 +234,12 @@ static void preview_column(cui_ctx *ui, app *a) {
             cui_muted(ui, "No preview");
         }
         cui_card_end(ui);
+        if (!a->print_tex && !a->print_pending &&
+            cui_button(ui, "Retry preview###print-retry", .size = CUI_SIZE_SM,
+                       .variant = CUI_BUTTON_SECONDARY)) {
+            a->print_dirty = true;
+            a->print_sheet = 0;
+        }
         cui_muted(ui, "The preview is composed from the same sheets that print.");
     }
 }

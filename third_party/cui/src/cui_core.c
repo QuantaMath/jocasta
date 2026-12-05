@@ -543,6 +543,9 @@ void cui_input_mouse_button(cui_ctx *ui, cui_mouse_button b, bool down) {
     if (down && !ui->mdown[b]) {
         ui->mpressed[b] = true;
         if (b == CUI_MOUSE_LEFT) {
+            /* Capture now: the key may be released before the frame that
+             * resolves the click, and selection must still see the modifiers. */
+            ui->click_mods = ui->mods;
             ui->press_x = ui->mx; ui->press_y = ui->my;
             if (!ui->pending_clicks.count) {
                 ui->pending_clicks.first_x = ui->mx;
@@ -675,7 +678,7 @@ void cui_input_file_hover(cui_ctx *ui, bool hovering, float x, float y) {
 
 void cui_input_file_drop(cui_ctx *ui, const char *const *paths, int count, float x, float y) {
     ui->drag_hover = false;
-    for (int i = 0; i < count && ui->drop_count < 64; i++) {
+    for (int i = 0; i < count && ui->drop_count < 1024; i++) {
         if (!paths[i]) continue;
         size_t n = strlen(paths[i]) + 1;
         if (ui->drop_used + n > ui->drop_cap) {
@@ -735,6 +738,11 @@ void cui_input_focus(cui_ctx *ui, bool focused) {
 bool cui_key_pressed(cui_ctx *ui, cui_key k) { return k > 0 && k < CUI_KEY_COUNT && ui->kpressed[k] > 0; }
 bool cui_key_down(cui_ctx *ui, cui_key k) { return k > 0 && k < CUI_KEY_COUNT && ui->kdown[k]; }
 int cui_key_mods(cui_ctx *ui) { return ui->mods; }
+int cui_click_mods(cui_ctx *ui) { return ui->click_mods; }
+void cui__input_mods(cui_ctx *ui, int mods) {
+    if (!ui || mods == ui->mods) return;
+    cui_input_key(ui, CUI_KEY_NONE, true, mods);
+}
 bool cui_shortcut(cui_ctx *ui, int mods, cui_key key) {
     int relevant = CUI_MOD_SHIFT | CUI_MOD_CTRL | CUI_MOD_ALT | CUI_MOD_SUPER;
     return cui_key_pressed(ui, key) && (ui->mods & relevant) == mods;
@@ -1001,6 +1009,7 @@ cui_interact cui__interact(cui_ctx *ui, cui_id id, int flags) {
         if (cui_key_pressed(ui, CUI_KEY_ENTER) || cui_key_pressed(ui, CUI_KEY_SPACE)) {
             r.clicked = true;
             r.keyboard_activate = true;
+            ui->click_mods = ui->mods;
         }
     }
     if (hovered && ui->active == 0) ui->hover_id_for_tooltip = id;

@@ -1,6 +1,7 @@
 #pragma once
 
 #include <filesystem>
+#include <stop_token>
 #include <string>
 
 #include "common.h"
@@ -15,7 +16,8 @@ struct ExtractedText {
 };
 
 // PDF text through MuPDF, plain text files read directly, images empty.
+// A requested `stop` ends extraction early with the text gathered so far.
 Result<ExtractedText> extract_text(std::string_view mime, const std::filesystem::path& path,
-                                  const RenderLimits& limits = {});
+                                  const RenderLimits& limits = {}, std::stop_token stop = {});
 
 }  // namespace jocasta

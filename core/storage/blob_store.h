@@ -46,6 +46,9 @@ public:
     Result<CommitInfo> commit(const StagedFile& staged, std::string_view extension);
     void discard(StagedFile& staged);
 
+    // Returns an empty path when `rel_path` is not a safe relative path (empty,
+    // absolute, traversal, backslash or control bytes), so callers treat a
+    // database row with a bad rel_path as not found.
     std::filesystem::path absolute(std::string_view rel_path) const;
     static bool is_valid_rel_path(std::string_view rel_path);
 
@@ -54,6 +57,8 @@ public:
     Result<std::string> from_trash(std::string_view rel_path);
     Status purge_file(std::string_view rel_path);
 
+    // Thumbnail paths are derived from the digest; an empty rel/path and a
+    // failed write signal a malformed digest rather than a missing file.
     std::string thumbnail_rel(std::string_view sha256) const;
     Result<std::string> write_thumbnail(std::string_view sha256, const std::string& png_bytes);
     std::filesystem::path thumbnail_path(std::string_view sha256) const;

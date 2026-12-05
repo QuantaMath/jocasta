@@ -23,8 +23,13 @@ PostgresRepo (later)                        MuPDF / stb image
 ## Layers and rules
 
 `ui/` is C99 and includes only `include/jocasta_api.h` plus CUI headers. It
-never sees a C++ type, never calls a blocking core function on the frame
-thread, and polls `jn_poll_events` once per frame.
+never sees a C++ type and polls `jn_poll_events` once per frame. Long ingest,
+scan, print and render jobs run on the `JobQueue`, but a few facade calls are
+still synchronous on the frame thread: the scan wizard's `jn_scan_preview`
+and `jn_detect_regions`, printer enumeration (`jn_printers`, which runs
+`lpstat`), and PDF export (`jn_print_export`). The scan wizard caches its
+preview texture per page and processing revision so those calls do not repeat
+every frame.
 
 `include/jocasta_api.h` is the contract. Handles (`jn_lib`, `jn_view`,
 `jn_result_page`) are opaque. Strings in returned structs live in fixed-size

@@ -10,6 +10,7 @@
 #include <optional>
 #include <set>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 #include "app/events.h"
@@ -45,17 +46,26 @@ struct ViewHandle {
     std::string mime;
     std::filesystem::path path;
     std::unique_ptr<IViewEngine> engine;
-    int pages = 0;
+    std::atomic<int> pages{0};
     std::atomic<bool> ready{false};
     std::atomic<bool> failed{false};
     std::atomic<bool> closed{false};
-    std::string error;
+    std::string error;              // guarded by state_mu
     std::mutex engine_mu;
-    std::mutex text_mu;
+    std::mutex state_mu;            // publishes open results to readers
+
+    std::string error_text() {
+        std::lock_guard lock(state_mu);
+        return error;
+    }
+    std::mutex text_mu;             // guards the find_* and copy_text_* state
     std::vector<RectF> text_hits;
     std::string find_needle;
     std::atomic<bool> find_done{true};
     uint64_t find_generation = 0;
+    std::string copy_text;
+    uint64_t copy_text_gen = 0;
+    std::string copy_text_error;
 };
 
 struct RulePreviewRow {
@@ -92,7 +102,7 @@ public:
     Status save_config(const LibraryConfig& config);
 
     EventSink& events() { return events_; }
-    int pending_jobs() const { return jobs_->pending(); }
+    int pending_jobs() const { return jobs_ ? jobs_->pending() : 0; }
 
     // Import (Section 9). Returns a batch generation for progress events.
     uint64_t import_paths(const std::vector<std::string>& paths, std::optional<bool> move = std::nullopt);
@@ -145,6 +155,13 @@ public:
     uint64_t find_text(const std::shared_ptr<ViewHandle>& view, int page, std::string needle);
     bool find_results(const std::shared_ptr<ViewHandle>& view, std::vector<RectF>& hits);
     std::string page_text(const std::shared_ptr<ViewHandle>& view, int page);
+    // Queues page-text extraction on a worker; returns 0 when the view cannot
+    // serve it. The result is read with take_page_text() after copy_text_done.
+    uint64_t request_page_text(const std::shared_ptr<ViewHandle>& view, int page);
+    // JN_OK with the text once the job has finished, an error when it failed.
+    // While the job is still running `pending` (when given) is set to true.
+    Status take_page_text(const std::shared_ptr<ViewHandle>& view, uint64_t generation, std::string& out,
+                          bool* pending = nullptr);
     SizeF page_size(const std::shared_ptr<ViewHandle>& view, int page);
 
     std::filesystem::path thumbnail_path(int64_t document_id);
@@ -194,6 +211,12 @@ public:
     };
     uint64_t scan_to_pdf(ScanRequest request);
 
+    // Applies `ops` to a stored image and imports the result as a new PNG
+    // document, keeping the original's category and tags. Runs on a worker;
+    // one ingest_done event carries the new document id (code 3 when the
+    // edited pixels duplicate an existing document).
+    uint64_t save_image_edit(int64_t document_id, const ImageOps& ops);
+
 private:
     void load_config();
     void queue_followups(int64_t document_id, std::string_view mime);
@@ -224,7 +247,10 @@ private:
     std::atomic<bool> integrity_running_{false};
     std::atomic<bool> rules_running_{false};
     std::mutex inflight_mu_;
-    std::set<std::string> inflight_;
+    // Key -> token of the post that owns it, so a superseded job's cleanup
+    // cannot clear bookkeeping belonging to its replacement.
+    std::unordered_map<std::string, uint64_t> inflight_;
+    uint64_t inflight_token_ = 0;
     std::set<std::string> failed_renders_;
 };
 

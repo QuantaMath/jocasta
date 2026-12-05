@@ -587,6 +587,7 @@ static void cui__wl_pointer_button(void *data, struct wl_pointer *p, uint32_t se
     w->input_serial = serial;
     if (w->over == CUI__WL_OVER_BAR || w->over == CUI__WL_OVER_BORDER) { cui__wl_decoration_button(w, serial, button, down); return; }
     if (w->over != CUI__WL_OVER_CONTENT) return;
+    cui__input_mods(w->app->ui, w->mods);
     cui_input_mouse_move(w->app->ui, w->px, w->py);
     if (button == 0x110) cui_input_mouse_button(w->app->ui, CUI_MOUSE_LEFT, down);        /* BTN_LEFT */
     else if (button == 0x111) cui_input_mouse_button(w->app->ui, CUI_MOUSE_RIGHT, down);  /* BTN_RIGHT */

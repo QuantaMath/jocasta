@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <cctype>
 #include <unordered_map>
+#include <utility>
 
 namespace jocasta {
 namespace {
@@ -23,6 +24,11 @@ struct Frag {
 }  // namespace
 
 struct RegexParser {
+    // Instruction budget for the compiled program, including instructions
+    // copied by clone_frag() during repetition expansion.
+    static constexpr int kMaxProgramNodes = 4000;
+    static constexpr int kMaxRepetition = 1000;
+
     Regex& re;
     std::string_view p;
     size_t i = 0;
@@ -38,7 +44,7 @@ struct RegexParser {
 
     int emit(Regex::Op op) {
         if (failed) return -1;
-        if (++nodes > 4000) { failed = true; error = "pattern too complex"; return -1; }
+        if (++nodes > kMaxProgramNodes) { failed = true; error = "pattern too complex"; return -1; }
         re.program_.push_back(Regex::Instr{});
         re.program_.back().op = op;
         return static_cast<int>(re.program_.size()) - 1;
@@ -46,6 +52,7 @@ struct RegexParser {
 
     void patch(const std::vector<OutSlot>& outs, int target) {
         for (const auto& o : outs) {
+            if (o.instr < 0) continue;
             if (o.second) re.program_[static_cast<size_t>(o.instr)].out1 = target;
             else re.program_[static_cast<size_t>(o.instr)].out = target;
         }
@@ -53,6 +60,7 @@ struct RegexParser {
 
     Frag empty_frag() {
         int j = emit(Regex::Op::Jump);
+        if (j < 0) return {};
         return Frag{j, {{j, false}}};
     }
 
@@ -65,11 +73,13 @@ struct RegexParser {
 
     Frag any() {
         int n = emit(Regex::Op::Any);
+        if (n < 0) return {};
         return Frag{n, {{n, false}}};
     }
 
     Frag anchor(Regex::Op op) {
         int n = emit(op);
+        if (n < 0) return {};
         return Frag{n, {{n, false}}};
     }
 
@@ -91,13 +101,22 @@ struct RegexParser {
     // Repetitions need independent copies: reusing one fragment would make
     // every repetition share the same exit slot.
     Frag clone_frag(const Frag& src) {
+        if (failed) return {};
         std::unordered_map<int, int> map;
         auto copy = [&](auto&& self, int idx) -> int {
             if (idx < 0) return -1;
+            if (failed) return -1;
             auto it = map.find(idx);
             if (it != map.end()) return it->second;
+            // Cloned instructions count against the same budget as emitted ones.
+            if (++nodes > kMaxProgramNodes) {
+                failed = true;
+                error = "pattern too complex";
+                return -1;
+            }
             int n = static_cast<int>(re.program_.size());
-            re.program_.push_back(re.program_[static_cast<size_t>(idx)]);
+            Regex::Instr instr = re.program_[static_cast<size_t>(idx)];
+            re.program_.push_back(std::move(instr));
             map[idx] = n;
             re.program_[static_cast<size_t>(n)].out = self(self, re.program_[static_cast<size_t>(idx)].out);
             re.program_[static_cast<size_t>(n)].out1 = self(self, re.program_[static_cast<size_t>(idx)].out1);
@@ -105,6 +124,7 @@ struct RegexParser {
         };
         Frag out;
         out.start = copy(copy, src.start);
+        if (failed) return {};
         for (const auto& slot : src.outs) {
             auto it = map.find(slot.instr);
             if (it != map.end()) out.outs.push_back({it->second, slot.second});
@@ -117,12 +137,15 @@ struct RegexParser {
         bool have = false;
         for (int k = 0; k < min; k++) {
             Frag copy = clone_frag(body);
+            if (failed) return {};
             if (!have) { result = copy; have = true; }
             else result = concat(result, copy);
         }
         if (max < 0) {
             Frag loop = clone_frag(body);
+            if (failed) return {};
             int s = emit(Regex::Op::Split);
+            if (s < 0) return {};
             if (!have) {
                 result.start = s;
                 result.outs.clear();
@@ -144,7 +167,9 @@ struct RegexParser {
         }
         for (int k = min; k < max; k++) {
             Frag opt = clone_frag(body);
+            if (failed) return {};
             int s = emit(Regex::Op::Split);
+            if (s < 0) return {};
             if (greedy) {
                 re.program_[static_cast<size_t>(s)].out = opt.start;
                 re.program_[static_cast<size_t>(s)].out1 = -1;
@@ -197,18 +222,31 @@ struct RegexParser {
             take();
             int a = 0, b = 0;
             bool digits = false;
-            while (!eof() && std::isdigit(static_cast<unsigned char>(peek()))) { a = a * 10 + (take() - '0'); digits = true; }
+            while (!eof() && std::isdigit(static_cast<unsigned char>(peek()))) {
+                int d = take() - '0';
+                if (a <= kMaxRepetition) a = a * 10 + d;
+                digits = true;
+            }
             if (!digits) { i = save; return atom; }
             if (peek() == '}') { take(); min = max = a; bounded = true; }
             else if (peek() == ',') {
                 take();
                 bool has_b = false;
-                while (!eof() && std::isdigit(static_cast<unsigned char>(peek()))) { b = b * 10 + (take() - '0'); has_b = true; }
+                while (!eof() && std::isdigit(static_cast<unsigned char>(peek()))) {
+                    int d = take() - '0';
+                    if (b <= kMaxRepetition) b = b * 10 + d;
+                    has_b = true;
+                }
                 if (peek() != '}') { i = save; return atom; }
                 take();
                 min = a; max = has_b ? b : -1; bounded = true;
             } else { i = save; return atom; }
             if (bounded && max >= 0 && max < min) { failed = true; error = "bad repetition"; return {}; }
+            if (bounded && (min > kMaxRepetition || max > kMaxRepetition)) {
+                failed = true;
+                error = "repetition too large";
+                return {};
+            }
         }
         if (c == '*' || c == '+' || c == '?' || bounded) {
             if (peek() == '?') take();
@@ -341,41 +379,53 @@ Result<Regex> Regex::compile(std::string_view pattern, bool case_insensitive) {
     return re;
 }
 
-bool Regex::search(std::string_view text) const {
+bool Regex::search(std::string_view text, std::chrono::steady_clock::time_point deadline) const {
     if (program_.empty() || start_ < 0) return false;
     const int n = static_cast<int>(program_.size());
     const int len = static_cast<int>(text.size());
     std::vector<uint8_t> mark(static_cast<size_t>(n), 0);
-    std::vector<int> cur, nxt;
+    std::vector<int> cur, nxt, stack;
+    const bool timed = deadline != std::chrono::steady_clock::time_point::max();
 
-    auto add = [&](auto&& self, int idx, int pos, uint8_t s, std::vector<int>& out) -> void {
-        if (idx < 0) return;
-        if (mark[static_cast<size_t>(idx)] == s) return;
-        mark[static_cast<size_t>(idx)] = s;
-        const Instr& in = program_[static_cast<size_t>(idx)];
-        switch (in.op) {
-            case Op::Jump: self(self, in.out, pos, s, out); break;
-            case Op::Split:
-                self(self, in.out, pos, s, out);
-                self(self, in.out1, pos, s, out);
-                break;
-            case Op::Start:
-                if (pos == 0) self(self, in.out, pos, s, out);
-                break;
-            case Op::End:
-                if (pos == len) self(self, in.out, pos, s, out);
-                break;
-            default:
-                out.push_back(idx);
-                break;
+    // Epsilon closure as an explicit stack: recursion depth would otherwise
+    // follow the program size and could overflow a worker thread's stack.
+    auto add = [&](int idx, int pos, uint8_t s, std::vector<int>& out) {
+        stack.clear();
+        stack.push_back(idx);
+        while (!stack.empty()) {
+            int at = stack.back();
+            stack.pop_back();
+            if (at < 0) continue;
+            if (mark[static_cast<size_t>(at)] == s) continue;
+            mark[static_cast<size_t>(at)] = s;
+            const Instr& in = program_[static_cast<size_t>(at)];
+            switch (in.op) {
+                case Op::Jump:
+                    stack.push_back(in.out);
+                    break;
+                case Op::Split:
+                    stack.push_back(in.out1);
+                    stack.push_back(in.out);
+                    break;
+                case Op::Start:
+                    if (pos == 0) stack.push_back(in.out);
+                    break;
+                case Op::End:
+                    if (pos == len) stack.push_back(in.out);
+                    break;
+                default:
+                    out.push_back(at);
+                    break;
+            }
         }
     };
 
     uint8_t stamp = 0;
     cur.clear();
     stamp = 1;
-    add(add, start_, 0, stamp, cur);
+    add(start_, 0, stamp, cur);
     for (int pos = 0; pos <= len; pos++) {
+        if (timed && (pos & 63) == 0 && std::chrono::steady_clock::now() >= deadline) return false;
         for (int idx : cur)
             if (program_[static_cast<size_t>(idx)].op == Op::Match) return true;
         if (pos == len) break;
@@ -405,10 +455,10 @@ bool Regex::search(std::string_view text) const {
                 }
                 default: break;
             }
-            if (hit) add(add, in.out, pos + 1, nstamp, nxt);
+            if (hit) add(in.out, pos + 1, nstamp, nxt);
         }
         // Unanchored search: every position may start a new match.
-        add(add, start_, pos + 1, nstamp, nxt);
+        add(start_, pos + 1, nstamp, nxt);
         cur.swap(nxt);
         stamp = nstamp;
     }

@@ -11,6 +11,51 @@ static const char *const kScanPageLabels[] = {"A4", "Letter", "Image size"};
 
 static bool scan_add_path(app *a, const char *path);
 
+// The preview is rebuilt only when the active page or its processing changes.
+// Without the revision, the cropper re-decoded the full image every frame.
+static struct {
+    const app *owner;
+    int page;
+    bool crop;
+    bool failed;
+    uint64_t ops;
+} s_scan_tex_cache;
+
+static uint64_t scan_hash_u32(uint64_t hash, uint32_t value) {
+    for (int i = 0; i < 4; i++) {
+        hash ^= (value >> (i * 8)) & 0xffu;
+        hash *= 1099511628211ull;
+    }
+    return hash;
+}
+
+static uint32_t scan_float_bits(float value) {
+    uint32_t bits;
+    memcpy(&bits, &value, sizeof bits);
+    return bits;
+}
+
+static uint64_t scan_ops_hash(const jn_image_ops *ops, bool crop) {
+    uint64_t hash = 1469598103934665603ull;
+    hash = scan_hash_u32(hash, (uint32_t)ops->rotation);
+    hash = scan_hash_u32(hash, ops->autocrop != 0);
+    hash = scan_hash_u32(hash, ops->enhance != 0);
+    hash = scan_hash_u32(hash, ops->clear_shadow != 0);
+    hash = scan_hash_u32(hash, scan_float_bits(ops->strength));
+    hash = scan_hash_u32(hash, scan_float_bits(ops->region_x0));
+    hash = scan_hash_u32(hash, scan_float_bits(ops->region_y0));
+    hash = scan_hash_u32(hash, scan_float_bits(ops->region_x1));
+    hash = scan_hash_u32(hash, scan_float_bits(ops->region_y1));
+    // The cropper always works on the page before its crop.
+    if (!crop) {
+        hash = scan_hash_u32(hash, scan_float_bits(ops->crop_x0));
+        hash = scan_hash_u32(hash, scan_float_bits(ops->crop_y0));
+        hash = scan_hash_u32(hash, scan_float_bits(ops->crop_x1));
+        hash = scan_hash_u32(hash, scan_float_bits(ops->crop_y1));
+    }
+    return hash;
+}
+
 static void scan_release_texture(app *a) {
     if (a->scan_tex) {
         if (a->ndoomed < (int)(sizeof a->doomed / sizeof a->doomed[0])) a->doomed[a->ndoomed++] = a->scan_tex;
@@ -18,6 +63,7 @@ static void scan_release_texture(app *a) {
     }
     a->scan_tex_w = a->scan_tex_h = 0;
     a->scan_tex_page = -1;
+    memset(&s_scan_tex_cache, 0, sizeof s_scan_tex_cache);
 }
 
 void dialog_open_scan(app *a) {
@@ -330,6 +376,9 @@ static void images_step(cui_ctx *ui, app *a) {
                 for (int i = 0; i < JN_MAX_SCAN; i++)
                     if (a->scan_order[i] > index) a->scan_order[i]--;
                 scan_refresh_order(a);
+                // Pages above the removed one shift down, so the active index
+                // must follow the same page instead of pointing at its neighbour.
+                if (index < a->scan_active) a->scan_active--;
                 if (a->scan_active >= a->scan_count) a->scan_active = a->scan_count ? a->scan_count - 1 : 0;
                 scan_release_texture(a);
             }
@@ -357,31 +406,29 @@ static void page_list(cui_ctx *ui, app *a) {
     }
 }
 
-static void preview_texture(cui_ctx *ui, app *a) {
-    if (a->scan_active >= a->scan_count) return;
-    if (a->scan_tex && a->scan_tex_page == a->scan_active) return;
-    jn_scan_page page = scan_page(a, a->scan_active);
-    jn_bitmap bitmap = {0};
-    jn_status st = jn_scan_preview(a->lib, &page, 1200, &bitmap);
-    if (st.code != JN_OK) {
-        app_status(a, st.msg);
-        return;
-    }
-    scan_release_texture(a);
-    a->scan_tex = cui_image_create(ui, bitmap.width, bitmap.height, bitmap.pixels);
-    a->scan_tex_w = bitmap.width;
-    a->scan_tex_h = bitmap.height;
-    a->scan_tex_page = a->scan_active;
-}
-
-// The cropper works on the processed page before its crop, so dragging a
+// Rebuilds the preview only when the active page, its processing or the view
+// changes. In crop mode the page is shown before its crop, so a dragged
 // rectangle maps straight onto the normalized ops fields.
-static void crop_texture(cui_ctx *ui, app *a) {
+static void scan_ensure_preview(cui_ctx *ui, app *a, bool crop) {
+    if (a->scan_active >= a->scan_count) return;
+    const uint64_t ops = scan_ops_hash(&a->scan_ops[a->scan_active], crop);
+    if (s_scan_tex_cache.owner == a && s_scan_tex_cache.page == a->scan_active &&
+        s_scan_tex_cache.crop == crop && s_scan_tex_cache.ops == ops &&
+        (a->scan_tex || s_scan_tex_cache.failed))
+        return;
     jn_scan_page page = scan_page(a, a->scan_active);
-    page.ops.crop_x0 = page.ops.crop_y0 = page.ops.crop_x1 = page.ops.crop_y1 = 0;
+    if (crop) page.ops.crop_x0 = page.ops.crop_y0 = page.ops.crop_x1 = page.ops.crop_y1 = 0;
     jn_bitmap bitmap = {0};
     jn_status st = jn_scan_preview(a->lib, &page, 1200, &bitmap);
     if (st.code != JN_OK) {
+        // Remember the failure: retrying the blocking decode every frame while
+        // the wizard is open would freeze the UI on an unreadable image.
+        scan_release_texture(a);
+        s_scan_tex_cache.owner = a;
+        s_scan_tex_cache.page = a->scan_active;
+        s_scan_tex_cache.crop = crop;
+        s_scan_tex_cache.ops = ops;
+        s_scan_tex_cache.failed = true;
         app_status(a, st.msg);
         return;
     }
@@ -390,13 +437,17 @@ static void crop_texture(cui_ctx *ui, app *a) {
     a->scan_tex_w = bitmap.width;
     a->scan_tex_h = bitmap.height;
     a->scan_tex_page = a->scan_active;
+    s_scan_tex_cache.owner = a;
+    s_scan_tex_cache.page = a->scan_active;
+    s_scan_tex_cache.crop = crop;
+    s_scan_tex_cache.ops = ops;
+    s_scan_tex_cache.failed = a->scan_tex == 0;
 }
 
 static void process_step(cui_ctx *ui, app *a) {
     if (a->scan_count == 0) return;
     if (a->scan_active >= a->scan_count) a->scan_active = 0;
-    if (a->scan_crop_mode) crop_texture(ui, a);
-    else preview_texture(ui, a);
+    scan_ensure_preview(ui, a, a->scan_crop_mode);
     cui_row(ui, .gap = 14, .width = CUI_FILL) {
         page_list(ui, a);
         cui_column(ui, .gap = 8, .width = CUI_FILL) {
@@ -449,10 +500,9 @@ static void process_step(cui_ctx *ui, app *a) {
                 scan_release_texture(a);
             }
             float strength = ops->strength;
-            if (cui_slider(ui, "Strength", &strength, 0.0f, 1.0f, .step = 0.05f, .show_value = true)) {
+            // The cached preview keys on this value, so it rebuilds next frame.
+            if (cui_slider(ui, "Strength", &strength, 0.0f, 1.0f, .step = 0.05f, .show_value = true))
                 ops->strength = strength;
-                scan_release_texture(a);
-            }
             cui_separator(ui);
             bool crop_mode = a->scan_crop_mode;
             if (cui_button(ui, crop_mode ? "Done cropping###scan-crop-toggle" : "Crop…###scan-crop-toggle",
@@ -500,7 +550,7 @@ static void pdf_step(cui_ctx *ui, app *a) {
     cui_row(ui, .gap = 14, .width = CUI_FILL) {
         page_list(ui, a);
         cui_column(ui, .gap = 10, .width = CUI_FILL) {
-            preview_texture(ui, a);
+            scan_ensure_preview(ui, a, false);
             if (a->scan_tex)
                 cui_image(ui, a->scan_tex, .width = CUI_FILL, .height = CUI_PX(320), .radius = 6);
             else

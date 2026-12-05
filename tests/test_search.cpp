@@ -1,5 +1,7 @@
 #include "doctest.h"
 
+#include <algorithm>
+
 #include "search/search_service.h"
 #include "test_util.h"
 
@@ -31,6 +33,13 @@ struct Corpus {
         (void)date;
     }
 };
+
+std::vector<std::string> hit_titles(const SearchPage& page) {
+    std::vector<std::string> out;
+    out.reserve(page.hits.size());
+    for (const auto& hit : page.hits) out.push_back(hit.title);
+    return out;
+}
 }
 
 TEST_CASE("search ranking prefers a title match over body matches") {
@@ -40,6 +49,65 @@ TEST_CASE("search ranking prefers a title match over body matches") {
     REQUIRE(page);
     REQUIRE(page->hits.size() == 3);
     CHECK(page->hits[0].title == "Budget report");
+}
+
+TEST_CASE("sort names honour a leading '-' for descending order") {
+    Corpus c;
+    SearchService service(*c.repo);
+    auto titles_for = [&](const char* sort) {
+        auto page = service.search("", 0, 10, 0, 0, sort);
+        REQUIRE(page);
+        return hit_titles(*page);
+    };
+    CHECK(titles_for("title") == std::vector<std::string>{"Budget report", "Invoice March", "Meeting notes",
+                                                         "Photo of office"});
+    CHECK(titles_for("-title") == std::vector<std::string>{"Photo of office", "Meeting notes", "Invoice March",
+                                                          "Budget report"});
+    CHECK(titles_for("size") == std::vector<std::string>{"Photo of office", "Invoice March", "Budget report",
+                                                        "Meeting notes"});
+    CHECK(titles_for("-size") == std::vector<std::string>{"Meeting notes", "Budget report", "Invoice March",
+                                                         "Photo of office"});
+    CHECK(titles_for("added") == std::vector<std::string>{"Meeting notes", "Invoice March", "Budget report",
+                                                         "Photo of office"});
+    CHECK(titles_for("-added") == std::vector<std::string>{"Photo of office", "Budget report", "Invoice March",
+                                                          "Meeting notes"});
+}
+
+TEST_CASE("paginated sort does not repeat or skip rows") {
+    TempDir dir;
+    auto repo = make_sqlite_repo();
+    REQUIRE(repo->open(dir.path / "library.db"));
+    struct Row {
+        const char* title;
+        int64_t size;
+        const char* added;
+    };
+    const Row rows[] = {
+        {"Alpha", 300, "2025-01-01T00:00:00Z"},   {"Bravo", 100, "2025-02-01T00:00:00Z"},
+        {"Charlie", 300, "2025-03-01T00:00:00Z"}, {"Delta", 200, "2025-04-01T00:00:00Z"},
+        {"Echo", 100, "2025-05-01T00:00:00Z"},    {"Foxtrot", 300, "2025-06-01T00:00:00Z"},
+    };
+    for (int i = 0; i < 6; i++) {
+        Document d = make_doc(std::string(64, static_cast<char>('a' + i)), rows[i].title);
+        d.size_bytes = rows[i].size;
+        d.added_at = rows[i].added;
+        d.modified_at = d.added_at;
+        REQUIRE(repo->insert_document(d, DocText{}, {}));
+    }
+
+    SearchService service(*repo);
+    auto full = service.search("", 0, 10, 0, 0, "size");
+    REQUIRE(full);
+    REQUIRE(full->hits.size() == 6);
+
+    std::vector<std::string> paged;
+    for (int offset = 0; offset < 6; offset += 2) {
+        auto page = service.search("", offset, 2, 0, 0, "size");
+        REQUIRE(page);
+        CHECK(page->total == 6);
+        for (const auto& hit : page->hits) paged.push_back(hit.title);
+    }
+    CHECK(paged == hit_titles(*full));
 }
 
 TEST_CASE("phrase, exclusion and prefix queries") {
@@ -93,4 +161,134 @@ TEST_CASE("Turkish folding works through the whole search stack") {
     CHECK(service.search("cagri", 0, 10)->total == 1);
     CHECK(service.search("istanbul", 0, 10)->total == 1);
     CHECK(service.search("sehir", 0, 10)->total == 1);
+}
+
+TEST_CASE("trigram name hits respect category, trash and status filters") {
+    TempDir dir;
+    auto repo = make_sqlite_repo();
+    REQUIRE(repo->open(dir.path / "library.db"));
+    auto finance = repo->create_category("Finance", std::nullopt);
+    REQUIRE(finance);
+    auto other = repo->create_category("Other", std::nullopt);
+    REQUIRE(other);
+
+    auto add = [&](char c, const char* name, std::optional<int64_t> category, bool trashed = false) {
+        Document d = make_doc(std::string(64, c), std::string("Doc ") + c);
+        d.orig_name = name;
+        DocText t;
+        t.body = "unrelated";
+        auto id = repo->insert_document(d, t, {});
+        REQUIRE(id);
+        if (category) REQUIRE(repo->set_category(*id, *category));
+        if (trashed) REQUIRE(repo->set_status(*id, "trashed"));
+        return *id;
+    };
+
+    const int64_t in_category = add('a', "zebrafish-one.jpg", *finance);
+    add('b', "zebrafish-two.jpg", *other);
+    const int64_t trashed = add('c', "zebrafish-three.jpg", *finance, true);
+
+    SearchService service(*repo);
+    auto category_page = service.search("zebr", 0, 10, *finance);
+    REQUIRE(category_page);
+    CHECK(category_page->total == 1);
+    REQUIRE(category_page->hits.size() == 1);
+    CHECK(category_page->hits[0].id == in_category);
+
+    auto active_page = service.search("zebr", 0, 10);
+    REQUIRE(active_page);
+    CHECK(active_page->total == 2);
+    for (const auto& hit : active_page->hits) CHECK(hit.id != trashed);
+
+    auto trash_page = service.search("in:trash zebr", 0, 10);
+    REQUIRE(trash_page);
+    CHECK(trash_page->total == 1);
+    REQUIRE(trash_page->hits.size() == 1);
+    CHECK(trash_page->hits[0].id == trashed);
+}
+
+TEST_CASE("trigram results page without repeating or over-counting") {
+    TempDir dir;
+    auto repo = make_sqlite_repo();
+    REQUIRE(repo->open(dir.path / "library.db"));
+    const char* names[] = {"zebr-one.jpg", "zebr-two.jpg", "zebr-three.jpg", "zebr-four.jpg",
+                           "zebr-five.jpg"};
+    std::vector<int64_t> ids;
+    for (int i = 0; i < 5; i++) {
+        Document d = make_doc(std::string(64, static_cast<char>('a' + i)), "Doc " + std::to_string(i));
+        d.orig_name = names[i];
+        DocText t;
+        t.body = "unrelated";
+        auto id = repo->insert_document(d, t, {});
+        REQUIRE(id);
+        ids.push_back(*id);
+    }
+
+    SearchService service(*repo);
+    std::vector<int64_t> seen;
+    for (int offset = 0; offset < 6; offset += 2) {
+        auto page = service.search("zebr", offset, 2);
+        REQUIRE(page);
+        CHECK(page->total == 5);
+        for (const auto& hit : page->hits) {
+            CHECK(std::find(seen.begin(), seen.end(), hit.id) == seen.end());
+            seen.push_back(hit.id);
+        }
+    }
+    std::sort(seen.begin(), seen.end());
+    std::sort(ids.begin(), ids.end());
+    CHECK(seen == ids);
+}
+
+TEST_CASE("merged trigram hits stay within the page limit") {
+    TempDir dir;
+    auto repo = make_sqlite_repo();
+    REQUIRE(repo->open(dir.path / "library.db"));
+
+    // FTS matches: the body word "budget" is indexed, the filename is not.
+    std::vector<int64_t> fts_ids;
+    for (int i = 0; i < 3; i++) {
+        Document d = make_doc(std::string(64, static_cast<char>('a' + i)), "Budget " + std::to_string(i));
+        d.orig_name = "report-" + std::to_string(i) + ".pdf";
+        DocText t;
+        t.body = "budget review";
+        auto id = repo->insert_document(d, t, {});
+        REQUIRE(id);
+        fts_ids.push_back(*id);
+    }
+
+    // Trigram-only matches: the name contains "budget", neither title nor body does.
+    std::vector<int64_t> name_ids;
+    for (int i = 0; i < 5; i++) {
+        Document d = make_doc(std::string(64, static_cast<char>('k' + i)), "Notes " + std::to_string(i));
+        d.orig_name = "budget-" + std::to_string(i) + ".jpg";
+        DocText t;
+        t.body = "unrelated";
+        auto id = repo->insert_document(d, t, {});
+        REQUIRE(id);
+        name_ids.push_back(*id);
+    }
+
+    SearchService service(*repo);
+    std::vector<int64_t> seen;
+    bool mixed_page = false;
+    for (int offset = 0; offset < 8; offset += 2) {
+        auto page = service.search("budget", offset, 2);
+        REQUIRE(page);
+        CHECK(page->total == 8);
+        CHECK(page->hits.size() <= 2u);
+        int fts_on_page = 0;
+        for (const auto& hit : page->hits) {
+            CHECK(std::find(seen.begin(), seen.end(), hit.id) == seen.end());
+            seen.push_back(hit.id);
+            if (std::find(fts_ids.begin(), fts_ids.end(), hit.id) != fts_ids.end()) fts_on_page++;
+        }
+        if (fts_on_page > 0 && fts_on_page < static_cast<int>(page->hits.size())) mixed_page = true;
+    }
+    std::vector<int64_t> expected = fts_ids;
+    expected.insert(expected.end(), name_ids.begin(), name_ids.end());
+    std::sort(expected.begin(), expected.end());
+    std::sort(seen.begin(), seen.end());
+    CHECK(seen == expected);
+    CHECK(mixed_page);
 }

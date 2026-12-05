@@ -19,8 +19,12 @@ public:
     explicit JobQueue(int workers);
     ~JobQueue();
 
-    // Returns a job id. The key is used for cancellation of superseded work.
-    uint64_t post(std::string key, std::function<void(std::stop_token)> fn);
+    // Returns a job id, or 0 when the pool is stopping and the job was dropped.
+    // The key is used for cancellation of superseded work. `cleanup` runs
+    // whenever the job leaves the queue, including when it is skipped because
+    // its token was cancelled, so callers can release per-job bookkeeping.
+    uint64_t post(std::string key, std::function<void(std::stop_token)> fn,
+                  std::function<void()> cleanup = {});
     void cancel(std::string_view key);
     void cancel_prefix(std::string_view prefix);
     void cancel_all();

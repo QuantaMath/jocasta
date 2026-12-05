@@ -13,6 +13,12 @@ struct ImageOps {
     bool enhance = false;        // auto-levels and a little contrast
     bool clear_shadow = false;   // flatten uneven lighting (phone photos)
     float strength = 0.6f;       // 0..1 for enhance and clear_shadow
+    float enhance_strength = 0.0f;  // 0 uses `strength`, so old callers keep their look
+    float brightness = 0.0f;        // -1..1 added to every channel; 0 leaves it alone
+    // Four corners of a photographed page, normalized and clockwise from the
+    // top left. Warped onto a straight rectangle before anything else so the
+    // paper fills the frame; all zero means off.
+    float quad[8] = {0, 0, 0, 0, 0, 0, 0, 0};
     // One sub-document inside a scan that holds several. Normalized, in the
     // rotated frame; empty means the whole image.
     float region_x0 = 0.0f, region_y0 = 0.0f, region_x1 = 0.0f, region_y1 = 0.0f;
@@ -21,12 +27,21 @@ struct ImageOps {
 
     bool has_region() const { return region_x1 > region_x0 && region_y1 > region_y0; }
     bool has_crop() const { return crop_x1 > crop_x0 && crop_y1 > crop_y0; }
+    bool has_quad() const {
+        for (float v : quad)
+            if (v != 0.0f) return true;
+        return false;
+    }
 };
 
-// Applies the enabled steps in a fixed order: rotate, region, autocrop,
-// clear_shadow, enhance, crop. Returns an error only when the result would be
-// empty.
+// Applies the enabled steps in a fixed order: rotate, quad, region, autocrop,
+// clear_shadow, enhance, brightness, crop. Returns an error only when the
+// result would be empty.
 Status process_image(Bitmap& bitmap, const ImageOps& ops);
+
+// Warps the quadrilateral (four normalized corners, clockwise from the top
+// left) onto a straight rectangle of the same average side lengths.
+Status warp_quad(Bitmap& bitmap, const float (&quad)[8]);
 
 // Keeps the normalized rectangle and drops the rest.
 Status crop_region(Bitmap& bitmap, float x0, float y0, float x1, float y1);

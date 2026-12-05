@@ -120,6 +120,10 @@ struct SearchPage {
     std::string query;
 };
 
+// Result totals above this are reported as the cap so a common word does not
+// pay a full FTS scan just for a number the UI rounds to "10000+".
+inline constexpr int kSearchTotalCap = 10000;
+
 struct ListSpec {
     std::string status = "active";   // active | trashed
     std::optional<int64_t> category_id;
@@ -184,6 +188,11 @@ public:
     virtual Result<SearchPage> search(const ParsedQuery& query, int offset, int limit) = 0;
     virtual Result<SearchPage> list(const ListSpec& spec) = 0;
     virtual Result<SearchPage> name_fragment(std::string_view fragment, int limit) = 0;
+    // Filtered, paged trigram lookup used to extend a simple-token search.
+    virtual Result<SearchPage> name_fragment(const ParsedQuery& query, int offset, int limit) {
+        (void)offset;
+        return name_fragment(query.name_fragment, limit);
+    }
 
     virtual Result<std::vector<Category>> categories() = 0;
     virtual Result<int64_t> create_category(std::string_view name, std::optional<int64_t> parent) = 0;

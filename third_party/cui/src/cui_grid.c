@@ -317,11 +317,12 @@ bool cui_data_grid_row(cui_ctx *ui, int row) {
         clicked = true;
         if (st->edit_row < 0) ui->focus = b->id;   /* a cell editor that just opened keeps the focus */
         if (b->o.selected) {
-            if (ui->mods & CUI_MOD_SHIFT) {
+            int mods = r.keyboard_activate ? ui->mods : ui->click_mods;
+            if (mods & CUI_MOD_SHIFT) {
                 int a = st->anchor < 0 ? row : st->anchor;
                 int lo = CUI_MIN(a, row), hi = CUI_MAX(a, row);
                 for (int k = 0; k < b->nrows; k++) b->o.selected[k] = k >= lo && k <= hi;
-            } else if (ui->mods & CUI_MOD_PRIMARY) {
+            } else if (mods & CUI_MOD_PRIMARY) {
                 b->o.selected[row] = !b->o.selected[row];
                 st->anchor = row;
             } else {
@@ -365,11 +366,22 @@ bool cui_data_grid_row(cui_ctx *ui, int row) {
         cui__open(ui, cell);
         cui_id cid = rid ^ 0xC4Eu;
         cui_interact cr = cui__interact(ui, cid, 0);
-        if (cr.clicked) { b->o.selected[row] = !b->o.selected[row]; st->anchor = row; }
+        if (cr.clicked) {
+            int mods = cr.keyboard_activate ? ui->mods : ui->click_mods;
+            if ((mods & CUI_MOD_SHIFT) && st->anchor >= 0) {
+                int lo = CUI_MIN(st->anchor, row), hi = CUI_MAX(st->anchor, row);
+                for (int k = 0; k < b->nrows; k++) b->o.selected[k] = k >= lo && k <= hi;
+            } else {
+                b->o.selected[row] = !b->o.selected[row];
+                st->anchor = row;
+            }
+            if (b->o.anchor) *b->o.anchor = st->anchor;
+        }
         cui__grid_checkbox(ui, cid, b->o.selected[row], false);
         if (cr.hovered) cui__set_cursor(ui, CUI_CURSOR_HAND);
         cui__close(ui);
     }
+    ui->last_id = rid;   /* a context menu right after the row anchors to it */
     return clicked;
 }
 
@@ -561,6 +573,8 @@ bool cui_tree_cell(cui_ctx *ui, const char *label, int depth, bool has_children,
 
 static int cui__popcount(uint32_t v) { int n = 0; while (v) { n += v & 1; v >>= 1; } return n; }
 
+static bool f_has_values(const cui_filter_field *f) { return f->options && f->option_count > 0; }
+
 typedef struct { uint32_t active; } cui__filter_bar_state;   /* fields shown as chips even with nothing picked */
 
 /** Draw filter chips and open the new chip's value list when a field is added. */
@@ -586,12 +600,18 @@ bool cui_filter_bar(cui_ctx *ui, const char *id_str, const cui_filter_field *fie
         if (cui__text_field(ui, cui_make_id(ui, "#search"), search, search_cap, &io, false, 0, CUI_ICON_SEARCH) & CUI_CHANGED) changed = true;
     }
     for (int k = 0; k < count; k++) {
-        if (!selected[k] && !(st->active & (1u << k))) continue;
         const cui_filter_field *f = &fields[k];
         cui_push_id_int(ui, k);
         cui_id cid = cui_make_id(ui, "chip");
         cui_id pid = cid ^ 0x3E40u;
         cui_popup *p = cui__popup_get(ui, pid, true);
+        /* A chip with nothing picked and no open value list is gone: the
+           caller cleared the filter behind the widget's back. */
+        if (!selected[k] && (!(st->active & (1u << k)) || !(p && p->open))) {
+            st->active &= ~(1u << k);
+            cui_pop_id(ui);
+            continue;
+        }
         cui_interact r = cui__interact(ui, cid, CUI_IF_FOCUSABLE);
         if (r.clicked && p) { cui__popup_set(ui, pid, !p->open); p->at_mouse = false; }
         float hv_v = cui__hover_fade(ui, cid, (r.hovered || (p && p->open)), CUI__T_HOVER), *hv = &hv_v;
@@ -659,10 +679,12 @@ bool cui_filter_bar(cui_ctx *ui, const char *id_str, const cui_filter_field *fie
     mo.icon = CUI_ICON_FILTER; mo.variant = CUI_BUTTON_GHOST;
     int avail = 0;
     int added = -1;
-    for (int k = 0; k < count; k++) if (!selected[k] && !(st->active & (1u << k))) avail++;
+    /* A field with no values would open an empty list, so it is not offered. */
+    for (int k = 0; k < count; k++)
+        if (f_has_values(&fields[k]) && !selected[k] && !(st->active & (1u << k))) avail++;
     if (avail > 0 && cui_menu_begin(ui, "Filter##add", &mo)) {
         for (int k = 0; k < count; k++) {
-            if (selected[k] || (st->active & (1u << k))) continue;
+            if (!f_has_values(&fields[k]) || selected[k] || (st->active & (1u << k))) continue;
             cui_menu_item_opts io;
             memset(&io, 0, sizeof io);
             io.icon = fields[k].icon;

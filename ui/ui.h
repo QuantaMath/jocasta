@@ -21,6 +21,7 @@
 #define JN_MAX_RULES 64
 #define JN_FIND_HITS 128
 #define JN_MAX_SCAN 64
+#define JN_THUMB_MISS 128
 
 typedef struct page_tex {
     cui_texture tex;
@@ -59,6 +60,7 @@ typedef struct doc_tab {
     int find_count;
     jn_rect hits[JN_FIND_HITS];
     uint64_t find_gen;
+    uint64_t copy_gen;
     cui_rect last_rect;
     bool info_loaded;
     char goto_buf[16];
@@ -95,8 +97,17 @@ typedef struct app {
     int view_mode;        /* 0 all, 1 inbox, 2 recent, 3 trash */
     jn_id cat_filter;
     jn_id tag_filter;
+    int type_filter;      /* 0 any, 1 PDF, 2 image, 3 text, 4 video, 5 audio */
+    int date_filter;      /* 0 any, 1 today, 2 last 7 days, 3 this month, 4 this year */
+    uint32_t filter_mask[4]; /* chips: type, category, tag, date */
+    int ctx_row;          /* list row owning the context menu, -1 for none */
+    int ctx_index;        /* grid card owning the context menu, -1 for none */
+    char page_jump[16];   /* page number typed into the jump field */
     char q[256];
     char search_text[256];
+    char pending_q[256];
+    double search_due_at;
+    bool search_waiting;
     uint64_t gen;
     jn_hit hits[JN_MAX_HITS];
     int nhits;
@@ -107,6 +118,8 @@ typedef struct app {
     bool selected[JN_MAX_HITS];
     int sel_anchor;       /* row Shift ranges start from, -1 for none */
     int sort_mode;        /* 0 relevance, 1 added, 2 title, 3 size, 4 date */
+    int sort_dir;         /* 0 ascending, 1 descending */
+    cui_table_sort grid_sort;   /* list header column and direction */
     int grid_mode;        /* 0 list, 1 thumbnails */
     int cursor;
     double last_click_at;
@@ -239,6 +252,26 @@ typedef struct app {
     bool scan_pdf_per_page;        /* one PDF per page instead of a single file */
     float scan_sensitivity;        /* how faint a sheet edge detection accepts */
 
+    /* Image edit dialog: a cleaned copy is saved as a new document. */
+    bool dlg_edit_image;
+    jn_id edit_image_id;
+    char edit_image_path[1024];
+    jn_image_ops edit_image_ops;
+    cui_texture edit_image_tex;
+    int edit_image_w, edit_image_h;
+    bool edit_image_dirty;         /* the preview no longer matches the ops */
+    bool edit_image_failed;
+    int edit_image_mode;           /* 0 preview, 1 crop, 2 straighten */
+    cui_rect edit_image_rect;      /* cropper rect in preview pixels */
+    cui_texture edit_image_src_tex; /* the page before the straighten, for the corners */
+    int edit_image_src_w, edit_image_src_h;
+    bool edit_image_src_dirty;
+    float edit_image_quad[8];      /* page corners, normalized, clockwise from top left */
+    bool edit_image_warp;          /* the corners are applied on save */
+    int edit_image_corner;         /* the corner being dragged, -1 for none */
+    bool edit_image_auto;          /* the cleaning amounts are the defaults */
+    uint64_t edit_save_gen;        /* generation of the pending save, 0 for none */
+
     char toast[256];
     int toast_tone;
     int toast_handle;
@@ -264,8 +297,10 @@ typedef struct app {
     int thumb_version;
     int sort_pending;
     int pending_jobs_hint;
-    thumb_entry thumbs[48];
+    thumb_entry thumbs[128];
     int nthumbs;
+    struct { jn_id id; double retry_at; } thumb_miss[JN_THUMB_MISS];
+    int nthumb_miss;
     uint64_t thumb_tick;
     cui_texture doomed[128];
     int ndoomed;
@@ -285,7 +320,33 @@ int app_selected_count(app *a);
 void app_select_click(app *a, int index, int mods);
 void app_select_all(app *a, bool value);
 const char *app_query_with_filters(app *a, char *buf, size_t cap);
-const char *sort_name(int mode);
+const char *app_sort_name(const app *a);
+/* View preferences live in a per-user file; loading validates every field. */
+void app_load_view_prefs(app *a);
+void app_save_view_prefs(app *a);
+int app_page_count(app *a);
+void app_go_page(app *a, int page);
+void app_set_page_size(app *a, int size);
+/* Masks mirror the four filter fields; applying keeps only the lowest bit so
+ * the bar and the backend stay single-select. */
+void app_sync_filter_masks(app *a);
+void app_apply_filter_masks(app *a);
+void app_clear_filters(app *a);
+void app_copy_path(app *a, jn_id id);
+/* One path per line, in selection order. */
+void app_copy_paths(app *a, const jn_id *ids, int count);
+void app_reveal_path(app *a, jn_id id);
+/* Move a set to trash as one undo step; returns how many moved. */
+int app_trash_ids(app *a, const jn_id *ids, int count);
+void app_trash_one(app *a, jn_id id);
+void app_restore_one(app *a, jn_id id);
+void app_request_search(app *a, const char *text);
+void app_search_now(app *a);
+void app_tick_search(app *a);
+bool app_thumb_should_try(app *a, jn_id id);
+void app_thumb_missing(app *a, jn_id id);
+void app_thumb_ready(app *a, jn_id id);
+void app_thumb_reset(app *a);
 void app_open_settings(app *a);
 void app_switch_library(app *a, const char *root);
 void app_open_doc(app *a, jn_id id);
@@ -296,6 +357,10 @@ void app_undo(app *a);
 void app_push_undo(app *a, int kind, jn_id doc, jn_id prev_cat, const char *prev_tags);
 /* Kind 1 for a whole selection: Undo restores every document in it. */
 void app_push_undo_many(app *a, const jn_id *docs, int count);
+/* Restore a set of trashed documents; returns how many succeeded. */
+int app_restore_ids(app *a, const jn_id *ids, int count);
+/* Restore every selected trashed document; returns how many succeeded. */
+int app_restore_selected(app *a);
 void app_set_theme(app *a, bool dark);
 void app_load_rules(app *a);
 void app_reload_audit(app *a);
@@ -335,6 +400,11 @@ void dialog_open_scan(app *a);
 void dialog_open_scan_docs(app *a, const jn_id *ids, int count);
 void scan_dialog_draw(cui_ctx *ui, app *a);
 void app_scan_events(app *a, const jn_event *ev);
+
+/* dialog_image_edit.c ------------------------------------------------------ */
+/* Opens the editor for a stored image; edits are saved as a new document. */
+void dialog_open_image_edit(app *a, jn_id id);
+void edit_image_dialog_draw(cui_ctx *ui, app *a);
 void commands_draw(cui_ctx *ui, app *a);
 /* Shared by the dialogs: category labels and id lookup. */
 void categories_options(app *a, const char *const **items, int *count, jn_id **ids, int include_none,

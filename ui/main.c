@@ -48,6 +48,11 @@ static void handle_events(app *a) {
                 app_refresh_lists(a);
                 app_trigger_search(a);
                 a->stats_loaded = false;
+                // An image edit save ends with the same event; show its result.
+                if (a->edit_save_gen && ev->generation == a->edit_save_gen) {
+                    a->edit_save_gen = 0;
+                    if (ev->code == 0 && ev->document_id > 0) app_open_doc(a, ev->document_id);
+                }
                 break;
             case JN_EVENT_SEARCH_DONE: {
                 if (ev->generation != a->gen) break;
@@ -88,11 +93,13 @@ static void handle_events(app *a) {
                 if (ev->code != 0) app_status(a, ev->message);
                 break;
             case JN_EVENT_THUMB_READY:
+                app_thumb_ready(a, ev->document_id);
                 break;
             case JN_EVENT_INDEX_DONE:
                 if (!a->importing) app_trigger_search(a);
                 break;
             case JN_EVENT_JOB_ERROR:
+                app_print_events(a, ev);
                 app_status(a, ev->message);
                 break;
             case JN_EVENT_PRINT_PROGRESS:
@@ -103,10 +110,40 @@ static void handle_events(app *a) {
             case JN_EVENT_SCAN_DONE:
                 app_scan_events(a, ev);
                 break;
+            case JN_EVENT_COPY_TEXT_DONE: {
+                doc_tab *tab = NULL;
+                for (int k = 0; k < a->ntab; k++) {
+                    if (a->tabs[k].doc_id == ev->document_id) {
+                        tab = &a->tabs[k];
+                        break;
+                    }
+                }
+                if (!tab || !tab->view || tab->copy_gen != ev->generation) break;
+                static char text[1 << 20];
+                jn_status st = jn_view_take_page_text(tab->view, ev->generation, text, sizeof text);
+                if (st.code == JN_PENDING) break;
+                if (st.code != JN_OK) {
+                    app_notify(a, st.msg, CUI_TONE_DANGER);
+                    break;
+                }
+                if (text[0]) {
+                    cui_set_clipboard_text(cui_app_ui(a->window), text);
+                    app_notify(a, "Page text copied", CUI_TONE_SUCCESS);
+                } else {
+                    app_notify(a, "This page has no text layer", CUI_TONE_WARNING);
+                }
+                break;
+            }
             default:
                 break;
         }
     }
+}
+
+static bool any_dialog_open(const app *a) {
+    return a->dlg_edit || a->dlg_bulk || a->dlg_newcat || a->dlg_settings || a->dlg_help ||
+           a->dlg_rules || a->dlg_integrity || a->dlg_audit || a->dlg_about || a->dlg_print ||
+           a->dlg_scan || a->dlg_edit_image || a->palette_open;
 }
 
 static void handle_shortcuts(cui_ctx *ui, app *a) {
@@ -123,7 +160,10 @@ static void handle_shortcuts(cui_ctx *ui, app *a) {
     if (cui_shortcut(ui, CUI_MOD_PRIMARY | CUI_MOD_SHIFT, CUI_KEY_P) && !a->palette_open) dialog_open_scan(a);
     if (cui_shortcut(ui, 0, CUI_KEY_F1)) a->dlg_help = true;
     if (cui_shortcut(ui, CUI_MOD_PRIMARY | CUI_MOD_SHIFT, CUI_KEY_D)) app_set_theme(a, !a->dark);
-    if (cui_shortcut(ui, CUI_MOD_PRIMARY, CUI_KEY_G)) a->grid_mode = !a->grid_mode;
+    if (cui_shortcut(ui, CUI_MOD_PRIMARY, CUI_KEY_G)) {
+        a->grid_mode = !a->grid_mode;
+        app_save_view_prefs(a);
+    }
 
     if (a->active_tab >= 0) {
         doc_tab *t = &a->tabs[a->active_tab];
@@ -140,8 +180,7 @@ static void handle_shortcuts(cui_ctx *ui, app *a) {
                 t->find_count = 0;
                 snprintf(t->goto_buf, sizeof t->goto_buf, "%d", t->page + 1);
             }
-            if (cui_key_pressed(ui, CUI_KEY_ESCAPE) && !a->dlg_edit && !a->dlg_bulk && !a->dlg_rules &&
-                !a->dlg_integrity && !a->dlg_help && !a->dlg_settings && !a->dlg_print && !a->dlg_scan && !a->palette_open)
+            if (cui_key_pressed(ui, CUI_KEY_ESCAPE) && !any_dialog_open(a))
                 a->active_tab = -1;
         }
         return;
@@ -149,24 +188,26 @@ static void handle_shortcuts(cui_ctx *ui, app *a) {
 
     if (!typing) {
         if (cui_shortcut(ui, CUI_MOD_PRIMARY, CUI_KEY_A) && a->screen == 0) app_select_all(a, true);
-        if (cui_key_pressed(ui, CUI_KEY_ENTER) && a->preview_id) app_open_doc(a, a->preview_id);
-        if (cui_key_pressed(ui, CUI_KEY_DELETE)) {
-            jn_id trashed_ids[JN_MAX_HITS];
-            int trashed = 0;
-            for (int i = 0; i < a->nhits; i++) {
-                if (!a->selected[i]) continue;
-                if (jn_trash_doc(a->lib, a->hits[i].id).code == JN_OK)
-                    trashed_ids[trashed++] = a->hits[i].id;
-            }
-            if (trashed) {
-                app_push_undo_many(a, trashed_ids, trashed);
-                char msg[128];
-                snprintf(msg, sizeof msg, "%d document(s) moved to trash", trashed);
-                app_notify(a, msg, CUI_TONE_NEUTRAL);
-                snprintf(a->toast_action, sizeof a->toast_action, "Undo");
-                app_trigger_search(a);
-                app_refresh_lists(a);
-            }
+        if (cui_key_pressed(ui, CUI_KEY_ENTER)) {
+            bool cursor_row = a->screen == 0 && !any_dialog_open(a) &&
+                              a->cursor >= 0 && a->cursor < a->nhits;
+            if (cursor_row) app_open_doc(a, a->hits[a->cursor].id);
+            else if (a->preview_id) app_open_doc(a, a->preview_id);
+        }
+        if (a->view_mode == 3 && cui_shortcut(ui, CUI_MOD_PRIMARY | CUI_MOD_SHIFT, CUI_KEY_R))
+            app_restore_selected(a);
+        if (cui_key_pressed(ui, CUI_KEY_DELETE) && a->view_mode != 3) {
+            jn_id ids[JN_MAX_HITS];
+            int n = 0;
+            for (int i = 0; i < a->nhits && n < JN_MAX_HITS; i++)
+                if (a->selected[i]) ids[n++] = a->hits[i].id;
+            app_trash_ids(a, ids, n);
+        }
+        if (cui_key_pressed(ui, CUI_KEY_ESCAPE) && a->screen == 0 && !any_dialog_open(a) &&
+            (a->q[0] || a->search_text[0] || a->cat_filter || a->tag_filter ||
+             a->type_filter || a->date_filter || a->view_mode != 0)) {
+            app_clear_filters(a);
+            app_search_now(a);
         }
     }
 }
@@ -231,8 +272,8 @@ static void status_bar(cui_ctx *ui, app *a) {
 static void drain_global_drops(cui_ctx *ui, app *a) {
     int n = cui_dropped_file_count(ui);
     if (n <= 0) return;
-    if (n > 64) n = 64;
-    const char *paths[64];
+    if (n > 1024) n = 1024;
+    const char *paths[1024];
     for (int i = 0; i < n; i++) paths[i] = cui_dropped_file(ui, i);
     uint64_t batch = 0;
     if (jn_import_paths(a->lib, paths, n, 0, &batch).code == JN_OK) {
@@ -332,6 +373,7 @@ int main(int argc, char **argv) {
             }
         }
         handle_shortcuts(ui, &state);
+        app_tick_search(&state);
         state.pending_jobs_hint = jn_pending_jobs(lib);
 
         cui_column(ui, .width = CUI_FILL, .height = CUI_FILL, .gap = 0) {
@@ -366,6 +408,7 @@ int main(int argc, char **argv) {
         if (state.importing || state.pending_jobs_hint > 0 || state.ntab > 0)
             cui_request_wakeup(ui, 0.05f);
     }
+    app_save_view_prefs(&state);
     app_free(&state);
     jn_close(lib);
     cui_app_destroy(window);

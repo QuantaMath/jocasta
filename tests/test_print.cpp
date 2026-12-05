@@ -4,6 +4,7 @@
 #include <string>
 #include <vector>
 
+#include "pdf/build_pdf.h"
 #include "print/composer.h"
 #include "print/cups.h"
 #include "print/layout.h"
@@ -11,6 +12,28 @@
 
 using namespace jocasta;
 using namespace jocasta::test;
+
+namespace {
+
+Bitmap print_solid_bitmap(int width, int height, uint8_t r, uint8_t g, uint8_t b) {
+    Bitmap bitmap;
+    bitmap.width = width;
+    bitmap.height = height;
+    bitmap.stride = width * 4;
+    bitmap.pixels.assign(static_cast<size_t>(width) * height * 4, 0);
+    for (int y = 0; y < height; y++) {
+        for (int x = 0; x < width; x++) {
+            uint8_t* pixel = &bitmap.pixels[(static_cast<size_t>(y) * width + x) * 4];
+            pixel[0] = r;
+            pixel[1] = g;
+            pixel[2] = b;
+            pixel[3] = 255;
+        }
+    }
+    return bitmap;
+}
+
+}  // namespace
 
 TEST_CASE("paper sizes swap for landscape") {
     PrintOptions options;
@@ -174,6 +197,99 @@ TEST_CASE("sheet ranges parse, clamp and reject bad input") {
     CHECK_FALSE(parse_sheet_range("1;2", 5, out));
 }
 
+TEST_CASE("sheet ranges select and renumber the composed sheets") {
+    PrintOptions options;
+    options.paper = paper_from_kind(PaperKind::a4);
+    options.header_rule = false;
+    options.pages_per_sheet = 2;
+
+    std::vector<SourcePage> pages(4);
+    for (int i = 0; i < 4; i++) {
+        pages[static_cast<size_t>(i)].document_index = i;
+        pages[static_cast<size_t>(i)].width_mm = 100.0f;
+        pages[static_cast<size_t>(i)].height_mm = 100.0f;
+    }
+
+    options.sheet_range = "2";
+    CHECK(sheet_count_for(options, static_cast<int>(pages.size())) == 1);
+    SheetPlan plan = plan_sheet(options, pages, 0);
+    REQUIRE(plan.pages.size() == 2);
+    CHECK(plan.pages[0].document_index == 2);
+    CHECK(plan.pages[1].document_index == 3);
+
+    // The order of the range is the output order.
+    options.sheet_range = "2,1";
+    CHECK(sheet_count_for(options, static_cast<int>(pages.size())) == 2);
+    SheetPlan reordered = plan_sheet(options, pages, 0);
+    REQUIRE(reordered.pages.size() == 2);
+    CHECK(reordered.pages[0].document_index == 2);
+
+    // A range outside the job selects nothing.
+    options.sheet_range = "9";
+    CHECK(sheet_count_for(options, static_cast<int>(pages.size())) == 0);
+    CHECK(plan_sheet(options, pages, 0).pages.empty());
+}
+
+TEST_CASE("a sheet range limits the exported PDF") {
+    ComposeInput input;
+    input.sources.push_back({1, "sample", data_path("sample.pdf")});
+    input.options.paper = paper_from_kind(PaperKind::a4);
+    input.options.header_rule = false;
+    auto pages = collect_pages(input);
+    REQUIRE(pages);
+    REQUIRE(pages->size() == 2);
+
+    input.options.sheet_range = "2";
+    TempDir dir;
+    auto ranged = dir.path / "ranged.pdf";
+    REQUIRE(write_pdf(input, *pages, ranged));
+
+    ComposeInput probe;
+    probe.sources.push_back({1, "probe", ranged});
+    auto reopened = collect_pages(probe);
+    REQUIRE(reopened);
+    CHECK(reopened->size() == 1);
+}
+
+TEST_CASE("fill pages are clipped to their N-up cell") {
+    TempDir dir;
+    auto source = dir.path / "wide.pdf";
+    PdfBuildOptions build;
+    build.sizing = PageSizing::image_size;
+    REQUIRE(write_image_pdf({print_solid_bitmap(400, 100, 220, 20, 20)}, build, source));
+
+    ComposeInput input;
+    input.sources.push_back({1, "wide", source});
+    input.options.paper = paper_from_kind(PaperKind::a4);
+    input.options.header_rule = false;
+    input.options.pages_per_sheet = 4;
+    input.options.fit = FitMode::fill;
+    input.options.margins = {10.0f, 10.0f, 10.0f, 10.0f};
+
+    auto pages = collect_pages(input);
+    REQUIRE(pages);
+    auto preview = render_sheet(input, *pages, 0, 96);
+    REQUIRE(preview);
+
+    auto pixel = [&](float x_mm, float y_mm) {
+        const int x = static_cast<int>(x_mm * 96.0f / 25.4f);
+        const int y = static_cast<int>(y_mm * 96.0f / 25.4f);
+        const size_t at = static_cast<size_t>(y) * static_cast<size_t>(preview->stride) +
+                          static_cast<size_t>(x) * 4;
+        return std::vector<uint8_t>(preview->pixels.begin() + at, preview->pixels.begin() + at + 3);
+    };
+
+    // Fill scales the wide page across the neighbouring cell; the clip keeps
+    // that overflow out, so only the top-left cell carries ink.
+    const auto inside = pixel(56.75f, 78.5f);
+    CHECK(inside[0] > 200);
+    CHECK(inside[1] < 80);
+    const auto neighbour = pixel(153.25f, 78.5f);
+    CHECK(neighbour[0] > 200);
+    CHECK(neighbour[1] > 200);
+    CHECK(neighbour[2] > 200);
+}
+
 TEST_CASE("chrome text expands placeholders") {
     std::string text = expand_chrome_text("{title} {date} page {page} of {pages} on {printer}", "Invoice", 2, 7,
                                           "Office", "2026-12-01");
@@ -240,7 +356,9 @@ TEST_CASE("lp arguments carry every selected option") {
     CHECK(joined.find("media=A4") != std::string::npos);
     CHECK(joined.find("landscape") != std::string::npos);
     CHECK(joined.find("number-up=4") != std::string::npos);
-    CHECK(joined.find("page-ranges=1-3") != std::string::npos);
+    // The sheet range is applied while composing, so lp must not filter the
+    // already-renumbered PDF again.
+    CHECK(joined.find("page-ranges=") == std::string::npos);
     CHECK(joined.find("ColorModel=Gray") != std::string::npos);
     CHECK(joined.find("sides=two-sided-long-edge") != std::string::npos);
     CHECK(joined.find("-t Quarterly report") != std::string::npos);

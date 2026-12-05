@@ -6,6 +6,7 @@
 // forms), groups, alternation, *, +, ?, {m}, {m,}, {m,n}. Byte-oriented.
 #pragma once
 
+#include <chrono>
 #include <cstdint>
 #include <string>
 #include <string_view>
@@ -21,7 +22,11 @@ public:
 
     static Result<Regex> compile(std::string_view pattern, bool case_insensitive = false);
     bool valid() const { return !program_.empty(); }
-    bool search(std::string_view text) const;
+    // Returns false early once `deadline` passes; callers that need a hard
+    // time bound pass their own. The default never aborts.
+    bool search(std::string_view text,
+                std::chrono::steady_clock::time_point deadline =
+                    std::chrono::steady_clock::time_point::max()) const;
 
 private:
     struct Range { uint32_t lo, hi; };

@@ -8,6 +8,7 @@
 #include <cstdio>
 #include <exception>
 #include <fstream>
+#include <limits>
 #include <random>
 #include <sstream>
 #include <thread>
@@ -145,11 +146,15 @@ const fs::path& Library::files_root() const {
 
 Status Library::open(const fs::path& root, LibraryConfig config) {
     if (open_) return Status::error(Error::conflict, "library is already open");
+    // Drop whatever an earlier failed open left behind.
+    close();
     std::error_code ec;
     root_ = fs::absolute(root, ec);
     if (ec) return Status::error(Error::io, "cannot resolve library path: " + ec.message());
     fs::create_directories(root_, ec);
     if (ec) return Status::error(Error::io, "cannot create library folder: " + ec.message());
+    if (!fs::is_directory(root_, ec) || ec)
+        return Status::error(Error::io, "library path is not a folder: " + root_.string());
 
     repo_ = make_sqlite_repo();
     if (auto st = repo_->open(root_ / "library.db"); !st) return st;
@@ -180,11 +185,17 @@ Status Library::open(const fs::path& root, LibraryConfig config) {
     open_ = true;
 
     // Resume persisted follow-up jobs. Interrupted ingest jobs are reported and
-    // dropped: the source path may no longer exist.
-    auto pending = repo_->pending_jobs(500);
-    if (pending) {
+    // dropped: the source path may no longer exist. pending_jobs() has no
+    // offset, so widen the window until every queued record has been seen.
+    std::set<int64_t> resumed;
+    for (int limit = 500;; limit = limit > std::numeric_limits<int>::max() / 2
+                                         ? std::numeric_limits<int>::max()
+                                         : limit * 2) {
+        auto pending = repo_->pending_jobs(limit);
+        if (!pending) break;
         const LibraryConfig cfg = config_snapshot();
         for (const JobRecord& job : *pending) {
+            if (!resumed.insert(job.id).second) continue;
             if (job.kind == "thumb" && job.document_id) {
                 int64_t id = *job.document_id;
                 jobs_->post("thumb:" + std::to_string(id),
@@ -212,7 +223,7 @@ Status Library::open(const fs::path& root, LibraryConfig config) {
                     auto d = repo_->get_document(id);
                     if (!d) { repo_->fail_job(job_id, "document missing"); return; }
                     fs::path abs = store_->absolute(d->rel_path);
-                    auto text = extract_text(d->mime, abs, limits);
+                    auto text = extract_text(d->mime, abs, limits, stop);
                     if (!text) { repo_->fail_job(job_id, text.status().message); return; }
                     repo_->set_text(id, text->body, text->has_text_layer);
                     if (text->page_count) repo_->set_page_count(id, text->page_count);
@@ -224,12 +235,13 @@ Status Library::open(const fs::path& root, LibraryConfig config) {
                 repo_->fail_job(job.id, "interrupted");
             }
         }
+        if (static_cast<int>(pending->size()) < limit || limit == std::numeric_limits<int>::max()) break;
     }
     return {};
 }
 
 void Library::close() {
-    if (!open_) return;
+    // Also cleans up the pieces an open() that failed partway left behind.
     if (jobs_) {
         jobs_->cancel_all();
         jobs_.reset();
@@ -238,6 +250,29 @@ void Library::close() {
     repo_.reset();
     store_.reset();
     search_.reset();
+    cache_.clear();
+    {
+        std::lock_guard lock(inflight_mu_);
+        inflight_.clear();
+        inflight_token_ = 0;
+        failed_renders_.clear();
+    }
+    // No worker survives the reset above, so a cancelled long job cannot still
+    // hold these guards into the next library.
+    integrity_running_ = false;
+    rules_running_ = false;
+    // Cached results are keyed by document id, which another library reuses.
+    {
+        std::lock_guard lock(state_mu_);
+        last_search_.reset();
+        last_search_gen_ = 0;
+        stats_.reset();
+        integrity_.reset();
+        rules_preview_.reset();
+        print_preview_.reset();
+        print_preview_gen_ = 0;
+        last_error_.clear();
+    }
     open_ = false;
 }
 
@@ -253,23 +288,46 @@ std::string Library::last_error() const {
 
 uint64_t Library::import_paths(const std::vector<std::string>& paths, std::optional<bool> move) {
     uint64_t gen = next_generation_.fetch_add(1);
-    if (!open_ || paths.empty()) return 0;
+    if (!open_ || !jobs_ || !repo_ || !store_ || paths.empty()) return 0;
+    // A dropped folder stands for everything inside it. The UI can hand over
+    // only a limited number of drop entries, so expansion belongs here rather
+    // than in each caller.
+    std::vector<std::string> files;
+    files.reserve(paths.size());
+    bool expanded = false;
+    for (const auto& path : paths) {
+        std::error_code ec;
+        if (fs::is_directory(path, ec) && !ec) {
+            expanded = true;
+            for (auto it = fs::recursive_directory_iterator(
+                     path, fs::directory_options::skip_permission_denied, ec);
+                 it != fs::recursive_directory_iterator(); it.increment(ec)) {
+                if (ec) break;
+                std::error_code file_ec;
+                if (it->is_regular_file(file_ec) && !file_ec) files.push_back(it->path().string());
+            }
+        } else {
+            files.push_back(path);
+        }
+    }
+    if (files.empty()) return 0;
+    if (expanded) std::sort(files.begin(), files.end());
     const LibraryConfig cfg = config_snapshot();
     bool do_move = move.value_or(cfg.import_mode == "move");
     const uint64_t max_bytes = static_cast<uint64_t>(cfg.max_file_mb) * 1024 * 1024;
     const RenderLimits limits = cfg.limits;
-    jobs_->post("batch:" + std::to_string(gen), [this, paths, gen, do_move, max_bytes, limits](std::stop_token stop) {
+    jobs_->post("batch:" + std::to_string(gen), [this, files = std::move(files), gen, do_move, max_bytes, limits](std::stop_token stop) {
         IngestOptions options;
         options.move = do_move;
         options.max_bytes = max_bytes;
         options.limits = limits;
         IngestService ingest(*repo_, *store_);
         int imported = 0, duplicates = 0, failed = 0, cancelled = 0;
-        const int total = static_cast<int>(paths.size());
+        const int total = static_cast<int>(files.size());
         for (int i = 0; i < total; i++) {
             if (stop.stop_requested()) { cancelled = 1; break; }
-            events_.push(make_event(EventType::ingest_progress, 0, gen, i + 1, total, 0, paths[static_cast<size_t>(i)]));
-            ImportOutcome outcome = ingest.import_one(paths[static_cast<size_t>(i)], options, stop);
+            events_.push(make_event(EventType::ingest_progress, 0, gen, i + 1, total, 0, files[static_cast<size_t>(i)]));
+            ImportOutcome outcome = ingest.import_one(files[static_cast<size_t>(i)], options, stop);
             if (outcome.kind == ImportOutcome::Kind::imported) {
                 imported++;
                 queue_followups(outcome.document_id, outcome.mime);
@@ -278,14 +336,14 @@ uint64_t Library::import_paths(const std::vector<std::string>& paths, std::optio
             } else if (outcome.kind == ImportOutcome::Kind::duplicate) {
                 duplicates++;
                 events_.push({EventType::ingest_progress, outcome.duplicate_of, gen, i + 1, total, 3,
-                              "Duplicate: " + paths[static_cast<size_t>(i)]});
+                              "Duplicate: " + files[static_cast<size_t>(i)]});
             } else if (outcome.kind == ImportOutcome::Kind::cancelled) {
                 cancelled = 1;
                 break;
             } else {
                 failed++;
                 events_.push({EventType::ingest_progress, 0, gen, i + 1, total, 1,
-                              paths[static_cast<size_t>(i)] + ": " + outcome.error});
+                              files[static_cast<size_t>(i)] + ": " + outcome.error});
             }
         }
         repo_->checkpoint();
@@ -311,6 +369,7 @@ void Library::cancel_batch(uint64_t generation) {
 }
 
 void Library::queue_followups(int64_t document_id, std::string_view mime) {
+    if (!repo_ || !store_ || !jobs_) return;
     const LibraryConfig cfg = config_snapshot();
     if (mime_is_image(mime) || mime_is_pdf(mime)) {
         auto job = repo_->enqueue_job("thumb", document_id, "");
@@ -345,11 +404,10 @@ void Library::queue_followups(int64_t document_id, std::string_view mime) {
         const RenderLimits limits = cfg.limits;
         jobs_->post("extract:" + std::to_string(document_id),
                     [this, document_id, job_id, limits](std::stop_token stop) {
-            (void)stop;
             auto d = repo_->get_document(document_id);
             if (!d) { if (job_id) repo_->fail_job(job_id, "document missing"); return; }
             fs::path abs = store_->absolute(d->rel_path);
-            auto text = extract_text(d->mime, abs, limits);
+            auto text = extract_text(d->mime, abs, limits, stop);
             if (!text) {
                 if (job_id) repo_->fail_job(job_id, text.status().message);
                 events_.push(make_event(EventType::job_error, document_id, 0, 0, 0, 1, text.status().message));
@@ -365,7 +423,7 @@ void Library::queue_followups(int64_t document_id, std::string_view mime) {
 }
 
 void Library::apply_text_rules(int64_t document_id, std::string_view body) {
-    if (body.empty()) return;
+    if (body.empty() || !repo_) return;
     auto rules = repo_->rules();
     auto doc = repo_->get_document(document_id);
     if (!rules || !doc) return;
@@ -382,7 +440,8 @@ void Library::apply_text_rules(int64_t document_id, std::string_view body) {
         size_t end = extra.find('"', start);
         if (end != std::string::npos) input.folder = extra.substr(start, end - start);
     }
-    RuleDecision decision = RuleEngine{}.evaluate(*rules, input);
+    const int budget_ms = config_snapshot().limits.text_timeout_ms;
+    RuleDecision decision = RuleEngine{}.evaluate(*rules, input, nullptr, budget_ms);
     if (!decision.category_id && decision.tag_ids.empty()) return;
     std::optional<int64_t> category;
     if (decision.category_id && !doc->category_id) category = decision.category_id;
@@ -392,11 +451,12 @@ void Library::apply_text_rules(int64_t document_id, std::string_view body) {
 uint64_t Library::search(std::string raw, int offset, int limit, int64_t category_id, int64_t tag_id,
                          std::string sort) {
     uint64_t gen = next_generation_.fetch_add(1);
-    if (!open_) return 0;
+    if (!open_ || !jobs_ || !search_) return 0;
     jobs_->post("search", [this, raw = std::move(raw), offset, limit, gen, category_id, tag_id,
                            sort = std::move(sort)](std::stop_token stop) {
         if (stop.stop_requested()) return;
         auto result = search_->search(raw, offset, limit, category_id, tag_id, sort);
+        if (stop.stop_requested()) return;
         if (!result) {
             set_last_error(result.status().message);
             events_.push(make_event(EventType::job_error, 0, gen, 0, 0, 1, result.status().message));
@@ -404,6 +464,8 @@ uint64_t Library::search(std::string raw, int offset, int limit, int64_t categor
         }
         {
             std::lock_guard lock(state_mu_);
+            // A newer search may already have finished; never replace it.
+            if (last_search_gen_ > gen) return;
             last_search_ = std::make_shared<SearchPage>(std::move(*result));
             last_search_gen_ = gen;
         }
@@ -414,38 +476,58 @@ uint64_t Library::search(std::string raw, int offset, int limit, int64_t categor
 
 bool Library::search_result(uint64_t generation, std::shared_ptr<SearchPage>& out) {
     std::lock_guard lock(state_mu_);
-    if (!last_search_ || last_search_gen_ != generation) return false;
+    if (!open_ || !last_search_ || last_search_gen_ != generation) return false;
     out = last_search_;
     return true;
 }
 
-Result<Document> Library::document(int64_t id) { return repo_->get_document(id); }
-Result<std::vector<Category>> Library::categories() { return repo_->categories(); }
-Result<std::vector<Tag>> Library::tags() { return repo_->tags(); }
-Result<std::vector<Rule>> Library::rules() { return repo_->rules(); }
-Result<std::vector<AuditEntry>> Library::audit(int limit) { return repo_->audit_entries(limit); }
+Result<Document> Library::document(int64_t id) {
+    if (!repo_) return Status::error(Error::conflict, "library is not open");
+    return repo_->get_document(id);
+}
+Result<std::vector<Category>> Library::categories() {
+    if (!repo_) return Status::error(Error::conflict, "library is not open");
+    return repo_->categories();
+}
+Result<std::vector<Tag>> Library::tags() {
+    if (!repo_) return Status::error(Error::conflict, "library is not open");
+    return repo_->tags();
+}
+Result<std::vector<Rule>> Library::rules() {
+    if (!repo_) return Status::error(Error::conflict, "library is not open");
+    return repo_->rules();
+}
+Result<std::vector<AuditEntry>> Library::audit(int limit) {
+    if (!repo_) return Status::error(Error::conflict, "library is not open");
+    return repo_->audit_entries(limit);
+}
 
 Status Library::update_document(int64_t id, const DocPatch& patch) {
+    if (!repo_) return Status::error(Error::conflict, "library is not open");
     if (auto st = repo_->update_document(id, patch); !st) return st;
     repo_->audit("edit", id, patch.title.value_or(""));
     return {};
 }
 
 Status Library::set_tags(int64_t id, const std::vector<std::string>& tags) {
+    if (!repo_) return Status::error(Error::conflict, "library is not open");
     if (auto st = repo_->set_tags(id, tags); !st) return st;
     repo_->audit("tags", id, {});
     return {};
 }
 
 Status Library::set_category(int64_t id, std::optional<int64_t> category_id) {
+    if (!repo_) return Status::error(Error::conflict, "library is not open");
     if (auto st = repo_->set_category(id, category_id); !st) return st;
     repo_->audit("category", id, {});
     return {};
 }
 
 Status Library::trash_document(int64_t id) {
+    if (!repo_ || !store_) return Status::error(Error::conflict, "library is not open");
     auto doc = repo_->get_document(id);
     if (!doc) return doc.status();
+    if (doc->status == "trashed") return {};
     if (auto st = repo_->set_status(id, "trashed"); !st) return st;
     if (auto moved = store_->to_trash(doc->rel_path); !moved) {
         // Keep the row trashed and report; the integrity check finds the state.
@@ -457,6 +539,7 @@ Status Library::trash_document(int64_t id) {
 }
 
 Status Library::restore_document(int64_t id) {
+    if (!repo_ || !store_) return Status::error(Error::conflict, "library is not open");
     auto doc = repo_->get_document(id);
     if (!doc) return doc.status();
     if (doc->status != "trashed") return {};
@@ -468,6 +551,7 @@ Status Library::restore_document(int64_t id) {
 }
 
 Status Library::purge_document(int64_t id) {
+    if (!repo_ || !store_) return Status::error(Error::conflict, "library is not open");
     auto doc = repo_->get_document(id);
     if (!doc) return doc.status();
     if (doc->status != "trashed") return Status::error(Error::invalid_argument, "only trashed documents can be purged");
@@ -483,6 +567,7 @@ Status Library::purge_document(int64_t id) {
 }
 
 Status Library::purge_all_trash() {
+    if (!repo_ || !store_) return Status::error(Error::conflict, "library is not open");
     ListSpec spec;
     spec.status = "trashed";
     spec.limit = 500;
@@ -497,6 +582,7 @@ Status Library::purge_all_trash() {
 }
 
 Status Library::create_category(std::string_view name, std::optional<int64_t> parent, int64_t* out_id) {
+    if (!repo_) return Status::error(Error::conflict, "library is not open");
     auto created = repo_->create_category(name, parent);
     if (!created) return created.status();
     if (out_id) *out_id = *created;
@@ -505,34 +591,44 @@ Status Library::create_category(std::string_view name, std::optional<int64_t> pa
 }
 
 Status Library::rename_category(int64_t id, std::string_view name) {
+    if (!repo_) return Status::error(Error::conflict, "library is not open");
     return repo_->rename_category(id, name);
 }
 
 Status Library::delete_category(int64_t id) {
+    if (!repo_) return Status::error(Error::conflict, "library is not open");
     return repo_->delete_category(id);
 }
 
 Status Library::ensure_tag(std::string_view name, int64_t* out_id) {
+    if (!repo_) return Status::error(Error::conflict, "library is not open");
     auto tag = repo_->ensure_tag(name);
     if (!tag) return tag.status();
     if (out_id) *out_id = *tag;
     return {};
 }
 
-Status Library::delete_tag(int64_t id) { return repo_->delete_tag(id); }
+Status Library::delete_tag(int64_t id) {
+    if (!repo_) return Status::error(Error::conflict, "library is not open");
+    return repo_->delete_tag(id);
+}
 
 Status Library::save_rule(const Rule& rule, int64_t* out_id) {
     if (auto st = RuleEngine::validate(rule); !st) return st;
+    if (!repo_) return Status::error(Error::conflict, "library is not open");
     auto saved = repo_->save_rule(rule);
     if (!saved) return saved.status();
     if (out_id) *out_id = *saved;
     return {};
 }
 
-Status Library::delete_rule(int64_t id) { return repo_->delete_rule(id); }
+Status Library::delete_rule(int64_t id) {
+    if (!repo_) return Status::error(Error::conflict, "library is not open");
+    return repo_->delete_rule(id);
+}
 
 void Library::refresh_stats() {
-    if (!open_) return;
+    if (!open_ || !jobs_ || !repo_) return;
     jobs_->post("stats", [this](std::stop_token stop) {
         if (stop.stop_requested()) return;
         auto s = repo_->stats();
@@ -554,7 +650,7 @@ std::shared_ptr<LibraryStats> Library::stats() {
 }
 
 void Library::start_integrity(bool full_hash) {
-    if (!open_ || integrity_running_.exchange(true)) return;
+    if (!open_ || !jobs_ || !repo_ || !store_ || integrity_running_.exchange(true)) return;
     jobs_->post("integrity", [this, full_hash](std::stop_token stop) {
         IntegrityChecker checker(*repo_, *store_);
         IntegrityReport report = checker.check(full_hash, stop);
@@ -573,7 +669,7 @@ std::shared_ptr<IntegrityReport> Library::integrity() {
 }
 
 void Library::start_backup(const fs::path& destination) {
-    if (!open_) return;
+    if (!open_ || !jobs_ || !repo_) return;
     jobs_->post("backup", [this, destination](std::stop_token stop) {
         if (stop.stop_requested()) return;
         auto st = repo_->backup_to(destination);
@@ -582,7 +678,7 @@ void Library::start_backup(const fs::path& destination) {
 }
 
 void Library::reindex_search() {
-    if (!open_) return;
+    if (!open_ || !jobs_ || !repo_) return;
     jobs_->post("reindex", [this](std::stop_token stop) {
         if (stop.stop_requested()) return;
         auto st = repo_->rebuild_search_index();
@@ -591,8 +687,9 @@ void Library::reindex_search() {
 }
 
 void Library::start_rules(bool dry_run, const std::vector<int64_t>& document_ids) {
-    if (!open_ || rules_running_.exchange(true)) return;
-    jobs_->post("rules", [this, dry_run, document_ids](std::stop_token stop) {
+    if (!open_ || !jobs_ || !repo_ || rules_running_.exchange(true)) return;
+    const int budget_ms = config_snapshot().limits.text_timeout_ms;
+    jobs_->post("rules", [this, dry_run, document_ids, budget_ms](std::stop_token stop) {
         auto preview = std::make_shared<RulePreview>();
         preview->dry_run = dry_run;
         auto rules = repo_->rules();
@@ -614,6 +711,7 @@ void Library::start_rules(bool dry_run, const std::vector<int64_t>& document_ids
             spec.offset = 0;
             int guard = 0;
             while (++guard < 50) {
+                if (stop.stop_requested()) break;
                 auto page = repo_->list(spec);
                 if (!page || page->hits.empty()) break;
                 for (const auto& hit : page->hits) ids.push_back(hit.id);
@@ -621,30 +719,37 @@ void Library::start_rules(bool dry_run, const std::vector<int64_t>& document_ids
                 spec.offset += spec.limit;
             }
         }
+        // Categories and tags are stable for the pass: look them up once.
+        auto all_categories = repo_->categories();
+        auto all_tags = repo_->tags();
+        bool needs_text = false;
+        for (const auto& rule : *rules)
+            if (rule.enabled && rule.match_field == "text") { needs_text = true; break; }
         for (int64_t id : ids) {
             if (stop.stop_requested()) break;
             auto doc = repo_->get_document(id);
             if (!doc) continue;
-            auto text = repo_->get_text(id);
+            std::string body;
+            if (needs_text) {
+                auto text = repo_->get_text(id);
+                if (text) body = std::move(text->body);
+            }
             RuleInput input;
             input.filename = doc->orig_name;
             input.mime = doc->mime;
             input.extension = extension_of_path(doc->rel_path);
-            input.text = text ? text->body : "";
-            RuleDecision decision = RuleEngine{}.evaluate(*rules, input);
+            input.text = std::move(body);
+            RuleDecision decision = RuleEngine{}.evaluate(*rules, input, nullptr, budget_ms);
             preview->scanned++;
             if (decision.matched_rule_ids.empty()) continue;
             preview->matched++;
             RulePreviewRow row;
             row.document_id = id;
             row.title = doc->title;
-            if (decision.category_id) {
-                auto cats = repo_->categories();
-                if (cats)
-                    for (const auto& c : *cats)
-                        if (c.id == *decision.category_id) row.category = c.name;
+            if (decision.category_id && all_categories) {
+                for (const auto& c : *all_categories)
+                    if (c.id == *decision.category_id) row.category = c.name;
             }
-            auto all_tags = repo_->tags();
             if (all_tags)
                 for (const auto& t : *all_tags)
                     if (std::find(decision.tag_ids.begin(), decision.tag_ids.end(), t.id) != decision.tag_ids.end())
@@ -676,6 +781,7 @@ std::shared_ptr<RulePreview> Library::rules_preview() {
 }
 
 std::shared_ptr<ViewHandle> Library::open_view(int64_t document_id) {
+    if (!repo_ || !store_ || !jobs_) return {};
     auto doc = repo_->get_document(document_id);
     if (!doc) return {};
     if (!mime_is_pdf(doc->mime) && !mime_is_image(doc->mime)) return {};
@@ -688,13 +794,19 @@ std::shared_ptr<ViewHandle> Library::open_view(int64_t document_id) {
         if (stop.stop_requested() || view->closed) return;
         auto engine = make_view_engine(view->mime, limits);
         if (!engine) {
-            view->error = "no viewer for this file type";
+            {
+                std::lock_guard lock(view->state_mu);
+                view->error = "no viewer for this file type";
+            }
             view->failed = true;
             return;
         }
         auto st = engine->open(view->path);
         if (!st) {
-            view->error = st.message;
+            {
+                std::lock_guard lock(view->state_mu);
+                view->error = st.message;
+            }
             view->failed = true;
             return;
         }
@@ -712,13 +824,20 @@ std::shared_ptr<ViewHandle> Library::open_view(int64_t document_id) {
 void Library::close_view(const std::shared_ptr<ViewHandle>& view) {
     if (!view) return;
     view->closed = true;
-    jobs_->cancel("viewopen:" + std::to_string(view->document_id));
-    jobs_->cancel_prefix("render:" + std::to_string(view->document_id) + ":");
-    jobs_->cancel("find:" + std::to_string(view->document_id));
+    if (jobs_) {
+        jobs_->cancel("viewopen:" + std::to_string(view->document_id));
+        jobs_->cancel_prefix("render:" + std::to_string(view->document_id) + ":");
+        jobs_->cancel("find:" + std::to_string(view->document_id));
+        jobs_->cancel_prefix("copytext:" + std::to_string(view->document_id) + ":");
+    }
     cache_.erase_document(view->document_id);
     {
         std::lock_guard lock(inflight_mu_);
         std::string prefix = "render:" + std::to_string(view->document_id) + ":";
+        for (auto it = inflight_.begin(); it != inflight_.end();) {
+            if (it->first.rfind(prefix, 0) == 0) it = inflight_.erase(it);
+            else ++it;
+        }
         for (auto it = failed_renders_.begin(); it != failed_renders_.end();) {
             if (it->rfind(prefix, 0) == 0) it = failed_renders_.erase(it);
             else ++it;
@@ -737,7 +856,10 @@ std::shared_ptr<const Bitmap> Library::get_page(const std::shared_ptr<ViewHandle
     }
     if (view->failed) {
         if (failed) *failed = true;
-        if (error) *error = view->error;
+        if (error) {
+            std::lock_guard lock(view->state_mu);
+            *error = view->error;
+        }
         return {};
     }
     if (!view->ready) {
@@ -748,10 +870,16 @@ std::shared_ptr<const Bitmap> Library::get_page(const std::shared_ptr<ViewHandle
     int bucket = std::max(1, static_cast<int>(std::lround(scale * 20.0f)));
     PageKey key{view->document_id, page, bucket, 0};
     if (auto hit = cache_.get(key)) return hit;
+    if (!jobs_) {
+        if (failed) *failed = true;
+        if (error) *error = "library is not open";
+        return {};
+    }
 
     std::string job_key = "render:" + std::to_string(view->document_id) + ":" + std::to_string(page) + ":" +
                           std::to_string(bucket);
     bool post = false;
+    uint64_t token = 0;
     {
         std::lock_guard lock(inflight_mu_);
         if (failed_renders_.count(job_key)) {
@@ -759,44 +887,62 @@ std::shared_ptr<const Bitmap> Library::get_page(const std::shared_ptr<ViewHandle
             if (error) *error = "this page could not be rendered";
             return {};
         }
-        if (inflight_.insert(job_key).second) post = true;
+        if (inflight_.find(job_key) == inflight_.end()) {
+            token = ++inflight_token_;
+            inflight_.emplace(job_key, token);
+            post = true;
+        }
     }
     if (post) {
-        jobs_->post(job_key, [this, view, key, page, scale, job_key](std::stop_token stop) {
-            if (stop.stop_requested() || view->closed) {
-                std::lock_guard lock(inflight_mu_);
-                inflight_.erase(job_key);
-                return;
-            }
-            Bitmap bitmap;
-            Status st;
-            {
-                std::lock_guard lock(view->engine_mu);
-                if (!view->engine) st = Status::error(Error::conflict, "view engine is not open");
-                else st = view->engine->render(page, scale, bitmap);
-            }
-            if (st) {
-                auto bmp = std::make_shared<const Bitmap>(std::move(bitmap));
-                cache_.put(key, bmp);
-                events_.push(make_event(EventType::render_done, view->document_id, 0, page, 0, 0, {}));
-            } else {
-                events_.push(make_event(EventType::job_error, view->document_id, 0, page, 0, 1, st.message));
-            }
+        // close_view() may have cleared the key and a reopened view may have
+        // queued a replacement under it; only the token owner may clear it.
+        auto cleanup = [this, job_key, token] {
             std::lock_guard lock(inflight_mu_);
-            if (!st) failed_renders_.insert(job_key);
-            inflight_.erase(job_key);
-        });
+            auto it = inflight_.find(job_key);
+            if (it != inflight_.end() && it->second == token) inflight_.erase(it);
+        };
+        jobs_->post(
+            job_key,
+            [this, view, key, page, scale, job_key, token](std::stop_token stop) {
+                if (stop.stop_requested() || view->closed) return;
+                Bitmap bitmap;
+                Status st;
+                {
+                    std::lock_guard lock(view->engine_mu);
+                    if (!view->engine) st = Status::error(Error::conflict, "view engine is not open");
+                    else st = view->engine->render(page, scale, bitmap);
+                }
+                if (st) {
+                    auto bmp = std::make_shared<const Bitmap>(std::move(bitmap));
+                    cache_.put(key, bmp);
+                    events_.push(make_event(EventType::render_done, view->document_id, 0, page, 0, 0, {}));
+                } else {
+                    bool owned = false;
+                    {
+                        std::lock_guard lock(inflight_mu_);
+                        auto it = inflight_.find(job_key);
+                        owned = it != inflight_.end() && it->second == token;
+                        if (owned) failed_renders_.insert(job_key);
+                    }
+                    if (owned)
+                        events_.push(make_event(EventType::job_error, view->document_id, 0, page, 0, 1, st.message));
+                }
+            },
+            cleanup);
     }
     if (pending) *pending = true;
     return {};
 }
 
 uint64_t Library::find_text(const std::shared_ptr<ViewHandle>& view, int page, std::string needle) {
-    if (!view || !view->ready) return 0;
+    if (!view || !view->ready || !jobs_) return 0;
     uint64_t gen = next_generation_.fetch_add(1);
-    view->find_done = false;
-    view->find_needle = needle;
-    view->find_generation = gen;
+    {
+        std::lock_guard lock(view->text_mu);
+        view->find_done = false;
+        view->find_needle = needle;
+        view->find_generation = gen;
+    }
     jobs_->post("find:" + std::to_string(view->document_id),
                 [this, view, page, needle = std::move(needle), gen](std::stop_token stop) {
                     if (stop.stop_requested() || view->closed) return;
@@ -805,21 +951,25 @@ uint64_t Library::find_text(const std::shared_ptr<ViewHandle>& view, int page, s
                         std::lock_guard lock(view->engine_mu);
                         if (view->engine) hits = view->engine->findText(page, needle);
                     }
-                    if (view->find_generation == gen && view->find_needle == needle) {
-                        {
-                            std::lock_guard lock(view->text_mu);
+                    bool current = false;
+                    {
+                        std::lock_guard lock(view->text_mu);
+                        if (view->find_generation == gen && view->find_needle == needle) {
                             view->text_hits = std::move(hits);
+                            view->find_done = true;
+                            current = true;
                         }
-                        view->find_done = true;
-                        events_.push(make_event(EventType::text_search_done, view->document_id, gen, page, 0, 0, {}));
                     }
+                    if (current)
+                        events_.push(make_event(EventType::text_search_done, view->document_id, gen, page, 0, 0, {}));
                 });
     return gen;
 }
 
 bool Library::find_results(const std::shared_ptr<ViewHandle>& view, std::vector<RectF>& hits) {
-    if (!view || !view->find_done) return false;
+    if (!view) return false;
     std::lock_guard lock(view->text_mu);
+    if (!view->find_done) return false;
     hits = view->text_hits;
     return true;
 }
@@ -830,6 +980,58 @@ std::string Library::page_text(const std::shared_ptr<ViewHandle>& view, int page
     return view->engine ? view->engine->pageText(page) : std::string();
 }
 
+uint64_t Library::request_page_text(const std::shared_ptr<ViewHandle>& view, int page) {
+    if (!view || !view->ready || view->closed || !jobs_) return 0;
+    const uint64_t gen = next_generation_.fetch_add(1);
+    const std::string key = "copytext:" + std::to_string(view->document_id) + ":" + std::to_string(page);
+    // Only the latest page matters; a superseded extraction must not overwrite
+    // the result the UI is waiting for.
+    jobs_->cancel_prefix("copytext:" + std::to_string(view->document_id) + ":");
+    const uint64_t job = jobs_->post(key, [this, view, page, gen](std::stop_token stop) {
+        if (stop.stop_requested() || view->closed) return;
+        std::string text;
+        std::string error;
+        {
+            std::lock_guard lock(view->engine_mu);
+            if (!view->engine) error = "view engine is not open";
+            else text = view->engine->pageText(page);
+        }
+        if (stop.stop_requested() || view->closed) return;
+        int code = 0;
+        std::string message;
+        if (!error.empty()) {
+            code = 1;
+            message = error;
+        } else if (text.empty()) {
+            code = 3;
+            message = "This page has no text layer";
+        }
+        {
+            std::lock_guard lock(view->text_mu);
+            view->copy_text = std::move(text);
+            view->copy_text_error = error;
+            view->copy_text_gen = gen;
+        }
+        events_.push(make_event(EventType::copy_text_done, view->document_id, gen, page, 0, code,
+                                std::move(message)));
+    });
+    return job ? gen : 0;
+}
+
+Status Library::take_page_text(const std::shared_ptr<ViewHandle>& view, uint64_t generation, std::string& out,
+                               bool* pending) {
+    if (pending) *pending = false;
+    if (!view || generation == 0) return Status::error(Error::invalid_argument, "bad page text request");
+    std::lock_guard lock(view->text_mu);
+    if (view->copy_text_gen != generation) {
+        if (pending) *pending = true;
+        return {};
+    }
+    if (!view->copy_text_error.empty()) return Status::error(Error::internal, view->copy_text_error);
+    out = view->copy_text;
+    return {};
+}
+
 SizeF Library::page_size(const std::shared_ptr<ViewHandle>& view, int page) {
     if (!view || !view->ready) return {595, 842};
     std::lock_guard lock(view->engine_mu);
@@ -837,12 +1039,14 @@ SizeF Library::page_size(const std::shared_ptr<ViewHandle>& view, int page) {
 }
 
 fs::path Library::thumbnail_path(int64_t document_id) {
+    if (!repo_ || !store_) return {};
     auto doc = repo_->get_document(document_id);
     if (!doc) return {};
     return store_->thumbnail_path(doc->sha256);
 }
 
 fs::path Library::original_path(int64_t document_id) {
+    if (!repo_ || !store_) return {};
     auto doc = repo_->get_document(document_id);
     if (!doc) return {};
     return store_->absolute(doc->rel_path);
@@ -883,7 +1087,7 @@ Result<std::vector<PrinterInfo>> Library::printers() {
 uint64_t Library::print_preview(const std::vector<int64_t>& documents, const PrintOptions& options, int sheet,
                                 int dpi) {
     uint64_t gen = next_generation_.fetch_add(1);
-    if (!open_ || documents.empty()) return 0;
+    if (!open_ || !jobs_ || !repo_ || !store_ || documents.empty()) return 0;
     std::string key = "print-preview:" + std::to_string(gen);
     jobs_->post(key, [this, documents, options, sheet, dpi, gen](std::stop_token stop) {
         if (stop.stop_requested()) return;
@@ -919,7 +1123,7 @@ bool Library::print_preview_result(uint64_t generation, std::shared_ptr<const Bi
 
 uint64_t Library::print_start(const std::vector<int64_t>& documents, const PrintOptions& options) {
     uint64_t gen = next_generation_.fetch_add(1);
-    if (!open_ || documents.empty()) return 0;
+    if (!open_ || !jobs_ || !repo_ || !store_ || documents.empty()) return 0;
     jobs_->post("print:" + std::to_string(gen), [this, documents, options, gen](std::stop_token stop) {
         ComposeInput input = build_compose_input(*repo_, *store_, documents, options);
         auto pages = collect_pages(input);
@@ -953,7 +1157,7 @@ uint64_t Library::print_start(const std::vector<int64_t>& documents, const Print
 
 Status Library::print_export(const std::vector<int64_t>& documents, const PrintOptions& options,
                              const fs::path& path) {
-    if (!open_) return Status::error(Error::conflict, "library is not open");
+    if (!open_ || !repo_ || !store_) return Status::error(Error::conflict, "library is not open");
     if (documents.empty()) return Status::error(Error::invalid_argument, "nothing to print");
     ComposeInput input = build_compose_input(*repo_, *store_, documents, options);
     auto pages = collect_pages(input);
@@ -963,7 +1167,7 @@ Status Library::print_export(const std::vector<int64_t>& documents, const PrintO
 
 uint64_t Library::scan_to_pdf(ScanRequest request) {
     uint64_t gen = next_generation_.fetch_add(1);
-    if (!open_ || request.pages.empty()) return 0;
+    if (!open_ || !jobs_ || !repo_ || !store_ || request.pages.empty()) return 0;
     const LibraryConfig cfg = config_snapshot();
     jobs_->post("scan:" + std::to_string(gen),
                 [this, request = std::move(request), gen, cfg](std::stop_token stop) {
@@ -1138,6 +1342,72 @@ uint64_t Library::scan_to_pdf(ScanRequest request) {
             fail(1, "Scan failed: " + std::string(e.what()));
         } catch (...) {
             fail(1, "Scan failed");
+        }
+    });
+    return gen;
+}
+
+uint64_t Library::save_image_edit(int64_t document_id, const ImageOps& ops) {
+    uint64_t gen = next_generation_.fetch_add(1);
+    if (!open_ || !jobs_ || !repo_ || !store_ || document_id <= 0) return 0;
+    const LibraryConfig cfg = config_snapshot();
+    auto source = repo_->get_document(document_id);
+    if (!source || !mime_is_image(source->mime)) return 0;
+    const std::string title = source->title + " (edited)";
+    const std::vector<std::string> tags = source->tags;
+    const std::optional<int64_t> category = source->category_id;
+
+    jobs_->post("edit-image:" + std::to_string(gen),
+                [this, document_id, ops, gen, cfg, title, tags, category](std::stop_token stop) {
+        auto fail = [&](int code, std::string message) {
+            events_.push(make_event(EventType::ingest_done, 0, gen, 0, 0, code, std::move(message)));
+        };
+        try {
+            const fs::path original = original_path(document_id);
+            if (original.empty()) { fail(1, "The stored image is missing"); return; }
+            auto bitmap = load_image_rgba(original, cfg.limits.max_image_megapixels);
+            if (!bitmap) { fail(1, "Could not read the image: " + bitmap.status().message); return; }
+            if (auto st = process_image(*bitmap, ops); !st) { fail(1, st.message); return; }
+            if (stop.stop_requested()) { fail(2, "Edit cancelled"); return; }
+
+            std::error_code ec;
+            const fs::path tmp_dir = store_->files_root() / "tmp";
+            fs::create_directories(tmp_dir, ec);
+            if (ec) { fail(1, "Cannot create " + tmp_dir.string() + ": " + ec.message()); return; }
+            const fs::path temp = tmp_dir / ("edit-" + std::to_string(process_id()) + "-" +
+                                             std::to_string(gen) + "-" + temp_token() + ".png");
+            ScopedTempFile remove_temp(temp);
+            if (!write_png_file(temp, *bitmap)) { fail(1, "Could not encode the edited image"); return; }
+
+            IngestOptions options;
+            options.max_bytes = static_cast<uint64_t>(cfg.max_file_mb) * 1024 * 1024;
+            options.limits = cfg.limits;
+            IngestService ingest(*repo_, *store_);
+            ImportOutcome outcome = ingest.import_one(temp, options, stop);
+            remove_temp.dismiss();
+            if (outcome.kind == ImportOutcome::Kind::cancelled) { fail(2, "Edit cancelled"); return; }
+            if (outcome.kind == ImportOutcome::Kind::duplicate) {
+                fail(3, "The edited image is identical to an existing document");
+                return;
+            }
+            if (outcome.kind != ImportOutcome::Kind::imported) {
+                fail(1, "Could not save the edited image: " +
+                            (outcome.error.empty() ? std::string("import failed") : outcome.error));
+                return;
+            }
+            DocPatch patch;
+            patch.title = title;
+            repo_->update_document(outcome.document_id, patch);
+            if (category) repo_->set_category(outcome.document_id, category);
+            if (!tags.empty()) repo_->set_tags(outcome.document_id, tags);
+            queue_followups(outcome.document_id, outcome.mime);
+            repo_->checkpoint();
+            events_.push(make_event(EventType::ingest_done, outcome.document_id, gen, 1, 1, 0,
+                                    "Edited image saved"));
+        } catch (const std::exception& e) {
+            fail(1, "Could not save the edited image: " + std::string(e.what()));
+        } catch (...) {
+            fail(1, "Could not save the edited image");
         }
     });
     return gen;

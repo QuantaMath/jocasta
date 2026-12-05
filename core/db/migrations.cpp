@@ -46,7 +46,7 @@ CREATE TABLE doc_text (
 CREATE TABLE categories (
   id INTEGER PRIMARY KEY,
   parent_id INTEGER REFERENCES categories(id) ON DELETE CASCADE,
-  name TEXT NOT NULL,
+  name TEXT NOT NULL COLLATE NOCASE,
   sort_order INTEGER DEFAULT 0,
   UNIQUE(parent_id, name)
 );

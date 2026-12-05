@@ -1,6 +1,9 @@
 #include "doctest.h"
 
+#include <chrono>
+
 #include "rules/regex.h"
+#include "rules/rule_engine.h"
 
 using namespace jocasta;
 
@@ -64,6 +67,40 @@ TEST_CASE("regex rejects invalid patterns") {
     CHECK_FALSE(Regex::compile(std::string(2000, 'a')));
 }
 
+TEST_CASE("regex rejects oversized repetition without corrupting the program") {
+    CHECK_FALSE(Regex::compile(".{0,4000}"));
+    CHECK_FALSE(Regex::compile("a{1,100000}"));
+    CHECK_FALSE(Regex::compile("((){1000}){1000}"));
+
+    auto bounded = Regex::compile("^a{2,4}$");
+    REQUIRE(bounded);
+    CHECK(bounded->search("aa"));
+    CHECK(bounded->search("aaaa"));
+    CHECK_FALSE(bounded->search("a"));
+    CHECK_FALSE(bounded->search("aaaaa"));
+}
+
+TEST_CASE("regex accepts legal bounded repetition") {
+    auto re = Regex::compile("a{500}");
+    REQUIRE(re);
+    CHECK(re->search(std::string(500, 'a')));
+    CHECK_FALSE(re->search(std::string(499, 'a')));
+}
+
+TEST_CASE("regex walks a large epsilon closure without recursion") {
+    auto re = Regex::compile("(?:a?){900}");
+    REQUIRE(re);
+    CHECK(re->search(std::string(900, 'a')));
+}
+
+TEST_CASE("regex honours a caller deadline") {
+    auto re = Regex::compile("a+");
+    REQUIRE(re);
+    auto expired = std::chrono::steady_clock::now() - std::chrono::milliseconds(1);
+    CHECK_FALSE(re->search("aaa", expired));
+    CHECK(re->search("aaa"));
+}
+
 TEST_CASE("regex cannot backtrack catastrophically") {
     auto re = Regex::compile("(a+)+$");
     REQUIRE(re);
@@ -71,4 +108,20 @@ TEST_CASE("regex cannot backtrack catastrophically") {
     nasty += 'b';
     // Thompson NFA: linear time, no stack overflow, no hang.
     CHECK_FALSE(re->search(nasty));
+}
+
+TEST_CASE("rule evaluation returns a decision under a tiny time budget") {
+    Rule rule;
+    rule.name = "invoice";
+    rule.priority = 1;
+    rule.match_field = "filename";
+    rule.match_type = "contains";
+    rule.pattern = "invoice";
+    RuleInput input;
+    input.filename = "invoice.pdf";
+    std::vector<std::string> errors;
+    RuleDecision decision = RuleEngine{}.evaluate({rule}, input, &errors, 0);
+    CHECK(decision.matched_rule_ids.empty());
+    REQUIRE_FALSE(errors.empty());
+    CHECK(errors[0].find("timed out") != std::string::npos);
 }

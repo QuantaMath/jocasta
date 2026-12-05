@@ -117,7 +117,7 @@ bool cui__popup_begin(cui_ctx *ui, cui_id id, cui_id anchor, int placement, floa
     n->gap = gap;
     n->flags |= CUI_NF_HIT_OPAQUE;
     if (width > 0) n->w = CUI_PX(width);
-    else if (anchor && cui__has_prev_rect(ui, anchor)) n->min_w = cui__prev_rect(ui, anchor).w;
+    else if (!p->at_mouse && anchor && cui__has_prev_rect(ui, anchor)) n->min_w = cui__prev_rect(ui, anchor).w;
     n->min_w = CUI_MAX(n->min_w, menu ? 180.0f : 0.0f);
     n->max_h = 420;
     n->opacity = t;
@@ -206,10 +206,17 @@ bool cui_menu_begin(cui_ctx *ui, const char *label, const cui_menu_opts *o) {
 
 void cui_menu_end(cui_ctx *ui) { cui__popup_end(ui); }
 
+static bool cui__inside_last(cui_ctx *ui, cui_id id) {
+    return cui__has_prev_rect(ui, id) && cui__rect_contains(cui__prev_rect(ui, id), ui->mx, ui->my);
+}
+
 bool cui_context_menu_begin(cui_ctx *ui, const char *id) {
     cui_id pid = cui_make_id(ui, id) ^ 0xC7Cu;
     cui_id anchor = ui->last_id;
-    if (anchor && ui->hot == anchor && ui->mpressed[CUI_MOUSE_RIGHT]) {
+    /* A row's cells usually own the pointer, so the target also counts when
+       the press lands inside the last component's rect. */
+    bool on_target = anchor && (ui->hot == anchor || cui__inside_last(ui, anchor));
+    if (on_target && ui->mpressed[CUI_MOUSE_RIGHT]) {
         cui__close_all_popups(ui);
         cui__popup_set(ui, pid, true);
         cui_popup *p = cui__popup_get(ui, pid, false);

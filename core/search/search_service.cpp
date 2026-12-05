@@ -13,20 +13,30 @@ Result<SearchPage> SearchService::search(std::string_view raw, int offset, int l
     if (!sort.empty()) query.sort = std::move(sort);
     auto page = repo_.search(query, offset, limit);
     if (!page) return page;
-    if (!query.simple_token || query.name_fragment.size() < 3) return page;
+    if (!query.simple_token || query.name_fragment.size() < 3 || page->total_capped) return page;
 
-    auto frag = repo_.name_fragment(query.name_fragment, 100);
+    // FTS hits fill the page first; trigram-only hits follow them, so a page
+    // never reports more than `limit` rows and later pages do not repeat hits.
+    const int fts_total = page->total;
+    const int fts_hits = static_cast<int>(page->hits.size());
+    const int remaining = std::max(0, page->limit - fts_hits);
+    const int tri_offset = std::max(0, page->offset - fts_total);
+    auto frag = repo_.name_fragment(query, tri_offset, std::max(1, remaining));
     if (!frag) return page;
     std::set<int64_t> seen;
     for (const auto& hit : page->hits) seen.insert(hit.id);
+    int to_add = remaining;
     for (auto& hit : frag->hits) {
+        if (to_add <= 0) break;
         if (seen.insert(hit.id).second) {
             if (hit.snippet.empty()) hit.snippet = hit.title;
             page->hits.push_back(std::move(hit));
-            page->total++;
+            --to_add;
         }
     }
-    // The FTS page is already ordered by rank; trigram-only hits follow it.
+    const int64_t combined = static_cast<int64_t>(fts_total) + frag->total;
+    page->total_capped = page->total_capped || frag->total_capped || combined > kSearchTotalCap;
+    page->total = static_cast<int>(std::min<int64_t>(combined, kSearchTotalCap));
     return page;
 }
 

@@ -4,12 +4,27 @@
 #include <vector>
 
 namespace jocasta {
+namespace {
+
+// Releases the pending count and runs any cleanup even when the body returns
+// early, is skipped because its token was cancelled, or throws.
+struct DoneGuard {
+    std::atomic<int>& pending;
+    const std::function<void()>& cleanup;
+    ~DoneGuard() {
+        if (cleanup) cleanup();
+        pending.fetch_sub(1);
+    }
+};
+
+}  // namespace
 
 JobQueue::JobQueue(int workers) : pool_(workers) {}
 
 JobQueue::~JobQueue() { cancel_all(); }
 
-uint64_t JobQueue::post(std::string key, std::function<void(std::stop_token)> fn) {
+uint64_t JobQueue::post(std::string key, std::function<void(std::stop_token)> fn,
+                        std::function<void()> cleanup) {
     auto entry = std::make_shared<Entry>();
     // A new job with the same key supersedes the old one (scrolling, zoom).
     cancel(key);
@@ -19,12 +34,19 @@ uint64_t JobQueue::post(std::string key, std::function<void(std::stop_token)> fn
     }
     uint64_t id = next_id_.fetch_add(1);
     pending_.fetch_add(1);
-    pool_.submit(
-        [this, key, id, fn = std::move(fn)](std::stop_token token) {
+    std::function<void()> dropped_cleanup = cleanup;
+    bool queued = pool_.submit(
+        [this, key, id, fn = std::move(fn), cleanup = std::move(cleanup)](std::stop_token token) {
+            DoneGuard guard{pending_, cleanup};
             if (!token.stop_requested()) fn(token);
             finish(key, id);
         },
         entry->stop.get_token());
+    if (!queued) {
+        if (dropped_cleanup) dropped_cleanup();
+        pending_.fetch_sub(1);
+        return 0;
+    }
     return id;
 }
 
@@ -70,11 +92,10 @@ void JobQueue::finish(const std::string& key, uint64_t id) {
     (void)id;
     {
         std::lock_guard lock(mu_);
-        // Only erase when this job is still the current one for the key.
+        // Drop a cancelled entry; a newer job under the same key keeps its own.
         auto it = entries_.find(key);
         if (it != entries_.end() && it->second->stop.stop_requested()) entries_.erase(it);
     }
-    pending_.fetch_sub(1);
 }
 
 }  // namespace jocasta

@@ -31,9 +31,9 @@ public:
     static Status validate(const Rule& rule);
 
     // Evaluates enabled rules. Invalid patterns are skipped and reported in
-    // `errors` (never thrown).
+    // `errors` (never thrown). Stops at `budget_ms` and returns what matched.
     RuleDecision evaluate(const std::vector<Rule>& rules, const RuleInput& input,
-                          std::vector<std::string>* errors = nullptr) const;
+                          std::vector<std::string>* errors = nullptr, int budget_ms = 2000) const;
 };
 
 }  // namespace jocasta

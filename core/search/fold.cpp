@@ -3,6 +3,8 @@
 #include <array>
 #include <cstdint>
 
+#include <mupdf/ucdn.h>
+
 namespace jocasta {
 namespace {
 
@@ -49,6 +51,9 @@ constexpr LatinMap kLatin[] = {
     {0x0243, "b"}, {0x0244, "u"}, {0x0245, "v"}, {0x0246, "e"}, {0x0247, "e"},
     {0x0248, "j"}, {0x0249, "j"}, {0x024A, "q"}, {0x024B, "q"}, {0x024C, "r"}, {0x024D, "r"},
     {0x024E, "y"}, {0x024F, "y"},
+    // Capital sharp S has only a case mapping (to U+00DF), not a
+    // compatibility decomposition, so ucdn leaves it alone.
+    {0x1E9E, "ss"},
 };
 
 const char* latin_base(uint32_t cp) {
@@ -60,6 +65,35 @@ const char* latin_base(uint32_t cp) {
         else hi = mid;
     }
     return lo < std::size(kLatin) && kLatin[lo].cp == cp ? kLatin[lo].base : nullptr;
+}
+
+// Folds one codepoint after applying NFKD. Compatibility decomposition makes
+// precomposed and combining-mark spellings produce the same text; the marks
+// are then dropped by is_combining_mark(). ucdn recurses already, so the depth
+// guard only bounds a malformed decomposition.
+void fold_codepoint(std::string& out, uint32_t cp, int depth = 0) {
+    if (is_combining_mark(cp)) return;
+    if (cp >= 'A' && cp <= 'Z') { out.push_back(char(cp - 'A' + 'a')); return; }
+    if (cp >= 'a' && cp <= 'z') { out.push_back(char(cp)); return; }
+    if (cp >= '0' && cp <= '9') { out.push_back(char(cp)); return; }
+    if (cp < 0x80) { out.push_back(char(cp)); return; }
+    if (const char* base = latin_base(cp)) {
+        out.append(base);
+        return;
+    }
+    if (depth < 8) {
+        uint32_t parts[18];
+        int n = ucdn_compat_decompose(cp, parts);
+        if (n > 0) {
+            for (int k = 0; k < n; k++) fold_codepoint(out, parts[k], depth + 1);
+            return;
+        }
+    }
+    // Keep other scripts intact (Greek, Cyrillic, CJK, Arabic) with a basic
+    // lowercase mapping where one exists in the ASCII-adjacent ranges.
+    if (cp >= 0x0410 && cp <= 0x042F) cp += 0x20;   // Cyrillic А-Я
+    if (cp >= 0x0391 && cp <= 0x03A9) cp += 0x20;   // Greek Α-Ω
+    utf8_append(out, cp);
 }
 
 }  // namespace
@@ -134,19 +168,7 @@ std::string fold(std::string_view text) {
         size_t n = utf8_decode(text, i, &cp);
         if (n == 0) break;
         i += n;
-        if (is_combining_mark(cp)) continue;   // NFKD decomposition residue
-        if (cp >= 'A' && cp <= 'Z') { out.push_back(char(cp - 'A' + 'a')); continue; }
-        if (cp >= 'a' && cp <= 'z') { out.push_back(char(cp)); continue; }
-        if (cp >= '0' && cp <= '9') { out.push_back(char(cp)); continue; }
-        if (const char* base = latin_base(cp)) {
-            out.append(base);
-            continue;
-        }
-        // Keep other scripts intact (Greek, Cyrillic, CJK, Arabic) with a basic
-        // lowercase mapping where one exists in the ASCII-adjacent ranges.
-        if (cp >= 0x0410 && cp <= 0x042F) cp += 0x20;   // Cyrillic А-Я
-        if (cp >= 0x0391 && cp <= 0x03A9) cp += 0x20;   // Greek Α-Ω
-        utf8_append(out, cp);
+        fold_codepoint(out, cp);
     }
     return out;
 }

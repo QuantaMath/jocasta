@@ -133,10 +133,10 @@ static cui_key cui__mac_key(NSEvent *e) {
     NSPoint p = [self convertPoint:[info draggingLocation] fromView:nil];
     NSArray<NSURL *> *urls = [[info draggingPasteboard] readObjectsForClasses:@[ [NSURL class] ]
                                                                       options:@{ NSPasteboardURLReadingFileURLsOnlyKey : @YES }];
-    const char *paths[64];
+    const char *paths[1024];
     int n = 0;
     for (NSURL *u in urls) {
-        if (n >= 64) break;
+        if (n >= 1024) break;
         if (u.fileSystemRepresentation) paths[n++] = u.fileSystemRepresentation;
     }
     cui_input_file_drop(self.app->ui, paths, n, (float)p.x, (float)p.y);
@@ -147,12 +147,12 @@ static cui_key cui__mac_key(NSEvent *e) {
 - (void)otherMouseDragged:(NSEvent *)e { [self mouseAt:e]; }
 - (void)mouseEntered:(NSEvent *)e { [self mouseAt:e]; }
 - (void)mouseExited:(NSEvent *)e { (void)e; if (!cui_mouse_down(self.app->ui, CUI_MOUSE_LEFT)) cui_input_mouse_leave(self.app->ui); }
-- (void)mouseDown:(NSEvent *)e { [self mouseAt:e]; cui_input_mouse_button(self.app->ui, CUI_MOUSE_LEFT, true); }
-- (void)mouseUp:(NSEvent *)e { [self mouseAt:e]; cui_input_mouse_button(self.app->ui, CUI_MOUSE_LEFT, false); }
-- (void)rightMouseDown:(NSEvent *)e { [self mouseAt:e]; cui_input_mouse_button(self.app->ui, CUI_MOUSE_RIGHT, true); }
-- (void)rightMouseUp:(NSEvent *)e { [self mouseAt:e]; cui_input_mouse_button(self.app->ui, CUI_MOUSE_RIGHT, false); }
-- (void)otherMouseDown:(NSEvent *)e { [self mouseAt:e]; cui_input_mouse_button(self.app->ui, CUI_MOUSE_MIDDLE, true); }
-- (void)otherMouseUp:(NSEvent *)e { [self mouseAt:e]; cui_input_mouse_button(self.app->ui, CUI_MOUSE_MIDDLE, false); }
+- (void)mouseDown:(NSEvent *)e { [self mouseAt:e]; cui__input_mods(self.app->ui, cui__mac_mods(e.modifierFlags)); cui_input_mouse_button(self.app->ui, CUI_MOUSE_LEFT, true); }
+- (void)mouseUp:(NSEvent *)e { [self mouseAt:e]; cui__input_mods(self.app->ui, cui__mac_mods(e.modifierFlags)); cui_input_mouse_button(self.app->ui, CUI_MOUSE_LEFT, false); }
+- (void)rightMouseDown:(NSEvent *)e { [self mouseAt:e]; cui__input_mods(self.app->ui, cui__mac_mods(e.modifierFlags)); cui_input_mouse_button(self.app->ui, CUI_MOUSE_RIGHT, true); }
+- (void)rightMouseUp:(NSEvent *)e { [self mouseAt:e]; cui__input_mods(self.app->ui, cui__mac_mods(e.modifierFlags)); cui_input_mouse_button(self.app->ui, CUI_MOUSE_RIGHT, false); }
+- (void)otherMouseDown:(NSEvent *)e { [self mouseAt:e]; cui__input_mods(self.app->ui, cui__mac_mods(e.modifierFlags)); cui_input_mouse_button(self.app->ui, CUI_MOUSE_MIDDLE, true); }
+- (void)otherMouseUp:(NSEvent *)e { [self mouseAt:e]; cui__input_mods(self.app->ui, cui__mac_mods(e.modifierFlags)); cui_input_mouse_button(self.app->ui, CUI_MOUSE_MIDDLE, false); }
 
 - (void)scrollWheel:(NSEvent *)e {
     float dx = (float)e.scrollingDeltaX, dy = (float)e.scrollingDeltaY;

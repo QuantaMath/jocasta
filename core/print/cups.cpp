@@ -90,10 +90,8 @@ std::vector<std::string> lp_arguments(const PrintOptions& options, const std::st
         args.push_back("-o");
         args.push_back("number-up=" + std::to_string(options.pages_per_sheet));
     }
-    if (!options.sheet_range.empty()) {
-        args.push_back("-o");
-        args.push_back("page-ranges=" + options.sheet_range);
-    }
+    // The composed PDF already holds only the selected sheets, renumbered from
+    // one; forwarding sheet_range as page-ranges would drop the wrong pages.
     if (options.grayscale) {
         args.push_back("-o");
         args.push_back("ColorModel=Gray");

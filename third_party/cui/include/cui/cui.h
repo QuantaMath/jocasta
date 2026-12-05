@@ -398,6 +398,9 @@ CUI_API bool cui_key_pressed(cui_ctx *ui, cui_key key);          /* pressed this
 CUI_API bool cui_key_down(cui_ctx *ui, cui_key key);
 CUI_API bool cui_shortcut(cui_ctx *ui, int mods, cui_key key);   /* e.g. cui_shortcut(ui, CUI_MOD_PRIMARY, CUI_KEY_K) */
 CUI_API int cui_key_mods(cui_ctx *ui);
+/* Modifiers held when the command being handled was activated: the mouse
+ * press for clicks, the current keys for keyboard activation. */
+CUI_API int cui_click_mods(cui_ctx *ui);
 CUI_API cui_vec2 cui_mouse_pos(cui_ctx *ui);
 CUI_API bool cui_mouse_down(cui_ctx *ui, cui_mouse_button b);
 CUI_API bool cui_mouse_clicked(cui_ctx *ui, cui_mouse_button b);

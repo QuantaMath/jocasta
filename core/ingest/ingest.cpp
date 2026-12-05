@@ -174,7 +174,19 @@ ImportOutcome IngestService::import_one(const std::filesystem::path& path, const
     repo_.audit("import", out.document_id, doc.title);
 
     if (options.move) {
-        std::filesystem::remove(path, ec);   // best effort; the library copy is safe
+        // The source can already be the committed destination (for example a
+        // re-import of an orphaned original); deleting it would destroy the
+        // only copy.
+        std::error_code same_ec;
+        std::filesystem::path stored = store_.absolute(commit->rel_path);
+        // Never remove the source unless it is provably a different file from
+        // the committed copy; an unknown identity is treated as "keep".
+        bool same = stored.empty();
+        if (!same) {
+            same = std::filesystem::equivalent(path, stored, same_ec);
+            if (same_ec) same = true;
+        }
+        if (!same) std::filesystem::remove(path, ec);   // best effort; the library copy is safe
     }
     return out;
 }

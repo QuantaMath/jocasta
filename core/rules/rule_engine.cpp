@@ -2,6 +2,8 @@
 
 #include <algorithm>
 #include <cctype>
+#include <chrono>
+#include <unordered_map>
 
 #include "rules/regex.h"
 #include "search/fold.h"
@@ -10,6 +12,23 @@ namespace jocasta {
 namespace {
 
 constexpr size_t kRegexTextCap = 1024 * 1024;
+
+// Section 11 requires a match time limit. The Thompson NFA is already linear,
+// but a document still runs every rule, so stop once the budget is exhausted.
+constexpr size_t kRegexCacheLimit = 256;
+
+// RuleEngine is often a temporary, so keep compiled patterns per worker thread
+// instead of recompiling the same rule for every document.
+struct RegexCache {
+    std::unordered_map<std::string, Result<Regex>> entries;
+
+    const Result<Regex>& get(const std::string& pattern) {
+        auto it = entries.find(pattern);
+        if (it != entries.end()) return it->second;
+        if (entries.size() >= kRegexCacheLimit) entries.clear();
+        return entries.emplace(pattern, Regex::compile(pattern, true)).first->second;
+    }
+};
 
 std::string ext_of(std::string_view filename) {
     size_t dot = filename.find_last_of('.');
@@ -54,14 +73,21 @@ Status RuleEngine::validate(const Rule& rule) {
 }
 
 RuleDecision RuleEngine::evaluate(const std::vector<Rule>& rules, const RuleInput& input,
-                                  std::vector<std::string>* errors) const {
+                                  std::vector<std::string>* errors, int budget_ms) const {
     RuleDecision decision;
     std::vector<Rule> sorted = rules;
     std::stable_sort(sorted.begin(), sorted.end(), [](const Rule& a, const Rule& b) {
         return a.priority < b.priority;
     });
+    thread_local RegexCache regex_cache;
+    const auto deadline = std::chrono::steady_clock::now() +
+                          std::chrono::milliseconds(std::max(0, budget_ms));
     for (const Rule& rule : sorted) {
         if (!rule.enabled) continue;
+        if (std::chrono::steady_clock::now() >= deadline) {
+            if (errors) errors->push_back("rule evaluation timed out");
+            break;
+        }
         std::string value = field_value(input, rule.match_field);
         bool matched = false;
         if (rule.match_type == "contains") {
@@ -73,13 +99,13 @@ RuleDecision RuleEngine::evaluate(const std::vector<Rule>& rules, const RuleInpu
             if (!want.empty() && want.front() == '.') want.erase(want.begin());
             matched = equals_ci(input.extension, want) || equals_ci(ext_of(input.filename), want);
         } else if (rule.match_type == "regex") {
-            auto compiled = Regex::compile(rule.pattern, true);
+            const Result<Regex>& compiled = regex_cache.get(rule.pattern);
             if (!compiled) {
                 if (errors) errors->push_back(rule.name + ": " + compiled.status().message);
                 continue;
             }
             if (value.size() > kRegexTextCap) value.resize(kRegexTextCap);
-            matched = compiled->search(value);
+            matched = compiled->search(value, deadline);
         }
         if (!matched) continue;
         decision.matched_rule_ids.push_back(rule.id);

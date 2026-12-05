@@ -155,6 +155,78 @@ void autocrop_border(Bitmap& bitmap) {
 
 }  // namespace
 
+// Maps the unit square onto the quad, so each output pixel reads its source
+// pixel straight from the formula; no matrix inversion.
+Status warp_quad(Bitmap& bitmap, const float (&quad)[8]) {
+    if (bitmap.empty()) return Status::error(Error::invalid_argument, "nothing to warp");
+    for (float v : quad)
+        if (!std::isfinite(v)) return Status::error(Error::invalid_argument, "the page corners are not finite");
+    const int w = bitmap.width, h = bitmap.height;
+    const double q[4][2] = {{quad[0] * w, quad[1] * h}, {quad[2] * w, quad[3] * h},
+                            {quad[4] * w, quad[5] * h}, {quad[6] * w, quad[7] * h}};
+    // A quad with no area would warp from a line or a point; the shoelace test
+    // rejects it the same way the facade does.
+    double area = 0;
+    for (int i = 0; i < 4; i++) {
+        const int j = (i + 1) % 4;
+        area += q[i][0] * q[j][1] - q[j][0] * q[i][1];
+    }
+    if (std::abs(area) < 1e-4 * static_cast<double>(w) * h)
+        return Status::error(Error::invalid_argument, "the page corners are degenerate");
+    const double dx1 = q[1][0] - q[2][0], dx2 = q[3][0] - q[2][0], dx3 = q[0][0] - q[1][0] + q[2][0] - q[3][0];
+    const double dy1 = q[1][1] - q[2][1], dy2 = q[3][1] - q[2][1], dy3 = q[0][1] - q[1][1] + q[2][1] - q[3][1];
+    double a, b, c, d, e, f, g, hh;
+    if (std::abs(dx3) < 1e-9 && std::abs(dy3) < 1e-9) {
+        a = q[1][0] - q[0][0]; b = q[2][0] - q[1][0]; c = q[0][0];
+        d = q[1][1] - q[0][1]; e = q[2][1] - q[1][1]; f = q[0][1];
+        g = hh = 0;
+    } else {
+        const double det = dx1 * dy2 - dx2 * dy1;
+        if (std::abs(det) < 1e-9) return Status::error(Error::invalid_argument, "the page corners are degenerate");
+        g = (dx3 * dy2 - dx2 * dy3) / det;
+        hh = (dx1 * dy3 - dx3 * dy1) / det;
+        a = q[1][0] - q[0][0] + g * q[1][0];
+        b = q[3][0] - q[0][0] + hh * q[3][0];
+        c = q[0][0];
+        d = q[1][1] - q[0][1] + g * q[1][1];
+        e = q[3][1] - q[0][1] + hh * q[3][1];
+        f = q[0][1];
+    }
+    auto side = [](const double p[2], const double r[2]) { return std::hypot(p[0] - r[0], p[1] - r[1]); };
+    const int nw = std::max(8, static_cast<int>(std::lround((side(q[0], q[1]) + side(q[3], q[2])) * 0.5)));
+    const int nh = std::max(8, static_cast<int>(std::lround((side(q[0], q[3]) + side(q[1], q[2])) * 0.5)));
+    Bitmap out;
+    out.width = nw;
+    out.height = nh;
+    out.stride = nw * 4;
+    out.pixels.resize(static_cast<size_t>(out.stride) * nh);
+    auto sample = [&](double x, double y, int channel) {
+        x = std::clamp(x, 0.0, w - 1.0);
+        y = std::clamp(y, 0.0, h - 1.0);
+        const int x0 = static_cast<int>(x), y0 = static_cast<int>(y);
+        const int x1 = std::min(x0 + 1, w - 1), y1 = std::min(y0 + 1, h - 1);
+        const double fx = x - x0, fy = y - y0;
+        auto at = [&](int px, int py) {
+            return static_cast<double>(bitmap.pixels[(static_cast<size_t>(py) * w + px) * 4 + channel]);
+        };
+        const double top = at(x0, y0) + (at(x1, y0) - at(x0, y0)) * fx;
+        const double bottom = at(x0, y1) + (at(x1, y1) - at(x0, y1)) * fx;
+        return top + (bottom - top) * fy;
+    };
+    for (int py = 0; py < nh; py++) {
+        for (int px = 0; px < nw; px++) {
+            const double u = (px + 0.5) / nw, v = (py + 0.5) / nh;
+            const double den = g * u + hh * v + 1.0;
+            const double sx = (a * u + b * v + c) / den, sy = (d * u + e * v + f) / den;
+            uint8_t* p = &out.pixels[(static_cast<size_t>(py) * nw + px) * 4];
+            for (int ch = 0; ch < 3; ch++) p[ch] = static_cast<uint8_t>(clamp_byte(static_cast<int>(sample(sx, sy, ch) + 0.5)));
+            p[3] = 255;
+        }
+    }
+    bitmap = std::move(out);
+    return {};
+}
+
 Status crop_region(Bitmap& bitmap, float x0, float y0, float x1, float y1) {
     if (bitmap.empty()) return Status::error(Error::invalid_argument, "nothing to crop");
     if (!std::isfinite(x0) || !std::isfinite(y0) || !std::isfinite(x1) || !std::isfinite(y1))
@@ -219,16 +291,26 @@ Status process_image(Bitmap& bitmap, const ImageOps& ops) {
         !std::isfinite(ops.crop_y1))
         return Status::error(Error::invalid_argument, "the crop rectangle is not finite");
     if (auto st = rotate_image(bitmap, ops.rotation); !st) return st;
-    // Fixed order: rotate, region, autocrop, clear_shadow, enhance, crop. The
-    // region selects one sub-document first; the cleaning steps then work on
-    // it; crop runs last so the wizard cropper's normalized rect maps onto the
-    // cleaned preview it was drawn on.
+    // Fixed order: rotate, quad, region, autocrop, clear_shadow, enhance,
+    // brightness, crop. The quad straightens a photographed page first, so
+    // every later step and every normalized rect sees the page upright.
+    if (ops.has_quad()) {
+        if (auto st = warp_quad(bitmap, ops.quad); !st) return st;
+    }
     if (ops.has_region()) {
         if (auto st = crop_region(bitmap, ops.region_x0, ops.region_y0, ops.region_x1, ops.region_y1); !st) return st;
     }
     if (ops.autocrop) autocrop_border(bitmap);
     if (ops.clear_shadow) flatten_lighting(bitmap, std::clamp(ops.strength, 0.0f, 1.0f));
-    if (ops.enhance) auto_levels(bitmap, std::clamp(ops.strength, 0.0f, 1.0f));
+    if (ops.enhance) {
+        const float amount = ops.enhance_strength > 0.0f ? ops.enhance_strength : ops.strength;
+        auto_levels(bitmap, std::clamp(amount, 0.0f, 1.0f));
+    }
+    if (ops.brightness != 0.0f) {
+        const int shift = static_cast<int>(std::lround(std::clamp(ops.brightness, -1.0f, 1.0f) * 255.0f));
+        for (size_t i = 0; i < bitmap.pixels.size(); i += 4)
+            for (int c = 0; c < 3; c++) bitmap.pixels[i + c] = static_cast<uint8_t>(clamp_byte(bitmap.pixels[i + c] + shift));
+    }
     if (ops.has_crop()) {
         if (auto st = crop_region(bitmap, ops.crop_x0, ops.crop_y0, ops.crop_x1, ops.crop_y1); !st) return st;
     }

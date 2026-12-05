@@ -50,6 +50,7 @@ static void set_page(app *a, doc_tab *t, int page) {
 }
 
 void viewer_draw(cui_ctx *ui, app *a, doc_tab *t) {
+    int close_tab = -1;
     viewer_poll(t, a);
     float dpi = cui_dpi_scale(ui);
     cui_column(ui, .width = CUI_FILL, .height = CUI_FILL, .pad = 12, .gap = 8) {
@@ -87,22 +88,26 @@ void viewer_draw(cui_ctx *ui, app *a, doc_tab *t) {
             }
             bool cont = t->continuous;
             if (cui_checkbox(ui, "Scroll", &cont)) t->continuous = cont;
+            if (strncmp(t->mime, "image/", 6) == 0 &&
+                cui_button(ui, "Edit", .icon = CUI_ICON_PENCIL, .size = CUI_SIZE_SM,
+                           .tooltip = "Crop, enhance and clear shadows")) {
+                dialog_open_image_edit(a, t->doc_id);
+            }
             if (cui_button(ui, "Copy text", .icon = CUI_ICON_COPY, .size = CUI_SIZE_SM,
                            .tooltip = "Copy this page's text")) {
-                static char text[1 << 20];
-                jn_view_page_text(t->view, t->page, text, sizeof text);
-                if (text[0]) {
-                    cui_set_clipboard_text(ui, text);
-                    app_notify(a, "Page text copied", CUI_TONE_SUCCESS);
+                uint64_t gen = jn_view_request_page_text(t->view, t->page);
+                if (gen) {
+                    t->copy_gen = gen;
+                    app_status(a, "Copying…");
                 } else {
-                    app_notify(a, "This page has no text layer", CUI_TONE_WARNING);
+                    app_notify(a, "Could not copy page text", CUI_TONE_WARNING);
                 }
             }
             if (cui_button(ui, "Print", .icon = CUI_ICON_PRINTER, .size = CUI_SIZE_SM,
                            .tooltip = "Print this document (Ctrl P)", .shortcut = "Ctrl P"))
                 dialog_open_print_doc(a, t->doc_id);
             if (cui_icon_button(ui, CUI_ICON_X, .size = CUI_SIZE_SM, .tooltip = "Close tab"))
-                app_close_tab(a, a->active_tab);
+                close_tab = (int)(t - a->tabs);   /* defer: the canvas below still uses t */
         }
 
         cui_row(ui, .gap = 8) {
@@ -165,4 +170,5 @@ void viewer_draw(cui_ctx *ui, app *a, doc_tab *t) {
             if (dpi > 1.01f) cui_textf(ui, "· %.1fx display", dpi);
         }
     }
+    if (close_tab >= 0) app_close_tab(a, close_tab);
 }

@@ -68,6 +68,25 @@ std::string col_text(sqlite3_stmt* s, int i) {
     return p ? std::string(reinterpret_cast<const char*>(p), static_cast<size_t>(n)) : std::string();
 }
 
+// Rows are untrusted: reject traversal, absolute paths, backslashes and
+// control bytes before a stored path reaches any filesystem caller.
+bool is_safe_rel_path(std::string_view rel) {
+    if (rel.empty() || rel.front() == '/' || rel.find('\\') != std::string_view::npos) return false;
+    for (char c : rel) {
+        unsigned char u = static_cast<unsigned char>(c);
+        if (u < 0x20 || u == 0x7f) return false;
+    }
+    size_t start = 0;
+    while (start <= rel.size()) {
+        size_t slash = rel.find('/', start);
+        if (slash == std::string_view::npos) slash = rel.size();
+        std::string_view part = rel.substr(start, slash - start);
+        if (part.empty() || part == "." || part == "..") return false;
+        start = slash + 1;
+    }
+    return true;
+}
+
 Status sqlite_status(sqlite3* db, std::string_view what) {
     return Status::error(Error::database, std::string(what) + ": " + sqlite3_errmsg(db));
 }
@@ -80,6 +99,27 @@ std::string escape_sql_string(std::string_view s) {
         else out.push_back(c);
     }
     return out;
+}
+
+// Canonical YYYY-MM-DD for a valid calendar date; a trailing time part is
+// ignored. Empty or unrecognized text has no document date.
+std::optional<std::string> normalize_doc_date(std::string_view raw) {
+    std::string s = trim(raw);
+    if (s.empty()) return std::nullopt;
+    int year = 0, month = 0, day = 0, used = 0;
+    if (std::sscanf(s.c_str(), "%4d-%2d-%2d%n", &year, &month, &day, &used) != 3) return std::nullopt;
+    if (used < 8) return std::nullopt;
+    if (static_cast<size_t>(used) < s.size() && s[static_cast<size_t>(used)] != 'T' &&
+        s[static_cast<size_t>(used)] != ' ')
+        return std::nullopt;
+    static const int month_days[] = {31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31};
+    if (year < 1 || month < 1 || month > 12 || day < 1) return std::nullopt;
+    int limit = month_days[month - 1];
+    if (month == 2 && (year % 4 == 0 && (year % 100 != 0 || year % 400 == 0))) limit = 29;
+    if (day > limit) return std::nullopt;
+    char buf[11];
+    std::snprintf(buf, sizeof buf, "%04d-%02d-%02d", year, month, day);
+    return std::string(buf);
 }
 
 struct Binding {
@@ -105,6 +145,76 @@ void bind_all(sqlite3_stmt* stmt, const std::vector<Binding>& binds) {
 
 Binding bt(std::string s) { Binding b; b.kind = Binding::Kind::text; b.s = std::move(s); return b; }
 Binding bi(int64_t v) { Binding b; b.kind = Binding::Kind::integer; b.i = v; return b; }
+
+// Filters shared by FTS search and the trigram name lookup. The caller supplies
+// the FROM clause, so every condition references the document alias d.
+void append_search_filters(const ParsedQuery& q, std::string& where, std::vector<Binding>& filters) {
+    int sub = 0;
+    auto add_category_filter = [&](std::string value) {
+        std::string alias = "cat" + std::to_string(++sub);
+        where += " AND EXISTS (WITH RECURSIVE " + alias + "(id) AS ("
+                 "SELECT id FROM categories WHERE name=? COLLATE NOCASE "
+                 "UNION ALL SELECT c2.id FROM categories c2 JOIN " + alias + " ON c2.parent_id=" + alias + ".id) "
+                 "SELECT 1 FROM " + alias + " WHERE " + alias + ".id=d.category_id)";
+        filters.push_back(bt(std::move(value)));
+    };
+    for (const auto& name : q.categories) add_category_filter(name);
+    if (q.category_id) {
+        std::string alias = "cat" + std::to_string(++sub);
+        where += " AND EXISTS (WITH RECURSIVE " + alias + "(id) AS ("
+                 "SELECT id FROM categories WHERE id=? "
+                 "UNION ALL SELECT c2.id FROM categories c2 JOIN " + alias + " ON c2.parent_id=" + alias + ".id) "
+                 "SELECT 1 FROM " + alias + " WHERE " + alias + ".id=d.category_id)";
+        filters.push_back(bi(q.category_id));
+    }
+    for (const auto& tag : q.tags) {
+        // A set membership test lets SQLite use idx_dt_tag; the correlated
+        // EXISTS form scanned every document (67 ms vs 10 ms at 100k).
+        where += " AND d.id IN (SELECT dt.document_id FROM document_tags dt JOIN tags t ON t.id=dt.tag_id "
+                 "WHERE t.name=? COLLATE NOCASE)";
+        filters.push_back(bt(tag));
+    }
+    if (q.tag_id) {
+        where += " AND EXISTS (SELECT 1 FROM document_tags dt WHERE dt.document_id=d.id AND dt.tag_id=?)";
+        filters.push_back(bi(q.tag_id));
+    }
+    for (const auto& mime : q.mimes) {
+        where += " AND d.mime LIKE ?";
+        filters.push_back(bt(mime));
+    }
+    // Written as an OR over the indexed columns so SQLite can use a
+    // multi-index OR; COALESCE(NULLIF(...)) forced a full scan.
+    if (q.before) {
+        const std::string bound = normalize_doc_date(*q.before).value_or(*q.before);
+        where += " AND ((d.doc_date IS NOT NULL AND d.doc_date<>'' AND d.doc_date < ?)"
+                 " OR ((d.doc_date IS NULL OR d.doc_date='') AND d.added_at < ?))";
+        filters.push_back(bt(bound));
+        filters.push_back(bt(bound));
+    }
+    if (q.after) {
+        const std::string bound = normalize_doc_date(*q.after).value_or(*q.after);
+        where += " AND ((d.doc_date IS NOT NULL AND d.doc_date<>'' AND d.doc_date >= ?)"
+                 " OR ((d.doc_date IS NULL OR d.doc_date='') AND d.added_at >= ?))";
+        filters.push_back(bt(bound));
+        filters.push_back(bt(bound));
+    }
+    if (q.size) {
+        const char* op = "=";
+        switch (q.size->op) {
+            case SizeConstraint::Op::lt: op = "<"; break;
+            case SizeConstraint::Op::lte: op = "<="; break;
+            case SizeConstraint::Op::gt: op = ">"; break;
+            case SizeConstraint::Op::gte: op = ">="; break;
+            case SizeConstraint::Op::eq: op = "="; break;
+        }
+        where += std::string(" AND d.size_bytes ") + op + " ?";
+        filters.push_back(bi(static_cast<int64_t>(q.size->bytes)));
+    }
+    if (q.inbox) {
+        where += " AND d.category_id IS NULL AND NOT EXISTS "
+                 "(SELECT 1 FROM document_tags dt WHERE dt.document_id=d.id)";
+    }
+}
 
 // Builds a folded copy of text plus a map from every folded byte to the byte
 // offset it came from in the original. Used for snippets on original text.
@@ -174,9 +284,7 @@ std::string make_snippet(std::string_view title, std::string_view body, const st
     return out;
 }
 
-// Result totals above this are reported as the cap so a common word does not
-// pay a full FTS scan just for a number the UI rounds to "10000+".
-constexpr int kTotalCap = 10000;
+constexpr int kTotalCap = kSearchTotalCap;
 
 constexpr const char* kDocumentColumns =
     "d.id, d.sha256, d.title, d.orig_name, d.rel_path, d.mime, d.size_bytes, "
@@ -191,6 +299,7 @@ Document read_document(sqlite3_stmt* s) {
     d.title = col_text(s, 2);
     d.orig_name = col_text(s, 3);
     d.rel_path = col_text(s, 4);
+    if (!is_safe_rel_path(d.rel_path)) d.rel_path.clear();
     d.mime = col_text(s, 5);
     d.size_bytes = sqlite3_column_int64(s, 6);
     d.page_count = sqlite3_column_int(s, 7);
@@ -269,6 +378,9 @@ public:
                                     const std::vector<std::string>& tags) override {
         std::lock_guard lock(mu_);
         if (!db_) return Status::error(Error::database, "database is not open");
+        std::optional<std::string> doc_date = normalize_doc_date(doc.doc_date);
+        if (!doc_date && !trim(doc.doc_date).empty())
+            return Status::error(Error::invalid_argument, "document date must be YYYY-MM-DD");
         if (auto st = begin(); !st) return st;
         Stmt ins(db_,
                  "INSERT INTO documents(sha256,title,orig_name,rel_path,mime,size_bytes,page_count,width,height,"
@@ -285,7 +397,7 @@ public:
         ins.integer(8, doc.width);
         ins.integer(9, doc.height);
         ins.opt_int(10, doc.category_id);
-        if (doc.doc_date.empty()) ins.null(11); else ins.text(11, doc.doc_date);
+        if (doc_date) ins.text(11, *doc_date); else ins.null(11);
         ins.text(12, doc.added_at.empty() ? now_iso8601() : doc.added_at);
         ins.text(13, doc.modified_at.empty() ? now_iso8601() : doc.modified_at);
         ins.text(14, doc.status);
@@ -354,14 +466,24 @@ public:
 
     Status update_document(int64_t id, const DocPatch& patch) override {
         std::lock_guard lock(mu_);
+        std::optional<std::string> doc_date;
+        bool clear_doc_date = patch.clear_doc_date;
+        if (patch.doc_date && !patch.clear_doc_date) {
+            doc_date = normalize_doc_date(*patch.doc_date);
+            if (!doc_date) {
+                if (!trim(*patch.doc_date).empty())
+                    return Status::error(Error::invalid_argument, "document date must be YYYY-MM-DD");
+                clear_doc_date = true;
+            }
+        }
         if (auto st = begin(); !st) return st;
         std::string sql = "UPDATE documents SET modified_at=?";
         std::vector<Binding> binds;
         binds.push_back(bt(now_iso8601()));
         if (patch.title) { sql += ", title=?"; binds.push_back(bt(*patch.title)); }
         if (patch.notes) { sql += ", notes=?"; binds.push_back(bt(*patch.notes)); }
-        if (patch.clear_doc_date) sql += ", doc_date=NULL";
-        else if (patch.doc_date) { sql += ", doc_date=?"; binds.push_back(bt(*patch.doc_date)); }
+        if (clear_doc_date) sql += ", doc_date=NULL";
+        else if (doc_date) { sql += ", doc_date=?"; binds.push_back(bt(*doc_date)); }
         if (patch.clear_category) sql += ", category_id=NULL";
         else if (patch.category_id) { sql += ", category_id=?"; binds.push_back(bi(*patch.category_id)); }
         sql += " WHERE id=?";
@@ -491,38 +613,78 @@ public:
     }
 
     Result<SearchPage> name_fragment(std::string_view fragment, int limit) override {
+        ParsedQuery q;
+        q.name_fragment = std::string(fragment);
+        auto page = name_fragment(q, 0, limit);
+        if (page) {
+            // The unfiltered form historically reported the returned rows.
+            page->total = static_cast<int>(page->hits.size());
+            page->total_capped = false;
+        }
+        return page;
+    }
+
+    Result<SearchPage> name_fragment(const ParsedQuery& q, int offset, int limit) override {
         std::lock_guard lock(search_mu_);
         if (!search_) return Status::error(Error::database, "database is not open");
         sqlite3* reader = search_;
+        offset = std::max(0, offset);
+        limit = std::clamp(limit, 1, 500);
         SearchPage page;
+        page.offset = offset;
         page.limit = limit;
-        {
-            Stmt st(reader,
-                    "SELECT d.id, d.title, d.mime, d.size_bytes, d.added_at, COALESCE(d.doc_date,''), "
-                    "COALESCE(c.name,''), "
-                    "COALESCE((SELECT group_concat(t.name, ', ') FROM document_tags dt JOIN tags t ON t.id=dt.tag_id "
-                    "WHERE dt.document_id=d.id),'') "
-                    "FROM doc_tri JOIN documents d ON d.id=doc_tri.rowid "
-                    "LEFT JOIN categories c ON c.id=d.category_id "
-                    "WHERE doc_tri MATCH ? AND d.status='active' LIMIT ?");
-            if (!st) return Status::error(Error::database, st.error());
-            st.text(1, fts_quote(fragment));
-            st.integer(2, limit);
-            while (st.step() == SQLITE_ROW) {
-                SearchHit h;
-                h.id = sqlite3_column_int64(st.get(), 0);
-                h.title = col_text(st.get(), 1);
-                h.mime = col_text(st.get(), 2);
-                h.size_bytes = sqlite3_column_int64(st.get(), 3);
-                h.added_at = col_text(st.get(), 4);
-                h.doc_date = col_text(st.get(), 5);
-                h.category_name = col_text(st.get(), 6);
-                h.tags_text = col_text(st.get(), 7);
-                h.rank = 0;
-                page.hits.push_back(std::move(h));
-            }
+        page.query = q.raw;
+        if (q.name_fragment.size() < 3) return page;
+
+        std::string where = "WHERE d.status=? AND doc_tri MATCH ?";
+        std::vector<Binding> filters;
+        filters.push_back(bt(q.trash ? "trashed" : "active"));
+        filters.push_back(bt(fts_quote(q.name_fragment)));
+        append_search_filters(q, where, filters);
+        // Trigram hits complement FTS. Skipping documents FTS already matches
+        // keeps the merged total and later pages from double-counting them.
+        if (!q.fts_expr.empty() && q.has_positive) {
+            where += " AND NOT EXISTS (SELECT 1 FROM doc_fts WHERE doc_fts.rowid=d.id AND doc_fts MATCH ?)";
+            filters.push_back(bt(q.fts_expr));
         }
-        page.total = static_cast<int>(page.hits.size());
+
+        const std::string from = "FROM doc_tri JOIN documents d ON d.id=doc_tri.rowid "
+                                 "LEFT JOIN categories c ON c.id=d.category_id " + where;
+
+        std::string count_sql = "SELECT count(*) FROM (SELECT 1 " + from + " LIMIT " +
+                                std::to_string(kTotalCap + 1) + ")";
+        Stmt count(reader, count_sql);
+        if (!count) return Status::error(Error::database, count.error());
+        bind_all(count.get(), filters);
+        int total = 0;
+        if (count.step() == SQLITE_ROW) total = sqlite3_column_int(count.get(), 0);
+        page.total_capped = total > kTotalCap;
+        page.total = page.total_capped ? kTotalCap : total;
+
+        std::string select =
+            "SELECT d.id, d.title, d.mime, d.size_bytes, d.added_at, COALESCE(d.doc_date,''), "
+            "COALESCE(c.name,''), "
+            "COALESCE((SELECT group_concat(t.name, ', ') FROM document_tags dt JOIN tags t ON t.id=dt.tag_id "
+            "WHERE dt.document_id=d.id),'') " + from + " ORDER BY d.id LIMIT ? OFFSET ?";
+        Stmt st(reader, select);
+        if (!st) return Status::error(Error::database, st.error());
+        std::vector<Binding> binds = filters;
+        binds.push_back(bi(limit));
+        binds.push_back(bi(offset));
+        bind_all(st.get(), binds);
+        while (st.step() == SQLITE_ROW) {
+            SearchHit h;
+            h.id = sqlite3_column_int64(st.get(), 0);
+            h.title = col_text(st.get(), 1);
+            h.mime = col_text(st.get(), 2);
+            h.size_bytes = sqlite3_column_int64(st.get(), 3);
+            h.added_at = col_text(st.get(), 4);
+            h.doc_date = col_text(st.get(), 5);
+            h.category_name = col_text(st.get(), 6);
+            h.tags_text = col_text(st.get(), 7);
+            h.rank = 0;
+            page.hits.push_back(std::move(h));
+        }
         return page;
     }
 
@@ -550,12 +712,8 @@ public:
         std::lock_guard lock(mu_);
         std::string clean = trim(name);
         if (clean.empty()) return Status::error(Error::invalid_argument, "category name is empty");
-        Stmt exists(db_, "SELECT id FROM categories WHERE name=? COLLATE NOCASE AND "
-                         "(parent_id IS ? OR parent_id = ?)");
-        exists.text(1, clean);
-        exists.opt_int(2, parent);
-        exists.opt_int(3, parent);
-        if (exists.step() == SQLITE_ROW) return Status::error(Error::already_exists, "category already exists");
+        if (category_name_taken_locked(clean, parent, 0))
+            return Status::error(Error::already_exists, "category already exists");
         Stmt st(db_, "INSERT INTO categories(parent_id,name) VALUES(?,?)");
         if (!st) return Status::error(Error::database, st.error());
         st.opt_int(1, parent);
@@ -566,8 +724,20 @@ public:
 
     Status rename_category(int64_t id, std::string_view name) override {
         std::lock_guard lock(mu_);
+        std::string clean = trim(name);
+        if (clean.empty()) return Status::error(Error::invalid_argument, "category name is empty");
+        std::optional<int64_t> parent;
+        {
+            Stmt current(db_, "SELECT parent_id FROM categories WHERE id=?");
+            current.integer(1, id);
+            if (current.step() != SQLITE_ROW) return Status::error(Error::not_found, "category not found");
+            if (sqlite3_column_type(current.get(), 0) != SQLITE_NULL)
+                parent = sqlite3_column_int64(current.get(), 0);
+        }
+        if (category_name_taken_locked(clean, parent, id))
+            return Status::error(Error::already_exists, "category already exists");
         Stmt st(db_, "UPDATE categories SET name=? WHERE id=?");
-        st.text(1, trim(name));
+        st.text(1, clean);
         st.integer(2, id);
         return st.step() == SQLITE_DONE ? Status{} : sqlite_status(db_, "rename category");
     }
@@ -617,18 +787,23 @@ public:
 
     Status rename_tag(int64_t id, std::string_view name) override {
         std::lock_guard lock(mu_);
+        std::string clean = trim(name);
+        if (clean.empty()) return Status::error(Error::invalid_argument, "tag name is empty");
+        if (auto st = begin(); !st) return st;
         Stmt st(db_, "UPDATE tags SET name=? WHERE id=?");
-        st.text(1, trim(name));
+        if (!st) return rollback(st.error());
+        st.text(1, clean);
         st.integer(2, id);
-        if (st.step() != SQLITE_DONE) return sqlite_status(db_, "rename tag");
+        if (st.step() != SQLITE_DONE) return rollback(sqlite_errmsg());
         // Reindex documents carrying this tag so the FTS tags column is current.
         Stmt docs(db_, "SELECT document_id FROM document_tags WHERE tag_id=?");
+        if (!docs) return rollback(docs.error());
         docs.integer(1, id);
         std::vector<int64_t> ids;
         while (docs.step() == SQLITE_ROW) ids.push_back(sqlite3_column_int64(docs.get(), 0));
         for (int64_t doc_id : ids)
-            if (auto s = reindex_locked(doc_id); !s) return s;
-        return {};
+            if (auto s = reindex_locked(doc_id); !s) return rollback(s.message);
+        return commit();
     }
 
     Status delete_tag(int64_t id) override {
@@ -887,6 +1062,7 @@ public:
             f.id = sqlite3_column_int64(st.get(), 0);
             f.sha256 = col_text(st.get(), 1);
             f.rel_path = col_text(st.get(), 2);
+            if (!is_safe_rel_path(f.rel_path)) f.rel_path.clear();
             f.size_bytes = sqlite3_column_int64(st.get(), 3);
             f.status = col_text(st.get(), 4);
             out.push_back(std::move(f));
@@ -1037,6 +1213,19 @@ private:
         return {};
     }
 
+    // Case-insensitive sibling check shared by create and rename. Root
+    // categories (NULL parent) are compared with IS, not =.
+    bool category_name_taken_locked(std::string_view name, const std::optional<int64_t>& parent,
+                                    int64_t exclude_id) {
+        Stmt st(db_, "SELECT id FROM categories WHERE id<>? AND name=? COLLATE NOCASE AND "
+                     "(parent_id IS ? OR parent_id = ?)");
+        st.integer(1, exclude_id);
+        st.text(2, name);
+        st.opt_int(3, parent);
+        st.opt_int(4, parent);
+        return st.step() == SQLITE_ROW;
+    }
+
     // Writes the FTS rows for one document. Must run inside a transaction on
     // the writer connection.
     Status reindex_locked(int64_t id) {
@@ -1109,69 +1298,7 @@ private:
             filters.push_back(bt(expr));
         }
 
-        int sub = 0;
-        auto add_category_filter = [&](std::string value) {
-            std::string alias = "cat" + std::to_string(++sub);
-            where += " AND EXISTS (WITH RECURSIVE " + alias + "(id) AS ("
-                     "SELECT id FROM categories WHERE name=? COLLATE NOCASE "
-                     "UNION ALL SELECT c2.id FROM categories c2 JOIN " + alias + " ON c2.parent_id=" + alias + ".id) "
-                     "SELECT 1 FROM " + alias + " WHERE " + alias + ".id=d.category_id)";
-            filters.push_back(bt(std::move(value)));
-        };
-        for (const auto& name : q.categories) add_category_filter(name);
-        if (q.category_id) {
-            std::string alias = "cat" + std::to_string(++sub);
-            where += " AND EXISTS (WITH RECURSIVE " + alias + "(id) AS ("
-                     "SELECT id FROM categories WHERE id=? "
-                     "UNION ALL SELECT c2.id FROM categories c2 JOIN " + alias + " ON c2.parent_id=" + alias + ".id) "
-                     "SELECT 1 FROM " + alias + " WHERE " + alias + ".id=d.category_id)";
-            filters.push_back(bi(q.category_id));
-        }
-        for (const auto& tag : q.tags) {
-            // A set membership test lets SQLite use idx_dt_tag; the correlated
-            // EXISTS form scanned every document (67 ms vs 10 ms at 100k).
-            where += " AND d.id IN (SELECT dt.document_id FROM document_tags dt JOIN tags t ON t.id=dt.tag_id "
-                     "WHERE t.name=? COLLATE NOCASE)";
-            filters.push_back(bt(tag));
-        }
-        if (q.tag_id) {
-            where += " AND EXISTS (SELECT 1 FROM document_tags dt WHERE dt.document_id=d.id AND dt.tag_id=?)";
-            filters.push_back(bi(q.tag_id));
-        }
-        for (const auto& mime : q.mimes) {
-            where += " AND d.mime LIKE ?";
-            filters.push_back(bt(mime));
-        }
-        // Written as an OR over the indexed columns so SQLite can use a
-        // multi-index OR; COALESCE(NULLIF(...)) forced a full scan.
-        if (q.before) {
-            where += " AND ((d.doc_date IS NOT NULL AND d.doc_date<>'' AND d.doc_date < ?)"
-                     " OR ((d.doc_date IS NULL OR d.doc_date='') AND d.added_at < ?))";
-            filters.push_back(bt(*q.before));
-            filters.push_back(bt(*q.before));
-        }
-        if (q.after) {
-            where += " AND ((d.doc_date IS NOT NULL AND d.doc_date<>'' AND d.doc_date >= ?)"
-                     " OR ((d.doc_date IS NULL OR d.doc_date='') AND d.added_at >= ?))";
-            filters.push_back(bt(*q.after));
-            filters.push_back(bt(*q.after));
-        }
-        if (q.size) {
-            const char* op = "=";
-            switch (q.size->op) {
-                case SizeConstraint::Op::lt: op = "<"; break;
-                case SizeConstraint::Op::lte: op = "<="; break;
-                case SizeConstraint::Op::gt: op = ">"; break;
-                case SizeConstraint::Op::gte: op = ">="; break;
-                case SizeConstraint::Op::eq: op = "="; break;
-            }
-            where += std::string(" AND d.size_bytes ") + op + " ?";
-            filters.push_back(bi(static_cast<int64_t>(q.size->bytes)));
-        }
-        if (q.inbox) {
-            where += " AND d.category_id IS NULL AND NOT EXISTS "
-                     "(SELECT 1 FROM document_tags dt WHERE dt.document_id=d.id)";
-        }
+        append_search_filters(q, where, filters);
 
         // Counting every hit costs as much as the page itself on a common
         // word. Cap it: 10,000 hits is 200 pages, and the UI shows "10000+".
@@ -1185,33 +1312,47 @@ private:
         const bool total_capped = total > kTotalCap;
         if (total_capped) total = kTotalCap;
 
+        // A leading '-' flips the base direction of the named sort; relevance
+        // keeps its rank-first order in either form.
         std::string sort = q.sort;
+        bool descending = false;
+        if (!sort.empty() && sort.front() == '-') {
+            descending = true;
+            sort.erase(0, 1);
+        }
+        if (sort.empty()) sort = "added";
+        if (sort == "relevance") descending = false;
+
+        const bool relevance = sort == "relevance" && fts;
         std::string sort_expr = "d.added_at";
-        std::string sort_dir = " DESC";
-        std::string outer_order;
-        if (sort == "relevance" && fts) {
+        bool base_asc = false;
+        if (relevance) {
             sort_expr = "d.added_at";
-            outer_order = "matched.rank ASC, sort_key DESC";
         } else if (sort == "title") {
-            sort_expr = "d.title";
-            sort_dir = " ASC";
-            outer_order = "sort_key COLLATE NOCASE ASC";
+            sort_expr = "d.title COLLATE NOCASE";
+            base_asc = true;
         } else if (sort == "size") {
             sort_expr = "d.size_bytes";
-            outer_order = "sort_key DESC";
         } else if (sort == "date") {
             sort_expr = "COALESCE(NULLIF(d.doc_date,''), d.added_at)";
-            outer_order = "sort_key DESC";
-        } else {
-            sort_expr = "d.added_at";
-            outer_order = "sort_key DESC";
         }
-        std::string inner_order = (sort == "relevance" && fts) ? "rank ASC, " + sort_expr + " DESC"
-                                                                 : sort_expr + sort_dir;
+        const bool ascending = base_asc != descending;
+        const std::string sort_dir = ascending ? " ASC" : " DESC";
+        std::string inner_order;
+        std::string outer_order;
+        if (relevance) {
+            inner_order = "rank ASC, " + sort_expr + " DESC, d.id DESC";
+            outer_order = "matched.rank ASC, sort_key DESC, matched.id DESC";
+        } else {
+            // The id tiebreaker keeps equal keys in a stable order across pages.
+            const std::string title_collate = sort == "title" ? " COLLATE NOCASE" : "";
+            inner_order = sort_expr + sort_dir + ", d.id" + sort_dir;
+            outer_order = "sort_key" + title_collate + sort_dir + ", matched.id" + sort_dir;
+        }
         // Only the page's rows (50) are joined back for display columns: doing
         // the tag/body subqueries for every match made search linear in hits.
         std::string select =
-            "WITH matched AS (SELECT d.id AS id, " + std::string(fts ? "bm25(doc_fts,10.0,5.0,3.0,1.0)" : "0.0") +
+            "WITH matched AS (SELECT d.id AS id, " + std::string(fts ? "bm25(doc_fts,10.0,3.0,1.0,5.0)" : "0.0") +
             " AS rank, " + sort_expr + " AS sort_key " + from + where + " ORDER BY " + inner_order +
             " LIMIT ? OFFSET ?) "
             "SELECT d.id, d.title, d.mime, d.size_bytes, d.added_at, COALESCE(d.doc_date,''), "

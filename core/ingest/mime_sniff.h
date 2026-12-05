@@ -1,4 +1,4 @@
-// Type detection by magic bytes. Extensions are only a tie-breaker.
+// Type detection by magic bytes, with the extension as a fallback.
 #pragma once
 
 #include <cstdint>
@@ -11,7 +11,7 @@ namespace jocasta {
 struct SniffResult {
     std::string mime;
     std::string extension;
-    bool previewable = false;   // an image or a PDF
+    bool previewable = false;   // the viewer can decode it
     bool text = false;          // text extracted directly from bytes
 };
 

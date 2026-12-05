@@ -22,8 +22,13 @@ typedef struct jn_result_page jn_result_page;
  *    rotated frame, with crop applied inside the region; and added
  *    jn_scan_to_pdf_ex with pdfs_per_page after generation. Both are source
  *    compatible with version 1 callers (crop offsets and old call sites stay
- *    in place). */
-#define JN_API_VERSION 2
+ *    in place).
+ * 3: added jn_save_image_edit, which writes a processed copy of a stored image
+ *    back as a new document. Source compatible with version 2 callers.
+ * 4: added the page corners (a photographed page straightened before anything
+ *    else), a separate enhance amount and a brightness shift at the end of
+ *    jn_image_ops. Source compatible with version 3 callers. */
+#define JN_API_VERSION 4
 
 enum {
     JN_OK = 0,
@@ -63,7 +68,8 @@ enum {
     JN_EVENT_PRINT_PROGRESS = 13,
     JN_EVENT_PRINT_DONE = 14,
     JN_EVENT_SCAN_PROGRESS = 15,
-    JN_EVENT_SCAN_DONE = 16
+    JN_EVENT_SCAN_DONE = 16,
+    JN_EVENT_COPY_TEXT_DONE = 17
 };
 
 typedef struct jn_event {
@@ -284,6 +290,12 @@ typedef struct jn_image_ops {
     float strength;           /* 0..1 for enhance and clear_shadow */
     float crop_x0, crop_y0, crop_x1, crop_y1;   /* normalized; all zero = no crop */
     float region_x0, region_y0, region_x1, region_y1; /* sub-document; all zero = whole image */
+    /* Four page corners clockwise from the top left, normalized in the rotated
+     * frame. All zero disables the straighten; otherwise the page is warped
+     * onto a rectangle before the region and crop apply. */
+    float quad_x0, quad_y0, quad_x1, quad_y1, quad_x2, quad_y2, quad_x3, quad_y3;
+    float enhance_strength;   /* 0..1 for enhance alone; 0 follows `strength` */
+    float brightness;         /* -1..1 added to every channel; 0 leaves it alone */
 } jn_image_ops;
 
 typedef enum jn_page_sizing {
@@ -353,6 +365,14 @@ jn_status jn_detect_regions(jn_lib *lib, const jn_scan_page *page, float sensiti
  * wizard previews. Blocking. Invalid operations are rejected before the image
  * is loaded. The bitmap stays valid until the next call. */
 jn_status jn_scan_preview(jn_lib *lib, const jn_scan_page *page, int max_side, jn_bitmap *out);
+
+/* Applies jn_image_ops to a stored image and imports the result as a new PNG
+ * document titled "<title> (edited)", keeping the original's category and
+ * tags. Asynchronous; one JN_EVENT_INGEST_DONE carries the new document id.
+ * code 0 saved, 3 the edited pixels duplicate an existing document, 1 failed,
+ * 2 cancelled. Rejects a non-image document (JN_ERR_UNSUPPORTED) and invalid
+ * operations (JN_ERR_INVALID) before any work is queued. */
+jn_status jn_save_image_edit(jn_lib *lib, jn_id id, const jn_image_ops *ops, uint64_t *generation);
 
 /* Lifecycle ----------------------------------------------------------------- */
 jn_status jn_open(const char *root, jn_lib **out);
@@ -454,6 +474,13 @@ jn_status jn_view_page_size(jn_view *view, int page, float *width, float *height
 uint64_t jn_view_find_text(jn_view *view, int page, const char *needle);
 int jn_view_find_hits(jn_view *view, jn_rect *out, int cap);   /* -1 while searching */
 void jn_view_page_text(jn_view *view, int page, char *out, int cap);
+/* Queues page-text extraction on a worker and returns its generation, or 0
+ * when the view cannot serve the request. Completion arrives as
+ * JN_EVENT_COPY_TEXT_DONE carrying the same generation; read the text with
+ * jn_view_take_page_text(), which returns JN_PENDING until then. The older
+ * jn_view_page_text stays available for callers that can block. */
+uint64_t jn_view_request_page_text(jn_view *view, int page);
+jn_status jn_view_take_page_text(jn_view *view, uint64_t generation, char *out, int cap);
 
 #ifdef __cplusplus
 }

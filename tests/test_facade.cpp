@@ -3,6 +3,7 @@
 #include <chrono>
 #include <cmath>
 #include <filesystem>
+#include <fstream>
 #include <string>
 #include <thread>
 #include <vector>
@@ -143,7 +144,126 @@ TEST_CASE("C facade: open, import, search, view") {
     CHECK(bmp.pixels != nullptr);
     CHECK(bmp.pixels[3] == 255);
 
+    CHECK(jn_view_request_page_text(nullptr, 0) == 0);
+    char scratch[8] = {0};
+    CHECK(jn_view_take_page_text(view, 0, scratch, sizeof scratch).code == JN_ERR_INVALID);
+
+    uint64_t copy_gen = jn_view_request_page_text(view, 0);
+    REQUIRE(copy_gen > 0);
+    char text[1 << 20] = {0};
+    int copy_code = JN_PENDING;
+    bool copy_done = false;
+    for (int i = 0; i < 600 && (copy_code == JN_PENDING || !copy_done); i++) {
+        if (copy_code == JN_PENDING)
+            copy_code = jn_view_take_page_text(view, copy_gen, text, sizeof text).code;
+        jn_event events[16];
+        int count = 0;
+        if (jn_poll_events(lib, events, 16, &count).code == JN_OK) {
+            for (int k = 0; k < count; k++)
+                if (events[k].type == JN_EVENT_COPY_TEXT_DONE && events[k].generation == copy_gen)
+                    copy_done = true;
+        }
+        if (copy_code == JN_PENDING || !copy_done)
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    }
+    REQUIRE(copy_code == JN_OK);
+    CHECK(copy_done);
+    CHECK(std::string(text).find("Jocasta") != std::string::npos);
+
     jn_view_close(view);
+    CHECK(jn_view_request_page_text(nullptr, 0) == 0);
+    CHECK(jn_view_take_page_text(nullptr, 1, text, sizeof text).code == JN_ERR_INVALID);
+    jn_close(lib);
+}
+
+TEST_CASE("C facade: save_image_edit writes a cleaned copy as a new document") {
+    TempDir dir;
+    jn_lib* lib = nullptr;
+    REQUIRE(jn_open(jocasta::path_to_utf8(dir.path / "lib").c_str(), &lib).code == JN_OK);
+
+    std::string path = data_path("photo.png").string();
+    const char* paths[] = {path.c_str()};
+    REQUIRE(jn_import_paths(lib, paths, 1, 0, nullptr).code == JN_OK);
+    for (int i = 0; i < 600 && jn_pending_jobs(lib) > 0; i++)
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+
+    jn_image_ops ops{};
+    ops.enhance = 1;
+    ops.clear_shadow = 1;
+    ops.crop_x0 = 0.1f;
+    ops.crop_y0 = 0.1f;
+    ops.crop_x1 = 0.9f;
+    ops.crop_y1 = 0.9f;
+    uint64_t gen = 0;
+    REQUIRE(jn_save_image_edit(lib, 1, &ops, &gen).code == JN_OK);
+    REQUIRE(gen > 0);
+
+    jn_id created = 0;
+    for (int i = 0; i < 1200 && !created; i++) {
+        jn_event events[16];
+        int count = 0;
+        if (jn_poll_events(lib, events, 16, &count).code != JN_OK) break;
+        for (int k = 0; k < count; k++)
+            if (events[k].type == JN_EVENT_INGEST_DONE && events[k].generation == gen) created = events[k].document_id;
+        if (!created) std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    }
+    REQUIRE(created != 0);
+    CHECK(created != 1);
+
+    jn_doc doc{};
+    REQUIRE(jn_get_doc(lib, created, &doc).code == JN_OK);
+    CHECK(std::string(doc.mime) == "image/png");
+    CHECK(std::string(doc.title) == "photo (edited)");
+    CHECK(doc.size_bytes > 0);
+
+    // The original is untouched.
+    jn_doc original{};
+    REQUIRE(jn_get_doc(lib, 1, &original).code == JN_OK);
+    CHECK(std::string(original.title) == "photo");
+    CHECK(std::string(original.mime) == "image/png");
+
+    // Validation: bad ops, a missing document and a non-image are rejected.
+    jn_image_ops bad = ops;
+    bad.rotation = 45;
+    uint64_t rejected = 99;
+    CHECK(jn_save_image_edit(lib, 1, &bad, &rejected).code == JN_ERR_INVALID);
+    CHECK(rejected == 0);
+    CHECK(jn_save_image_edit(lib, 1, nullptr, &rejected).code == JN_ERR_INVALID);
+    CHECK(jn_save_image_edit(lib, 999, &ops, &rejected).code == JN_ERR_NOT_FOUND);
+
+    // Page corners, brightness and the separate enhance amount are validated
+    // before any work starts.
+    jn_image_ops flat = ops;
+    flat.quad_x0 = flat.quad_y0 = flat.quad_x1 = flat.quad_y1 = 0.5f;
+    flat.quad_x2 = flat.quad_y2 = flat.quad_x3 = flat.quad_y3 = 0.5f;
+    CHECK(jn_save_image_edit(lib, 1, &flat, &rejected).code == JN_ERR_INVALID);
+    jn_image_ops outside = ops;
+    outside.quad_x2 = 1.5f;
+    CHECK(jn_save_image_edit(lib, 1, &outside, &rejected).code == JN_ERR_INVALID);
+    jn_image_ops dim = ops;
+    dim.brightness = 2.0f;
+    CHECK(jn_save_image_edit(lib, 1, &dim, &rejected).code == JN_ERR_INVALID);
+    jn_image_ops over = ops;
+    over.enhance_strength = -0.5f;
+    CHECK(jn_save_image_edit(lib, 1, &over, &rejected).code == JN_ERR_INVALID);
+
+    std::string pdf = data_path("sample.pdf").string();
+    const char* pdf_paths[] = {pdf.c_str()};
+    REQUIRE(jn_import_paths(lib, pdf_paths, 1, 0, nullptr).code == JN_OK);
+    for (int i = 0; i < 600 && jn_pending_jobs(lib) > 0; i++)
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    uint64_t search_gen = 0;
+    REQUIRE(jn_search(lib, "invoice", 0, 10, &search_gen).code == JN_OK);
+    jn_result_page* page = nullptr;
+    for (int i = 0; i < 600 && !page; i++) {
+        if (jn_search_page(lib, search_gen, &page).code == JN_OK) break;
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    }
+    REQUIRE(page);
+    REQUIRE(jn_result_count(page) >= 1);
+    jn_id pdf_id = jn_result_hit(page, 0)->id;
+    jn_result_free(page);
+    CHECK(jn_save_image_edit(lib, pdf_id, &ops, &rejected).code == JN_ERR_UNSUPPORTED);
     jn_close(lib);
 }
 
@@ -336,5 +456,35 @@ TEST_CASE("C facade: detect_regions validates, zeroes the count and truncates") 
     page.ops = {};
     CHECK(jn_detect_regions(lib, &page, 0.5f, rects, 8, nullptr).code == JN_ERR_INVALID);
     CHECK(jn_detect_regions(lib, nullptr, 0.5f, rects, 8, &count).code == JN_ERR_INVALID);
+    jn_close(lib);
+}
+
+TEST_CASE("C facade: a failed library switch keeps the current library usable") {
+    TempDir dir;
+    const auto current = dir.path / "current";
+    jn_lib* lib = nullptr;
+    REQUIRE(jn_open(jocasta::path_to_utf8(current).c_str(), &lib).code == JN_OK);
+
+    const auto invalid = dir.path / "not-a-library";
+    { std::ofstream out(invalid); out << "not a folder"; }
+
+    const std::string invalid_utf8 = jocasta::path_to_utf8(invalid);
+    CHECK(jn_switch_library(lib, invalid_utf8.c_str()).code != JN_OK);
+
+    // The previous library was reopened, so root, reads and job counts answer.
+    CHECK(std::string(jn_library_root(lib)) == jocasta::path_to_utf8(current));
+    CHECK(jn_pending_jobs(lib) == 0);
+    jn_doc doc{};
+    CHECK(jn_get_doc(lib, 1, &doc).code == JN_ERR_NOT_FOUND);
+    jn_category cats[4];
+    int count = -1;
+    CHECK(jn_list_categories(lib, cats, 4, &count).code == JN_OK);
+    CHECK(count == 0);
+
+    // The handle stays usable for a later switch.
+    const auto other = dir.path / "other";
+    REQUIRE(jn_switch_library(lib, jocasta::path_to_utf8(other).c_str()).code == JN_OK);
+    CHECK(jn_pending_jobs(lib) == 0);
+    CHECK(jn_get_doc(lib, 1, &doc).code == JN_ERR_NOT_FOUND);
     jn_close(lib);
 }

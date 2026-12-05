@@ -34,6 +34,13 @@ std::string random_token() {
     return buf;
 }
 
+bool is_digest(std::string_view sha256) {
+    if (sha256.size() != 64) return false;
+    for (char c : sha256)
+        if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f'))) return false;
+    return true;
+}
+
 }  // namespace
 
 BlobStore::BlobStore(fs::path root, fs::path files_root)
@@ -83,6 +90,13 @@ Result<StagedFile> BlobStore::stage(const fs::path& source, uint64_t max_bytes, 
         in.read(buf.data(), static_cast<std::streamsize>(buf.size()));
         std::streamsize n = in.gcount();
         if (n <= 0) break;
+        // The pre-read size is only a hint: the source can grow while copying.
+        if (max_bytes && copied + static_cast<uint64_t>(n) > max_bytes) {
+            dst.close();
+            fs::remove(out.tmp_path, ec);
+            return Status::error(Error::limit_exceeded,
+                                 "file grew beyond the configured limit: " + source.string());
+        }
         dst.write(buf.data(), n);
         if (!dst) {
             dst.close();
@@ -105,6 +119,10 @@ Result<StagedFile> BlobStore::stage(const fs::path& source, uint64_t max_bytes, 
         return Status::error(Error::io, "flush failed: " + out.tmp_path.string());
     }
     dst.close();
+    if (!dst) {
+        fs::remove(out.tmp_path, ec);
+        return Status::error(Error::io, "close failed in staging: " + out.tmp_path.string());
+    }
 
     // Make the stage durable before the database can learn about it.
     int fd = open_read_only(out.tmp_path);
@@ -128,14 +146,44 @@ Result<CommitInfo> BlobStore::commit(const StagedFile& staged, std::string_view 
     fs::create_directories(dest.parent_path(), ec);
     if (ec) return Status::error(Error::io, "cannot create folder: " + ec.message());
 
-    bool existed = fs::exists(dest, ec);
+    bool existed = false;
+    if (fs::is_regular_file(dest, ec) && !ec) {
+        // The name is content-addressed, but an existing file only proves the
+        // content is stored when its size and digest match; a truncated or
+        // corrupted copy is replaced below.
+        std::error_code size_ec;
+        uint64_t stored_size = fs::file_size(dest, size_ec);
+        std::string error;
+        std::string stored_sha = size_ec ? std::string() : sha256_file(dest, &error);
+        existed = !size_ec && stored_size == staged.size && stored_sha == staged.sha256;
+    }
+    ec.clear();
     if (!existed) {
         fs::rename(staged.tmp_path, dest, ec);
         if (ec) {
             // Fall back to a copy for exotic mounts where rename crosses devices.
             std::error_code ec2;
             fs::copy_file(staged.tmp_path, dest, fs::copy_options::overwrite_existing, ec2);
-            if (ec2) return Status::error(Error::io, "cannot store file: " + ec.message());
+            if (ec2) {
+                // copy_file may leave a partial destination behind; remove it so
+                // the next import does not adopt truncated bytes. Keep a file a
+                // concurrent import already stored correctly.
+                std::error_code check_ec;
+                bool valid = false;
+                if (fs::is_regular_file(dest, check_ec)) {
+                    std::error_code size_ec;
+                    uint64_t stored_size = fs::file_size(dest, size_ec);
+                    if (!size_ec && stored_size == staged.size) {
+                        std::string hash_error;
+                        valid = sha256_file(dest, &hash_error) == staged.sha256;
+                    }
+                }
+                if (!valid) {
+                    std::error_code rm_ec;
+                    if (fs::is_regular_file(dest, rm_ec)) fs::remove(dest, rm_ec);
+                }
+                return Status::error(Error::io, "cannot store file: " + ec2.message());
+            }
             fs::remove(staged.tmp_path, ec2);
         }
         int fd = open_read_only(dest);
@@ -157,6 +205,9 @@ void BlobStore::discard(StagedFile& staged) {
 
 fs::path BlobStore::absolute(std::string_view rel_path) const {
     // Originals may live on another volume; their relative path is unchanged.
+    // Untrusted rows can carry traversal or absolute components: refuse those
+    // outright so callers can treat an empty result as not found.
+    if (!is_valid_rel_path(rel_path)) return {};
     fs::path p = rel_path.rfind("files/", 0) == 0 ? files_root_ : root_;
     size_t start = 0;
     while (start < rel_path.size()) {
@@ -170,6 +221,12 @@ fs::path BlobStore::absolute(std::string_view rel_path) const {
 
 bool BlobStore::is_valid_rel_path(std::string_view rel) {
     if (rel.empty() || rel.front() == '/' || rel.find('\\') != std::string_view::npos) return false;
+    // Reject drive-letter and UNC style paths as well as NUL/control bytes.
+    if (fs::path(std::string(rel)).is_absolute()) return false;
+    for (char c : rel) {
+        unsigned char u = static_cast<unsigned char>(c);
+        if (u < 0x20 || u == 0x7f) return false;
+    }
     size_t start = 0;
     while (start <= rel.size()) {
         size_t slash = rel.find('/', start);
@@ -183,6 +240,7 @@ bool BlobStore::is_valid_rel_path(std::string_view rel) {
 
 Result<std::string> BlobStore::to_trash(std::string_view rel_path) {
     fs::path src = absolute(rel_path);
+    if (src.empty()) return Status::error(Error::not_found, "invalid file path: " + std::string(rel_path));
     std::string name = src.filename().string();
     fs::path dest = files_root_ / "trash" / name;
     std::error_code ec;
@@ -200,6 +258,7 @@ Result<std::string> BlobStore::to_trash(std::string_view rel_path) {
 
 Result<std::string> BlobStore::from_trash(std::string_view rel_path) {
     std::string name = absolute(rel_path).filename().string();
+    if (name.empty()) return Status::error(Error::not_found, "invalid file path: " + std::string(rel_path));
     fs::path src = files_root_ / "trash" / name;
     std::string sha = name.substr(0, name.find('.'));
     if (sha.size() != 64) return Status::error(Error::invalid_argument, "bad trash name");
@@ -215,14 +274,17 @@ Result<std::string> BlobStore::from_trash(std::string_view rel_path) {
 }
 
 Status BlobStore::purge_file(std::string_view rel_path) {
+    fs::path target = absolute(rel_path);
+    if (target.empty()) return Status::error(Error::not_found, "invalid file path: " + std::string(rel_path));
     std::error_code ec;
-    fs::remove(absolute(rel_path), ec);
+    fs::remove(target, ec);
     if (ec && ec != std::errc::no_such_file_or_directory)
         return Status::error(Error::io, "cannot remove file: " + ec.message());
     return {};
 }
 
 std::string BlobStore::thumbnail_rel(std::string_view sha256) const {
+    if (!is_digest(sha256)) return {};
     return "thumbs/" + std::string(sha256.substr(0, 2)) + "/" + std::string(sha256.substr(2, 2)) + "/" +
            std::string(sha256) + "_256.png";
 }
@@ -233,6 +295,7 @@ fs::path BlobStore::thumbnail_path(std::string_view sha256) const {
 
 Result<std::string> BlobStore::write_thumbnail(std::string_view sha256, const std::string& png_bytes) {
     std::string rel = thumbnail_rel(sha256);
+    if (rel.empty()) return Status::error(Error::invalid_argument, "bad digest for thumbnail");
     fs::path path = absolute(rel);
     std::error_code ec;
     fs::create_directories(path.parent_path(), ec);
@@ -294,7 +357,13 @@ void BlobStore::clear_tmp() {
 
 uint64_t BlobStore::free_disk_bytes() const {
     std::error_code ec;
-    auto info = fs::space(root_, ec);
+    // Report the volume that holds the originals: imports land there, not
+    // necessarily on the library/database volume.
+    auto info = fs::space(files_root_, ec);
+    if (ec) {
+        ec.clear();
+        info = fs::space(root_, ec);
+    }
     return ec ? 0 : static_cast<uint64_t>(info.available);
 }
 

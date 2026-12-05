@@ -9,14 +9,14 @@
 namespace jocasta {
 
 Result<ExtractedText> extract_text(std::string_view mime, const std::filesystem::path& path,
-                                   const RenderLimits& limits) {
+                                   const RenderLimits& limits, std::stop_token stop) {
     ExtractedText out;
     if (mime_is_pdf(mime)) {
         PdfEngine engine;
         engine.set_limits(limits);
         if (auto st = engine.open(path); !st) return st;
         out.page_count = engine.pageCount();
-        out.body = engine.documentText();
+        out.body = engine.documentText(stop);
         out.has_text_layer = !out.body.empty();
         return out;
     }
@@ -29,9 +29,20 @@ Result<ExtractedText> extract_text(std::string_view mime, const std::filesystem:
         }
         std::ifstream in(path, std::ios::binary);
         if (!in) return Status::error(Error::io, "cannot read text file");
-        out.body.resize(static_cast<size_t>(size));
-        in.read(out.body.data(), static_cast<std::streamsize>(out.body.size()));
-        out.body.resize(static_cast<size_t>(in.gcount()));
+        // Read in chunks so a cancelled job does not have to wait for the
+        // whole 32 MiB to arrive.
+        constexpr size_t kChunk = 256 * 1024;
+        std::string chunk(kChunk, '\0');
+        out.body.reserve(static_cast<size_t>(size));
+        while (out.body.size() < static_cast<size_t>(size)) {
+            if (stop.stop_requested()) break;
+            const size_t want = std::min(kChunk, static_cast<size_t>(size) - out.body.size());
+            in.read(chunk.data(), static_cast<std::streamsize>(want));
+            const std::streamsize got = in.gcount();
+            if (got <= 0) break;
+            out.body.append(chunk.data(), static_cast<size_t>(got));
+            if (static_cast<size_t>(got) < want) break;
+        }
         out.body.erase(std::remove(out.body.begin(), out.body.end(), '\0'), out.body.end());
         out.has_text_layer = true;
         return out;

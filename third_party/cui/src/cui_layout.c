@@ -862,8 +862,7 @@ static void cui__layout_float(cui_ctx *ui, int i) {
     else if (n->h.kind == CUI_SIZE_GROW) n->rect.h = vh;
     else n->rect.h = n->pref_h;
     if (n->placement != CUI__PLACE_FULL) n->rect.h = CUI_MIN(n->rect.h, CUI_MIN(n->max_h, vh - 2 * margin));
-    float W = n->rect.w, H = n->rect.h, off = n->offset;
-    float x = 0, y = 0;
+    float W = n->rect.w, H = n->rect.h, off = n->offset;    float x = 0, y = 0;
     if (n->placement == CUI__PLACE_FULL) { x = 0; y = 0; }
     else if (n->placement == CUI__PLACE_CENTER) { x = (vw - W) * 0.5f; y = (vh - H) * 0.5f; }
     else if (n->placement == CUI__PLACE_POINT) { x = n->fx; y = n->fy; }

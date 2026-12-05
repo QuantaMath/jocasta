@@ -2,8 +2,12 @@
 
 #include <cmath>
 #include <filesystem>
+#include <fstream>
+#include <string>
+#include <vector>
 
 #include "imaging/detect.h"
+#include "imaging/load.h"
 #include "imaging/process.h"
 #include "pdf/build_pdf.h"
 #include "render/pdf_engine.h"
@@ -47,6 +51,58 @@ int mean_luma(const Bitmap& bitmap, int x0, int y0, int x1, int y1) {
         }
     }
     return static_cast<int>(sum / count) >> 8;
+}
+
+void write_bytes(const std::filesystem::path& path, const std::vector<unsigned char>& bytes) {
+    std::ofstream out(path, std::ios::binary);
+    out.write(reinterpret_cast<const char*>(bytes.data()),
+              static_cast<std::streamsize>(bytes.size()));
+}
+
+// One uncompressed 8-bit grayscale strip, enough for the MuPDF TIFF decoder.
+std::vector<unsigned char> grayscale_tiff(unsigned char value) {
+    std::vector<unsigned char> bytes;
+    auto u16 = [&](unsigned v) {
+        bytes.push_back(static_cast<unsigned char>(v & 0xff));
+        bytes.push_back(static_cast<unsigned char>((v >> 8) & 0xff));
+    };
+    auto u32 = [&](unsigned v) {
+        for (int i = 0; i < 4; i++)
+            bytes.push_back(static_cast<unsigned char>((v >> (8 * i)) & 0xff));
+    };
+    bytes.push_back('I');
+    bytes.push_back('I');
+    u16(42);
+    u32(8);
+    const unsigned entries = 9;
+    const unsigned data_offset = 8 + 2 + entries * 12 + 4;
+    u16(entries);
+    auto entry = [&](unsigned tag, unsigned type, unsigned count, unsigned v) {
+        u16(tag);
+        u16(type);
+        u32(count);
+        u32(v);
+    };
+    entry(256, 4, 1, 1);              // ImageWidth
+    entry(257, 4, 1, 1);              // ImageLength
+    entry(258, 3, 1, 8);              // BitsPerSample
+    entry(259, 3, 1, 1);              // Compression: none
+    entry(262, 3, 1, 1);              // PhotometricInterpretation: BlackIsZero
+    entry(273, 4, 1, data_offset);    // StripOffsets
+    entry(277, 3, 1, 1);              // SamplesPerPixel
+    entry(278, 4, 1, 1);              // RowsPerStrip
+    entry(279, 4, 1, 1);              // StripByteCounts
+    u32(0);                           // no next IFD
+    bytes.push_back(value);
+    return bytes;
+}
+
+std::vector<unsigned char> radiance_hdr(unsigned char r, unsigned char g, unsigned char b,
+                                        unsigned char exponent) {
+    const std::string header = "#?RADIANCE\nFORMAT=32-bit_rle_rgbe\n\n-Y 1 +X 1\n";
+    std::vector<unsigned char> bytes(header.begin(), header.end());
+    bytes.insert(bytes.end(), {r, g, b, exponent});
+    return bytes;
 }
 
 }  // namespace
@@ -349,6 +405,89 @@ TEST_CASE("crop after enhance matches enhancing the preview then cropping") {
     CHECK(actual.pixels == preview.pixels);
 }
 
+TEST_CASE("warp_quad squares up a page photographed at an angle") {
+    // A dark frame around a bright page whose corners are known: the warp
+    // should land the page on a straight rectangle with no frame left.
+    Bitmap source = solid(200, 160, 20, 20, 20);
+    const float page[8] = {0.15f, 0.10f, 0.85f, 0.18f, 0.80f, 0.90f, 0.20f, 0.82f};
+    for (int y = 0; y < 160; y++)
+        for (int x = 0; x < 200; x++) {
+            // Inside the quad only: point-in-quad via the same winding.
+            int inside = 1;
+            for (int i = 0; i < 4 && inside; i++) {
+                const int j = (i + 1) % 4;
+                const float ex = (page[j * 2] - page[i * 2]) * 200;
+                const float ey = (page[j * 2 + 1] - page[i * 2 + 1]) * 160;
+                const float px = x - page[i * 2] * 200, py = y - page[i * 2 + 1] * 160;
+                if (ex * py - ey * px < 0) inside = 0;
+            }
+            if (!inside) continue;
+            uint8_t* p = &source.pixels[(static_cast<size_t>(y) * 200 + x) * 4];
+            p[0] = p[1] = p[2] = 230;
+        }
+
+    ImageOps ops;
+    for (int i = 0; i < 8; i++) ops.quad[i] = page[i];
+    REQUIRE(process_image(source, ops));
+    // Roughly the page's average side lengths, and every pixel is page-bright.
+    CHECK(source.width > 120);
+    CHECK(source.width < 160);
+    CHECK(source.height > 100);
+    CHECK(source.height < 140);
+    CHECK(pixel_at(source, source.width / 2, source.height / 2, 0) > 200);
+    CHECK(mean_luma(source, 0, 0, source.width, source.height) > 200);
+}
+
+TEST_CASE("warp_quad rejects a degenerate quad") {
+    Bitmap source = solid(60, 40, 200, 200, 200);
+    ImageOps ops;
+    for (int i = 0; i < 8; i++) ops.quad[i] = 0.5f;
+    CHECK_FALSE(process_image(source, ops));
+    CHECK(source.width == 60);
+    CHECK(source.height == 40);
+}
+
+TEST_CASE("brightness shifts every channel and clamps at the ends") {
+    Bitmap source = solid(8, 8, 100, 100, 100);
+    ImageOps up;
+    up.brightness = 0.2f;
+    REQUIRE(process_image(source, up));
+    CHECK(pixel_at(source, 0, 0, 0) > 140);
+    CHECK(pixel_at(source, 0, 0, 0) < 160);
+
+    Bitmap bright = solid(8, 8, 250, 250, 250);
+    ImageOps more;
+    more.brightness = 1.0f;
+    REQUIRE(process_image(bright, more));
+    CHECK(pixel_at(bright, 0, 0, 0) == 255);
+
+    Bitmap dark = solid(8, 8, 10, 10, 10);
+    ImageOps less;
+    less.brightness = -1.0f;
+    REQUIRE(process_image(dark, less));
+    CHECK(pixel_at(dark, 0, 0, 0) == 0);
+}
+
+TEST_CASE("enhance_strength overrides the shared strength") {
+    Bitmap source = solid(40, 40, 100, 100, 100);
+    for (int y = 0; y < 40; y++)
+        for (int x = 0; x < 40; x++) {
+            uint8_t* p = &source.pixels[(static_cast<size_t>(y) * 40 + x) * 4];
+            p[0] = p[1] = p[2] = static_cast<uint8_t>(90 + (x + y) % 60);
+        }
+    ImageOps ops;
+    ops.enhance = true;
+    ops.strength = 0.1f;
+    ops.enhance_strength = 1.0f;
+    Bitmap full = source;
+    REQUIRE(process_image(full, ops));
+    ImageOps weak = ops;
+    weak.enhance_strength = 0.1f;
+    Bitmap partial = source;
+    REQUIRE(process_image(partial, weak));
+    CHECK(full.pixels != partial.pixels);
+}
+
 TEST_CASE("non-finite region or crop is rejected without touching the bitmap") {
     const Bitmap original = solid(40, 30, 10, 20, 30);
 
@@ -494,4 +633,68 @@ TEST_CASE("detect_regions handles an extreme aspect ratio and a 1x1 image") {
     CHECK(tiny[0].y0 == 0.0f);
     CHECK(tiny[0].x1 == 1.0f);
     CHECK(tiny[0].y1 == 1.0f);
+}
+
+TEST_CASE("load_image_rgba tone-maps a Radiance HDR") {
+    TempDir tmp;
+    const auto path = tmp.path / "pixel.hdr";
+    write_bytes(path, radiance_hdr(128, 32, 16, 128));   // red 0.5, green 0.125
+
+    auto loaded = load_image_rgba(path, 100);
+    REQUIRE(loaded.ok());
+    const Bitmap& bitmap = *loaded;
+    CHECK(bitmap.width == 1);
+    CHECK(bitmap.height == 1);
+    CHECK(bitmap.stride == 4);
+    REQUIRE(bitmap.pixels.size() == 4);
+    CHECK(bitmap.pixels[0] > 0);   // 0.5 maps through Reinhard to about 85
+    CHECK(bitmap.pixels[3] == 255);
+}
+
+TEST_CASE("load_image_rgba decodes TIFF through MuPDF") {
+    TempDir tmp;
+    const auto path = tmp.path / "pixel.tif";
+    write_bytes(path, grayscale_tiff(128));
+
+    auto loaded = load_image_rgba(path, 100);
+    REQUIRE(loaded.ok());
+    const Bitmap& bitmap = *loaded;
+    CHECK(bitmap.width == 1);
+    CHECK(bitmap.height == 1);
+    REQUIRE(bitmap.pixels.size() == 4);
+    CHECK(bitmap.pixels[0] == 128);
+    CHECK(bitmap.pixels[1] == 128);
+    CHECK(bitmap.pixels[2] == 128);
+    CHECK(bitmap.pixels[3] == 255);
+}
+
+TEST_CASE("load_image_rgba decodes SVG through MuPDF") {
+    TempDir tmp;
+    const auto path = tmp.path / "square.svg";
+    const std::string svg =
+        "<?xml version=\"1.0\"?><svg xmlns=\"http://www.w3.org/2000/svg\" width=\"2\" "
+        "height=\"2\"><rect width=\"2\" height=\"2\" fill=\"#ff0000\"/></svg>";
+    write_bytes(path, std::vector<unsigned char>(svg.begin(), svg.end()));
+
+    auto loaded = load_image_rgba(path, 100);
+    REQUIRE(loaded.ok());
+    const Bitmap& bitmap = *loaded;
+    CHECK(bitmap.width == 2);
+    CHECK(bitmap.height == 2);
+    CHECK(!bitmap.pixels.empty());
+    CHECK(bitmap.pixels[0] > 200);
+    CHECK(bitmap.pixels[1] < 50);
+    CHECK(bitmap.pixels[3] == 255);
+}
+
+TEST_CASE("load_image_rgba rejects bytes no decoder understands") {
+    TempDir tmp;
+    const auto path = tmp.path / "notes.bin";
+    const std::string text = "this is not an image, only a line of text\n";
+    write_bytes(path, std::vector<unsigned char>(text.begin(), text.end()));
+
+    auto loaded = load_image_rgba(path, 100);
+    REQUIRE_FALSE(loaded.ok());
+    CHECK(loaded.status().code == Error::unsupported);
+    CHECK(loaded.status().message.find("no decoder") != std::string::npos);
 }

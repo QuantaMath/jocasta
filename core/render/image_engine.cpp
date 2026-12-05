@@ -2,12 +2,8 @@
 
 #include <algorithm>
 #include <cmath>
-#include <fstream>
-#include <limits>
 
-#define STB_IMAGE_STATIC
-#define STB_IMAGE_IMPLEMENTATION
-#include "stb_image.h"
+#include "imaging/load.h"
 
 namespace jocasta {
 
@@ -17,30 +13,11 @@ Status ImageEngine::open(const std::filesystem::path& path) {
     if (ec) return Status::error(Error::io, "cannot stat image: " + ec.message());
     if (size > 512ull * 1024 * 1024)
         return Status::error(Error::limit_exceeded, "image file is too large to preview");
-    std::ifstream in(path, std::ios::binary);
-    if (!in) return Status::error(Error::io, "cannot open image");
-    std::vector<unsigned char> bytes(static_cast<size_t>(size));
-    in.read(reinterpret_cast<char*>(bytes.data()), static_cast<std::streamsize>(bytes.size()));
-    if (static_cast<size_t>(in.gcount()) != bytes.size())
-        return Status::error(Error::io, "could not read the whole image");
 
-    int w = 0, h = 0, comp = 0;
-    if (!stbi_info_from_memory(bytes.data(), static_cast<int>(bytes.size()), &w, &h, &comp))
-        return Status::error(Error::unsupported, "unrecognized image format");
-    const double megapixels = (double)w * (double)h / 1e6;
-    if (w <= 0 || h <= 0 || megapixels > limits_.max_image_megapixels)
-        return Status::error(Error::limit_exceeded,
-                             "image is " + std::to_string(w) + "x" + std::to_string(h) +
-                                 " pixels, above the preview limit");
-
-    int channels = 0;
-    stbi_uc* data = stbi_load_from_memory(bytes.data(), static_cast<int>(bytes.size()), &w, &h, &channels, 4);
-    if (!data) return Status::error(Error::unsupported, "image decoder rejected the file");
-    source_.width = w;
-    source_.height = h;
-    source_.stride = w * 4;
-    source_.pixels.assign(data, data + static_cast<size_t>(w) * static_cast<size_t>(h) * 4);
-    stbi_image_free(data);
+    // One decoder path for previews, thumbnails and image-derived PDFs.
+    auto bitmap = load_image_rgba(path, limits_.max_image_megapixels);
+    if (!bitmap) return bitmap.status();
+    source_ = std::move(*bitmap);
     opened_ = true;
     return {};
 }

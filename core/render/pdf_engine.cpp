@@ -7,10 +7,52 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <condition_variable>
 #include <cstring>
+#include <mutex>
 #include <thread>
 
 namespace jocasta {
+namespace {
+
+// Aborts a MuPDF operation through its fz_cookie once the deadline passes.
+// The watchdog is joined before the cookie can go out of scope.
+class AbortDeadline {
+public:
+    AbortDeadline(fz_cookie& cookie, int timeout_ms)
+        : cookie_(cookie),
+          deadline_(std::chrono::steady_clock::now() +
+                    std::chrono::milliseconds(std::max(1000, timeout_ms))) {
+        thread_ = std::thread([this] {
+            std::unique_lock lock(mu_);
+            if (cv_.wait_until(lock, deadline_, [this] { return done_; })) return;
+            std::atomic_ref<int> abort_flag(cookie_.abort);
+            abort_flag.store(1, std::memory_order_relaxed);
+        });
+    }
+
+    ~AbortDeadline() {
+        {
+            std::lock_guard lock(mu_);
+            done_ = true;
+        }
+        cv_.notify_all();
+        if (thread_.joinable()) thread_.join();
+    }
+
+    AbortDeadline(const AbortDeadline&) = delete;
+    AbortDeadline& operator=(const AbortDeadline&) = delete;
+
+private:
+    fz_cookie& cookie_;
+    std::chrono::steady_clock::time_point deadline_;
+    bool done_ = false;   // guarded by mu_
+    std::mutex mu_;
+    std::condition_variable cv_;
+    std::thread thread_;
+};
+
+}  // namespace
 
 PdfEngine::~PdfEngine() { close(); }
 
@@ -63,15 +105,16 @@ SizeF PdfEngine::pageSize(int page) const {
     std::lock_guard lock(mu_);
     if (!doc_ || page < 0 || page >= page_count_) return {0, 0};
     SizeF out{0, 0};
+    fz_page* p = nullptr;
     fz_try(ctx_) {
-        fz_page* p = fz_load_page(ctx_, doc_, page);
+        p = fz_load_page(ctx_, doc_, page);
         fz_rect b = fz_bound_page(ctx_, p);
         out = {b.x1 - b.x0, b.y1 - b.y0};
-        fz_drop_page(ctx_, p);
     }
     fz_catch(ctx_) {
         out = {0, 0};
     }
+    if (p) fz_drop_page(ctx_, p);
     return out;
 }
 
@@ -85,19 +128,9 @@ Status PdfEngine::render(int page, float scale, Bitmap& out) {
     fz_pixmap* pix = nullptr;
     fz_device* dev = nullptr;
     fz_cookie cookie{};
+    AbortDeadline watchdog(cookie, limits_.render_timeout_ms);
     fz_matrix ctm{};
     fz_irect ibox{};
-    std::atomic_ref<int> abort_flag(cookie.abort);
-
-    const auto deadline = std::chrono::steady_clock::now() +
-                          std::chrono::milliseconds(std::max(1000, limits_.render_timeout_ms));
-    std::thread watchdog([&] {
-        while (std::chrono::steady_clock::now() < deadline) {
-            if (abort_flag.load(std::memory_order_relaxed)) return;
-            std::this_thread::sleep_for(std::chrono::milliseconds(25));
-        }
-        abort_flag.store(1, std::memory_order_relaxed);
-    });
 
     Status result;
     bool too_large = false;
@@ -126,8 +159,6 @@ Status PdfEngine::render(int page, float scale, Bitmap& out) {
                      : (cookie.abort ? Status::error(Error::limit_exceeded, "PDF rendering timed out")
                                      : Status::error(Error::unsupported, "MuPDF could not render this page"));
     }
-    abort_flag.store(1, std::memory_order_relaxed);
-    if (watchdog.joinable()) watchdog.join();
     if (dev) { fz_drop_device(ctx_, dev); dev = nullptr; }
     if (!result.ok()) {
         if (pix) fz_drop_pixmap(ctx_, pix);
@@ -170,11 +201,19 @@ std::vector<RectF> PdfEngine::findText(int page, const std::string& needle) {
     std::vector<RectF> out;
     if (!doc_ || page < 0 || page >= page_count_ || needle.empty()) return out;
     fz_page* p = nullptr;
+    fz_stext_page* text = nullptr;
+    fz_cookie cookie{};
+    AbortDeadline watchdog(cookie, limits_.text_timeout_ms);
     fz_try(ctx_) {
         p = fz_load_page(ctx_, doc_, page);
+        // fz_search_page() has no cookie; extract first so the search also
+        // honours the text deadline, then search the structured text.
+        text = fz_new_stext_page_from_page_with_cookie(ctx_, p, nullptr, &cookie);
+        if (!text) fz_throw(ctx_, FZ_ERROR_ABORT, "text extraction timed out");
         const int cap = 256;
         fz_quad quads[cap];
-        int n = fz_search_page(ctx_, p, needle.c_str(), nullptr, quads, cap);
+        int hit_mark = 0;
+        int n = fz_search_stext_page(ctx_, text, needle.c_str(), &hit_mark, quads, cap);
         for (int i = 0; i < n; i++) {
             fz_rect r = fz_rect_from_quad(quads[i]);
             out.push_back({r.x0, r.y0, r.x1 - r.x0, r.y1 - r.y0});
@@ -183,6 +222,7 @@ std::vector<RectF> PdfEngine::findText(int page, const std::string& needle) {
     fz_catch(ctx_) {
         out.clear();
     }
+    if (text) fz_drop_stext_page(ctx_, text);
     if (p) fz_drop_page(ctx_, p);
     return out;
 }
@@ -194,10 +234,13 @@ std::string PdfEngine::pageText(int page) {
     fz_page* p = nullptr;
     fz_stext_page* text = nullptr;
     fz_buffer* buf = nullptr;
+    fz_cookie cookie{};
+    AbortDeadline watchdog(cookie, limits_.text_timeout_ms);
     fz_try(ctx_) {
         p = fz_load_page(ctx_, doc_, page);
         fz_stext_options opts{};
-        text = fz_new_stext_page_from_page(ctx_, p, &opts);
+        text = fz_new_stext_page_from_page_with_cookie(ctx_, p, &opts, &cookie);
+        if (!text) fz_throw(ctx_, FZ_ERROR_ABORT, "text extraction timed out");
         buf = fz_new_buffer_from_stext_page(ctx_, text);
         unsigned char* data = nullptr;
         size_t len = fz_buffer_extract(ctx_, buf, &data);
@@ -214,10 +257,18 @@ std::string PdfEngine::pageText(int page) {
     return out;
 }
 
-std::string PdfEngine::documentText() {
+std::string PdfEngine::documentText() { return documentText(std::stop_token{}); }
+
+std::string PdfEngine::documentText(std::stop_token stop) {
     std::string out;
     const int pages = pageCount();
+    // Bound the whole extraction, not just each page, so a document full of
+    // slow pages cannot occupy an ingest worker indefinitely.
+    const auto deadline = std::chrono::steady_clock::now() +
+                          std::chrono::milliseconds(std::max(1000, limits_.text_timeout_ms));
     for (int i = 0; i < pages && out.size() < 20 * 1024 * 1024; i++) {
+        if (stop.stop_requested()) break;
+        if (std::chrono::steady_clock::now() >= deadline) break;
         std::string t = pageText(i);
         if (!t.empty()) {
             out += t;

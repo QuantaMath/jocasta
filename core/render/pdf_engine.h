@@ -2,6 +2,7 @@
 
 #include <filesystem>
 #include <mutex>
+#include <stop_token>
 #include <string>
 
 #include "render/engine.h"
@@ -23,6 +24,8 @@ public:
     std::vector<RectF> findText(int page, const std::string& needle) override;
     std::string pageText(int page) override;
     std::string documentText() override;
+    // Stops between pages once `stop` is requested and returns what it has.
+    std::string documentText(std::stop_token stop);
 
 private:
     Status open_nolock(const std::filesystem::path& path);
