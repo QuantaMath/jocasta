@@ -64,6 +64,16 @@ typedef struct doc_tab {
     cui_rect last_rect;
     bool info_loaded;
     char goto_buf[16];
+    bool meta_loaded;
+    bool meta_failed;
+    unsigned meta_dirty;  /* bit 0 title, 1 date, 2 tags, 3 notes */
+    char m_title[512];
+    char m_tags[1024];
+    char m_date[32];
+    char m_notes[2048];
+    int64_t m_size;
+    char m_added[32];
+    jn_id m_cat;
 } doc_tab;
 
 typedef struct thumb_entry {
@@ -289,6 +299,7 @@ typedef struct app {
     float split_ratio;
     bool show_sidebar;
     bool show_preview;
+    bool viewer_details;
     int page_strip_start;
     bool drop_target;
     char last_path[1024];
@@ -350,6 +361,9 @@ void app_thumb_reset(app *a);
 void app_open_settings(app *a);
 void app_switch_library(app *a, const char *root);
 void app_open_doc(app *a, jn_id id);
+int app_nav_index(app *a, jn_id id);
+void app_nav_doc(app *a, int step);
+void app_split_tags(const char *csv, const char **out, int *count);
 void app_close_tab(app *a, int index);
 void app_drain_textures(cui_ctx *ui, app *a);
 cui_texture app_thumb_texture(cui_ctx *ui, app *a, jn_id id, int box, int *out_w, int *out_h);

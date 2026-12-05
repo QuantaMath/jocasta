@@ -14,6 +14,7 @@ typedef struct jn_view_prefs {
     int page_size;      /* 50, 100, 200 or 500 */
     int show_sidebar;   /* 0/1 */
     int show_preview;   /* 0/1 */
+    int show_details;   /* viewer metadata panel 0/1 */
 } jn_view_prefs;
 
 void jn_view_prefs_defaults(jn_view_prefs *p);

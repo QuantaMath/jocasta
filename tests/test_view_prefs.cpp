@@ -56,6 +56,7 @@ TEST_CASE("view prefs defaults are list view, relevance, 50 per page") {
     CHECK(p.page_size == 50);
     CHECK(p.show_sidebar == 1);
     CHECK(p.show_preview == 1);
+    CHECK(p.show_details == 1);
 }
 
 TEST_CASE("view prefs round-trip through a file") {
@@ -70,6 +71,7 @@ TEST_CASE("view prefs round-trip through a file") {
     saved.page_size = 200;
     saved.show_sidebar = 0;
     saved.show_preview = 1;
+    saved.show_details = 0;
 
     REQUIRE(jn_view_prefs_save(path.string().c_str(), &saved) == 1);
     REQUIRE(fs::exists(path));
@@ -83,6 +85,7 @@ TEST_CASE("view prefs round-trip through a file") {
     CHECK(loaded.page_size == 200);
     CHECK(loaded.show_sidebar == 0);
     CHECK(loaded.show_preview == 1);
+    CHECK(loaded.show_details == 0);
 }
 
 TEST_CASE("view prefs accept every allowed page size") {

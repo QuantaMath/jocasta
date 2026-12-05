@@ -49,126 +49,278 @@ static void set_page(app *a, doc_tab *t, int page) {
     snprintf(t->goto_buf, sizeof t->goto_buf, "%d", page + 1);
 }
 
-void viewer_draw(cui_ctx *ui, app *a, doc_tab *t) {
-    int close_tab = -1;
-    viewer_poll(t, a);
-    float dpi = cui_dpi_scale(ui);
-    cui_column(ui, .width = CUI_FILL, .height = CUI_FILL, .pad = 12, .gap = 8) {
-        /* Toolbar */
-        cui_row(ui, .gap = 6, .wrap = true) {
-            if (cui_button(ui, "Library###viewer-back", .icon = CUI_ICON_CHEVRON_LEFT, .size = CUI_SIZE_SM))
-                a->active_tab = -1;
-            cui_label(ui, t->title);
-            cui_spacer(ui);
-            if (cui_button(ui, "Fit width", .size = CUI_SIZE_SM, .selected = t->fit == 0,
-                           .tooltip = "Fit the page width")) {
-                t->fit = 0;
-                t->size_known = 1;
+static void meta_changed(app *a, doc_tab *t) {
+    app_refresh_lists(a);
+    app_refresh_preview(a, t->doc_id);
+    app_trigger_search(a);
+}
+
+static void viewer_details_draw(cui_ctx *ui, app *a, doc_tab *t) {
+    if (!t->meta_loaded && !t->meta_failed) {
+        jn_doc doc;
+        if (jn_get_doc(a->lib, t->doc_id, &doc).code == JN_OK) {
+            snprintf(t->m_title, sizeof t->m_title, "%s", doc.title);
+            snprintf(t->m_tags, sizeof t->m_tags, "%s", doc.tags);
+            snprintf(t->m_date, sizeof t->m_date, "%s", doc.doc_date);
+            snprintf(t->m_notes, sizeof t->m_notes, "%s", doc.notes);
+            t->m_cat = doc.category_id;
+            t->m_size = doc.size_bytes;
+            snprintf(t->m_added, sizeof t->m_added, "%s", doc.added_at);
+            t->meta_loaded = true;
+            t->meta_dirty = 0;
+        } else {
+            t->meta_failed = true;
+        }
+    }
+    cui_column(ui, .width = CUI_PX(320), .height = CUI_FILL, .pad = 12, .gap = 8,
+               .scroll_y = true, .bg = CUI_COLOR_SURFACE_MUTED, .border = 1,
+               .border_color = CUI_COLOR_BORDER, .radius = 10) {
+        cui_label(ui, "Metadata");
+        if (!t->meta_loaded) {
+            cui_muted(ui, "Metadata unavailable.");
+        } else {
+            int pages = t->pages > 0 ? t->pages : 1;
+            cui_textf(ui, "%d page%s", pages, pages == 1 ? "" : "s");
+            if (t->m_size >= 1048576)
+                cui_textf(ui, "%.1f MB", (double)t->m_size / (1024.0 * 1024.0));
+            else if (t->m_size >= 1024)
+                cui_textf(ui, "%.1f KB", (double)t->m_size / 1024.0);
+            else if (t->m_size > 0)
+                cui_textf(ui, "%lld B", (long long)t->m_size);
+            if (t->m_added[0]) {
+                cui_muted(ui, "Added");
+                cui_textf(ui, "%s", t->m_added);
             }
-            if (cui_button(ui, "Fit page", .size = CUI_SIZE_SM, .selected = t->fit == 1,
-                           .tooltip = "Fit the whole page")) {
-                t->fit = 1;
-            }
-            if (cui_button(ui, "100%", .size = CUI_SIZE_SM, .selected = t->fit == 2)) {
-                t->fit = 2;
-            }
-            if (cui_icon_button(ui, CUI_ICON_ZOOM_OUT, .size = CUI_SIZE_SM, .tooltip = "Zoom out")) {
-                t->zoom *= 0.85f;
-                if (t->zoom < 0.08f) t->zoom = 0.08f;
-                t->fit = 3;
-            }
-            if (cui_icon_button(ui, CUI_ICON_ZOOM_IN, .size = CUI_SIZE_SM, .tooltip = "Zoom in")) {
-                t->zoom *= 1.15f;
-                if (t->zoom > 12.0f) t->zoom = 12.0f;
-                t->fit = 3;
-            }
-            if (cui_icon_button(ui, CUI_ICON_ROTATE_CCW, .size = CUI_SIZE_SM, .tooltip = "Rotate 90°")) {
-                t->rotation = (t->rotation + 90) % 360;
-                viewer_drop_textures(ui, t);
-            }
-            bool cont = t->continuous;
-            if (cui_checkbox(ui, "Scroll", &cont)) t->continuous = cont;
-            if (strncmp(t->mime, "image/", 6) == 0 &&
-                cui_button(ui, "Edit", .icon = CUI_ICON_PENCIL, .size = CUI_SIZE_SM,
-                           .tooltip = "Crop, enhance and clear shadows")) {
-                dialog_open_image_edit(a, t->doc_id);
-            }
-            if (cui_button(ui, "Copy text", .icon = CUI_ICON_COPY, .size = CUI_SIZE_SM,
-                           .tooltip = "Copy this page's text")) {
-                uint64_t gen = jn_view_request_page_text(t->view, t->page);
-                if (gen) {
-                    t->copy_gen = gen;
-                    app_status(a, "Copying…");
+            cui_separator(ui);
+
+            int r = cui_input(ui, "vd-title", t->m_title, sizeof t->m_title, .label = "Title");
+            if (r & CUI_CHANGED) t->meta_dirty |= 1u;
+            if ((r & (CUI_SUBMITTED | CUI_BLURRED)) && (t->meta_dirty & 1u)) {
+                jn_doc_patch patch = {0};
+                patch.set_title = 1;
+                patch.title = t->m_title;
+                jn_status st = jn_update_doc(a->lib, t->doc_id, &patch);
+                if (st.code == JN_OK) {
+                    t->meta_dirty &= ~1u;
+                    snprintf(t->title, sizeof t->title, "%.255s", t->m_title);
+                    meta_changed(a, t);
                 } else {
-                    app_notify(a, "Could not copy page text", CUI_TONE_WARNING);
+                    app_status(a, st.msg);
                 }
             }
-            if (cui_button(ui, "Print", .icon = CUI_ICON_PRINTER, .size = CUI_SIZE_SM,
-                           .tooltip = "Print this document (Ctrl P)", .shortcut = "Ctrl P"))
-                dialog_open_print_doc(a, t->doc_id);
-            if (cui_icon_button(ui, CUI_ICON_X, .size = CUI_SIZE_SM, .tooltip = "Close tab"))
-                close_tab = (int)(t - a->tabs);   /* defer: the canvas below still uses t */
-        }
 
-        cui_row(ui, .gap = 8) {
-            if (cui_icon_button(ui, CUI_ICON_CHEVRON_LEFT, .disabled = t->page <= 0, .tooltip = "Previous page"))
-                set_page(a, t, t->page - 1);
-            int go = cui_input(ui, "goto", t->goto_buf, sizeof t->goto_buf, .width = CUI_PX(64),
-                               .size = CUI_SIZE_SM);
-            if (go & CUI_SUBMITTED) set_page(a, t, atoi(t->goto_buf) - 1);
-            cui_secondary(ui, "of");
-            cui_textf(ui, "%d", t->pages > 0 ? t->pages : 1);
-            if (cui_icon_button(ui, CUI_ICON_CHEVRON_RIGHT,
-                                .disabled = t->pages > 0 && t->page >= t->pages - 1,
-                                .tooltip = "Next page"))
-                set_page(a, t, t->page + 1);
-            cui_spacer(ui);
-            int changed = cui_search(ui, "find", t->find, sizeof t->find, .width = CUI_PX(240),
-                                     .placeholder = "Find in document", .size = CUI_SIZE_SM);
-            if ((changed & CUI_SUBMITTED) && t->find[0] && t->page >= 0) {
-                t->find_gen = jn_view_find_text(t->view, t->page, t->find);
-                t->find_done = false;
-                t->find_count = 0;
+            r = cui_input(ui, "vd-date", t->m_date, sizeof t->m_date, .label = "Document date",
+                          .placeholder = "YYYY-MM-DD");
+            if (r & CUI_CHANGED) t->meta_dirty |= 2u;
+            if ((r & (CUI_SUBMITTED | CUI_BLURRED)) && (t->meta_dirty & 2u)) {
+                jn_doc_patch patch = {0};
+                patch.set_doc_date = 1;
+                patch.doc_date = t->m_date;
+                jn_status st = jn_update_doc(a->lib, t->doc_id, &patch);
+                if (st.code == JN_OK) {
+                    t->meta_dirty &= ~2u;
+                    meta_changed(a, t);
+                } else {
+                    app_status(a, st.msg);
+                }
             }
-            if (t->find[0]) {
-                if (t->find_done) cui_textf(ui, "%d hit%s", t->find_count, t->find_count == 1 ? "" : "s");
-                else cui_secondary(ui, "searching…");
+
+            const char *const *items = NULL;
+            int count = 0;
+            jn_id *ids = NULL;
+            categories_options(a, &items, &count, &ids, 1, "Uncategorized");
+            int cat_index = index_of_id(ids, count, t->m_cat);
+            if (cui_select(ui, "vd-cat", items, count, &cat_index, .label = "Category")) {
+                t->m_cat = ids[cat_index];
+                jn_status st = jn_set_category(a->lib, t->doc_id, t->m_cat);
+                if (st.code == JN_OK) {
+                    meta_changed(a, t);
+                } else {
+                    app_status(a, st.msg);
+                }
+            }
+
+            r = cui_input(ui, "vd-tags", t->m_tags, sizeof t->m_tags, .label = "Tags",
+                          .hint = "Separate tags with commas");
+            if (r & CUI_CHANGED) t->meta_dirty |= 8u;
+            if ((r & (CUI_SUBMITTED | CUI_BLURRED)) && (t->meta_dirty & 8u)) {
+                const char *tags[32];
+                int n = 0;
+                app_split_tags(t->m_tags, tags, &n);
+                jn_status st = jn_set_tags(a->lib, t->doc_id, tags, n);
+                if (st.code == JN_OK) {
+                    t->meta_dirty &= ~8u;
+                    meta_changed(a, t);
+                } else {
+                    app_status(a, st.msg);
+                }
+            }
+
+            r = cui_textarea(ui, "vd-notes", t->m_notes, sizeof t->m_notes, .label = "Notes",
+                             .height = 120);
+            if (r & CUI_CHANGED) t->meta_dirty |= 16u;
+            if ((r & (CUI_SUBMITTED | CUI_BLURRED)) && (t->meta_dirty & 16u)) {
+                jn_doc_patch patch = {0};
+                patch.set_notes = 1;
+                patch.notes = t->m_notes;
+                jn_status st = jn_update_doc(a->lib, t->doc_id, &patch);
+                if (st.code == JN_OK) {
+                    t->meta_dirty &= ~16u;
+                    meta_changed(a, t);
+                } else {
+                    app_status(a, st.msg);
+                }
             }
         }
+    }
+}
 
-        if (t->continuous) {
-            viewer_canvas_continuous(ui, a, t);
-        } else {
-            viewer_canvas_single(ui, a, t);
-        }
+void viewer_draw(cui_ctx *ui, app *a, doc_tab *t) {
+    int close_tab = -1;
+    int nav_step = 0;
+    viewer_poll(t, a);
+    float dpi = cui_dpi_scale(ui);
+    cui_row(ui, .width = CUI_FILL, .height = CUI_FILL, .gap = 8) {
+        cui_column(ui, .width = CUI_FILL, .height = CUI_FILL, .pad = 12, .gap = 8) {
+            /* Toolbar */
+            cui_row(ui, .gap = 6, .wrap = true) {
+                if (cui_button(ui, "Library###viewer-back", .icon = CUI_ICON_CHEVRON_LEFT, .size = CUI_SIZE_SM))
+                    a->active_tab = -1;
+                if (a->view_mode != 3) {
+                    int nav_idx = app_nav_index(a, t->doc_id);
+                    if (cui_icon_button(ui, CUI_ICON_CHEVRON_LEFT, .size = CUI_SIZE_SM,
+                                        .disabled = nav_idx <= 0, .tooltip = "Previous document",
+                                        .shortcut = "["))
+                        nav_step = -1;
+                    if (cui_icon_button(ui, CUI_ICON_CHEVRON_RIGHT, .size = CUI_SIZE_SM,
+                                        .disabled = nav_idx < 0 || nav_idx + 1 >= a->nhits,
+                                        .tooltip = "Next document", .shortcut = "]"))
+                        nav_step = 1;
+                    if (nav_idx >= 0) {
+                        char nav_label[64];
+                        snprintf(nav_label, sizeof nav_label, "%d of %d", nav_idx + 1, a->nhits);
+                        cui_muted(ui, nav_label);
+                    }
+                }
+                if (cui_button(ui, "Details", .size = CUI_SIZE_SM, .selected = a->viewer_details,
+                               .tooltip = "Show document metadata")) {
+                    a->viewer_details = !a->viewer_details;
+                    app_save_view_prefs(a);
+                }
+                cui_label(ui, t->title);
+                cui_spacer(ui);
+                if (cui_button(ui, "Fit width", .size = CUI_SIZE_SM, .selected = t->fit == 0,
+                               .tooltip = "Fit the page width")) {
+                    t->fit = 0;
+                    t->size_known = 1;
+                }
+                if (cui_button(ui, "Fit page", .size = CUI_SIZE_SM, .selected = t->fit == 1,
+                               .tooltip = "Fit the whole page")) {
+                    t->fit = 1;
+                }
+                if (cui_button(ui, "100%", .size = CUI_SIZE_SM, .selected = t->fit == 2)) {
+                    t->fit = 2;
+                }
+                if (cui_icon_button(ui, CUI_ICON_ZOOM_OUT, .size = CUI_SIZE_SM, .tooltip = "Zoom out")) {
+                    t->zoom *= 0.85f;
+                    if (t->zoom < 0.08f) t->zoom = 0.08f;
+                    t->fit = 3;
+                }
+                if (cui_icon_button(ui, CUI_ICON_ZOOM_IN, .size = CUI_SIZE_SM, .tooltip = "Zoom in")) {
+                    t->zoom *= 1.15f;
+                    if (t->zoom > 12.0f) t->zoom = 12.0f;
+                    t->fit = 3;
+                }
+                if (cui_icon_button(ui, CUI_ICON_ROTATE_CCW, .size = CUI_SIZE_SM, .tooltip = "Rotate 90°")) {
+                    t->rotation = (t->rotation + 90) % 360;
+                    viewer_drop_textures(ui, t);
+                }
+                bool cont = t->continuous;
+                if (cui_checkbox(ui, "Scroll", &cont)) t->continuous = cont;
+                if (strncmp(t->mime, "image/", 6) == 0 &&
+                    cui_button(ui, "Edit", .icon = CUI_ICON_PENCIL, .size = CUI_SIZE_SM,
+                               .tooltip = "Crop, enhance and clear shadows")) {
+                    dialog_open_image_edit(a, t->doc_id);
+                }
+                if (cui_button(ui, "Copy text", .icon = CUI_ICON_COPY, .size = CUI_SIZE_SM,
+                               .tooltip = "Copy this page's text")) {
+                    uint64_t gen = jn_view_request_page_text(t->view, t->page);
+                    if (gen) {
+                        t->copy_gen = gen;
+                        app_status(a, "Copying…");
+                    } else {
+                        app_notify(a, "Could not copy page text", CUI_TONE_WARNING);
+                    }
+                }
+                if (cui_button(ui, "Print", .icon = CUI_ICON_PRINTER, .size = CUI_SIZE_SM,
+                               .tooltip = "Print this document (Ctrl P)", .shortcut = "Ctrl P"))
+                    dialog_open_print_doc(a, t->doc_id);
+                if (cui_icon_button(ui, CUI_ICON_X, .size = CUI_SIZE_SM, .tooltip = "Close tab"))
+                    close_tab = (int)(t - a->tabs);   /* defer: the canvas below still uses t */
+            }
 
-        /* Page strip: a compact, lazy thumbnail substitute with page numbers. */
-        if (t->pages > 1) {
-            int count = t->pages > 12 ? 12 : t->pages;
-            int start = t->page - count / 2;
-            if (start < 0) start = 0;
-            if (start + count > t->pages) start = t->pages - count;
-            cui_scroll(ui, .id = "pages", .horizontal = true, .gap = 4, .fade_edges = true, .height = CUI_PX(52)) {
-                cui_row(ui, .gap = 4) {
-                    for (int i = start; i < start + count; i++) {
-                        char label[16];
-                        snprintf(label, sizeof label, "%d", i + 1);
-                        if (cui_button(ui, label, .size = CUI_SIZE_SM, .selected = i == t->page,
-                                       .variant = i == t->page ? CUI_BUTTON_PRIMARY : CUI_BUTTON_GHOST))
-                            set_page(a, t, i);
+            cui_row(ui, .gap = 8) {
+                if (cui_icon_button(ui, CUI_ICON_CHEVRON_LEFT, .disabled = t->page <= 0, .tooltip = "Previous page"))
+                    set_page(a, t, t->page - 1);
+                int go = cui_input(ui, "goto", t->goto_buf, sizeof t->goto_buf, .width = CUI_PX(64),
+                                   .size = CUI_SIZE_SM);
+                if (go & CUI_SUBMITTED) set_page(a, t, atoi(t->goto_buf) - 1);
+                cui_secondary(ui, "of");
+                cui_textf(ui, "%d", t->pages > 0 ? t->pages : 1);
+                if (cui_icon_button(ui, CUI_ICON_CHEVRON_RIGHT,
+                                    .disabled = t->pages > 0 && t->page >= t->pages - 1,
+                                    .tooltip = "Next page"))
+                    set_page(a, t, t->page + 1);
+                cui_spacer(ui);
+                int changed = cui_search(ui, "find", t->find, sizeof t->find, .width = CUI_PX(240),
+                                         .placeholder = "Find in document", .size = CUI_SIZE_SM);
+                if ((changed & CUI_SUBMITTED) && t->find[0] && t->page >= 0) {
+                    t->find_gen = jn_view_find_text(t->view, t->page, t->find);
+                    t->find_done = false;
+                    t->find_count = 0;
+                }
+                if (t->find[0]) {
+                    if (t->find_done) cui_textf(ui, "%d hit%s", t->find_count, t->find_count == 1 ? "" : "s");
+                    else cui_secondary(ui, "searching…");
+                }
+            }
+
+            if (t->continuous) {
+                viewer_canvas_continuous(ui, a, t);
+            } else {
+                viewer_canvas_single(ui, a, t);
+            }
+
+            /* Page strip: a compact, lazy thumbnail substitute with page numbers. */
+            if (t->pages > 1) {
+                int count = t->pages > 12 ? 12 : t->pages;
+                int start = t->page - count / 2;
+                if (start < 0) start = 0;
+                if (start + count > t->pages) start = t->pages - count;
+                cui_scroll(ui, .id = "pages", .horizontal = true, .gap = 4, .fade_edges = true, .height = CUI_PX(52)) {
+                    cui_row(ui, .gap = 4) {
+                        for (int i = start; i < start + count; i++) {
+                            char label[16];
+                            snprintf(label, sizeof label, "%d", i + 1);
+                            if (cui_button(ui, label, .size = CUI_SIZE_SM, .selected = i == t->page,
+                                           .variant = i == t->page ? CUI_BUTTON_PRIMARY : CUI_BUTTON_GHOST))
+                                set_page(a, t, i);
+                        }
                     }
                 }
             }
-        }
 
-        cui_row(ui, .gap = 12) {
-            cui_muted(ui, t->error[0] ? t->error : "");
-            cui_spacer(ui);
-            if (t->mime[0]) cui_muted(ui, file_kind(t->mime));
-            cui_textf(ui, "%.0f%%", t->zoom * 100.0f);
-            if (t->size_known) cui_textf(ui, "· %.0f × %.0f pt", t->pw, t->ph);
-            if (dpi > 1.01f) cui_textf(ui, "· %.1fx display", dpi);
+            cui_row(ui, .gap = 12) {
+                cui_muted(ui, t->error[0] ? t->error : "");
+                cui_spacer(ui);
+                if (t->mime[0]) cui_muted(ui, file_kind(t->mime));
+                cui_textf(ui, "%.0f%%", t->zoom * 100.0f);
+                if (t->size_known) cui_textf(ui, "· %.0f × %.0f pt", t->pw, t->ph);
+                if (dpi > 1.01f) cui_textf(ui, "· %.1fx display", dpi);
+            }
         }
+        if (a->viewer_details) viewer_details_draw(ui, a, t);
     }
+    if (nav_step) app_nav_doc(a, nav_step);
     if (close_tab >= 0) app_close_tab(a, close_tab);
 }

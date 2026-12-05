@@ -180,6 +180,10 @@ static void handle_shortcuts(cui_ctx *ui, app *a) {
                 t->find_count = 0;
                 snprintf(t->goto_buf, sizeof t->goto_buf, "%d", t->page + 1);
             }
+            if (cui_key_pressed(ui, CUI_KEY_LEFT_BRACKET) && a->view_mode != 3)
+                app_nav_doc(a, -1);
+            if (cui_key_pressed(ui, CUI_KEY_RIGHT_BRACKET) && a->view_mode != 3)
+                app_nav_doc(a, 1);
             if (cui_key_pressed(ui, CUI_KEY_ESCAPE) && !any_dialog_open(a))
                 a->active_tab = -1;
         }

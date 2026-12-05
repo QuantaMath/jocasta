@@ -439,6 +439,8 @@ static void doom(app *a, cui_texture tex) {
 void app_open_doc(app *a, jn_id id) {
     for (int i = 0; i < a->ntab; i++) {
         if (a->tabs[i].doc_id == id) {
+            a->tabs[i].meta_loaded = false;
+            a->tabs[i].meta_failed = false;
             a->active_tab = i;
             return;
         }
@@ -474,6 +476,23 @@ void app_open_doc(app *a, jn_id id) {
     a->active_tab = a->ntab;
     a->ntab++;
     a->screen = 0;
+}
+
+int app_nav_index(app *a, jn_id id) {
+    if (!a) return -1;
+    for (int i = 0; i < a->nhits; i++)
+        if (a->hits[i].id == id) return i;
+    return -1;
+}
+
+void app_nav_doc(app *a, int step) {
+    if (!a || a->active_tab < 0 || step == 0) return;
+    jn_id id = a->tabs[a->active_tab].doc_id;
+    int index = app_nav_index(a, id);
+    if (index < 0) return;
+    index += step;
+    if (index < 0 || index >= a->nhits) return;
+    app_open_doc(a, a->hits[index].id);
 }
 
 void app_close_tab(app *a, int index) {
@@ -547,7 +566,7 @@ int app_restore_selected(app *a) {
     return app_restore_ids(a, ids, count);
 }
 
-static void split_tags(const char *csv, const char **out, int *count) {
+void app_split_tags(const char *csv, const char **out, int *count) {
     static char buffer[1024];
     copy(buffer, sizeof buffer, csv);
     int n = 0;
@@ -580,7 +599,7 @@ void app_undo(app *a) {
     } else if (a->undo.kind == 2) {
         const char *tags[32];
         int count = 0;
-        split_tags(a->undo.prev_tags, tags, &count);
+        app_split_tags(a->undo.prev_tags, tags, &count);
         st = jn_set_tags(a->lib, a->undo.doc, tags, count);
         if (st.code == JN_OK) app_notify(a, "Tags restored", CUI_TONE_SUCCESS);
     } else if (a->undo.kind == 3) {
@@ -683,6 +702,7 @@ void app_load_view_prefs(app *a) {
         a->limit = 50;
     a->show_sidebar = prefs.show_sidebar != 0;
     a->show_preview = prefs.show_preview != 0;
+    a->viewer_details = prefs.show_details != 0;
 }
 
 void app_save_view_prefs(app *a) {
@@ -694,6 +714,7 @@ void app_save_view_prefs(app *a) {
     prefs.page_size = a->limit;
     prefs.show_sidebar = a->show_sidebar ? 1 : 0;
     prefs.show_preview = a->show_preview ? 1 : 0;
+    prefs.show_details = a->viewer_details ? 1 : 0;
     char path[1024];
     if (prefs_path(path, sizeof path))
         jn_view_prefs_save(path, &prefs);
@@ -847,6 +868,7 @@ void app_init(app *a, jn_lib *lib, cui_app *window) {
     a->split_ratio = 0.64f;
     a->show_sidebar = true;
     a->show_preview = true;
+    a->viewer_details = true;
     a->preview_id = 0;
     a->cursor = -1;
     a->toast_handle = -1;
