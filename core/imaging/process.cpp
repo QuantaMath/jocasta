@@ -4,6 +4,8 @@
 #include <cmath>
 #include <vector>
 
+#include "jobs/parallel.h"
+
 namespace jocasta {
 namespace {
 
@@ -42,51 +44,72 @@ void luma_range(const Bitmap& bitmap, float low_pct, float high_pct, int* low, i
 
 // Divides by a blurred copy of the luma channel. A dark gradient across a
 // photographed page becomes uniform white; glyph edges keep their contrast.
+// The blur radius is proportional to the image, so a preview and the final
+// render see the same relative illumination (F7); the radius floor keeps tiny
+// thumbnails from collapsing to per-pixel noise.
 void flatten_lighting(Bitmap& bitmap, float strength) {
     const int w = bitmap.width, h = bitmap.height;
-    const int radius = std::clamp(std::min(w, h) / 40, 8, 80);
+    const int radius = std::clamp(std::min(w, h) / 40, 4, 4096);
     std::vector<uint8_t> luma(static_cast<size_t>(w) * h);
-    for (int y = 0; y < h; y++) {
-        for (int x = 0; x < w; x++) {
-            const uint8_t* p = &bitmap.pixels[(static_cast<size_t>(y) * w + x) * 4];
-            luma[static_cast<size_t>(y) * w + x] = static_cast<uint8_t>((p[0] * 77 + p[1] * 150 + p[2] * 29) >> 8);
+    parallel_rows(h, [&](int begin, int end) {
+        for (int y = begin; y < end; y++) {
+            const uint8_t* row = &bitmap.pixels[static_cast<size_t>(y) * w * 4];
+            uint8_t* out = &luma[static_cast<size_t>(y) * w];
+            for (int x = 0; x < w; x++) out[x] = static_cast<uint8_t>((row[x * 4] * 77 + row[x * 4 + 1] * 150 + row[x * 4 + 2] * 29) >> 8);
         }
-    }
-    // Separable box blur: horizontal pass into `tmp`, vertical back into `luma`.
+    });
+    // Two running-sum box passes (O(1) per pixel regardless of radius). Clamped
+    // edges: the accumulator starts with the border pixel repeated, which keeps
+    // the estimate from darkening at the frame.
+    const uint32_t span = static_cast<uint32_t>(2 * radius + 1);
     std::vector<uint32_t> tmp(static_cast<size_t>(w) * h);
-    for (int y = 0; y < h; y++) {
-        uint64_t sum = 0;
+    parallel_rows(h, [&](int begin, int end) {
+    for (int y = begin; y < end; y++) {
         const uint8_t* row = &luma[static_cast<size_t>(y) * w];
-        for (int x = -radius; x <= radius; x++) sum += row[std::clamp(x, 0, w - 1)];
-        const uint32_t span = static_cast<uint32_t>(2 * radius + 1);
+        uint64_t sum = static_cast<uint64_t>(row[0]) * static_cast<uint64_t>(radius + 1);
+        for (int x = 1; x <= radius && x < w; x++) sum += row[x];
+        if (w <= radius) sum += static_cast<uint64_t>(row[w - 1]) * static_cast<uint64_t>(radius + 1 - w);
         for (int x = 0; x < w; x++) {
             tmp[static_cast<size_t>(y) * w + x] = static_cast<uint32_t>(sum / span);
-            sum -= row[std::clamp(x - radius, 0, w - 1)];
-            sum += row[std::clamp(x + radius + 1, 0, w - 1)];
+            const int drop = x - radius;
+            const int add = x + radius + 1;
+            sum -= row[drop < 0 ? 0 : drop];
+            sum += row[add >= w ? w - 1 : add];
         }
     }
+    });
     std::vector<uint8_t> blur(static_cast<size_t>(w) * h);
-    const uint32_t span = static_cast<uint32_t>(2 * radius + 1);
     for (int x = 0; x < w; x++) {
-        uint64_t sum = 0;
-        for (int y = -radius; y <= radius; y++)
-            sum += tmp[static_cast<size_t>(std::clamp(y, 0, h - 1)) * w + x];
+        uint64_t sum = static_cast<uint64_t>(tmp[x]) * static_cast<uint64_t>(radius + 1);
+        for (int y = 1; y <= radius && y < h; y++) sum += tmp[static_cast<size_t>(y) * w + x];
+        if (h <= radius) sum += static_cast<uint64_t>(tmp[static_cast<size_t>(h - 1) * w + x]) *
+                                        static_cast<uint64_t>(radius + 1 - h);
         for (int y = 0; y < h; y++) {
             blur[static_cast<size_t>(y) * w + x] = static_cast<uint8_t>(sum / span);
-            sum -= tmp[static_cast<size_t>(std::clamp(y - radius, 0, h - 1)) * w + x];
-            sum += tmp[static_cast<size_t>(std::clamp(y + radius + 1, 0, h - 1)) * w + x];
+            const int drop = y - radius;
+            const int add = y + radius + 1;
+            sum -= tmp[static_cast<size_t>(drop < 0 ? 0 : drop) * w + x];
+            sum += tmp[static_cast<size_t>(add >= h ? h - 1 : add) * w + x];
         }
     }
     // Blend toward a flat white using the blurred illumination as the divisor.
-    for (size_t i = 0; i < static_cast<size_t>(w) * h; i++) {
-        uint8_t* p = &bitmap.pixels[i * 4];
-        float b = std::max(1, static_cast<int>(blur[i]));
-        float ratio = 255.0f / b;
-        for (int c = 0; c < 3; c++) {
-            float flat = p[c] * ratio;
-            p[c] = static_cast<uint8_t>(clamp_byte(static_cast<int>(p[c] + (flat - p[c]) * strength)));
+    // The gain is capped so a black desk in the corners cannot turn into grey
+    // paper; the cap is generous enough for a strong phone-photo gradient.
+    constexpr float kMaxGain = 8.0f;
+    parallel_rows(h, [&](int begin, int end) {
+        for (int y = begin; y < end; y++) {
+            for (int x = 0; x < w; x++) {
+                const size_t i = static_cast<size_t>(y) * w + x;
+                uint8_t* p = &bitmap.pixels[i * 4];
+                const float b = static_cast<float>(std::max(1, static_cast<int>(blur[i])));
+                const float ratio = std::min(255.0f / b, kMaxGain);
+                for (int c = 0; c < 3; c++) {
+                    const float flat = std::min(255.0f, p[c] * ratio);
+                    p[c] = static_cast<uint8_t>(clamp_byte(static_cast<int>(p[c] + (flat - p[c]) * strength)));
+                }
+            }
         }
-    }
+    });
 }
 
 void auto_levels(Bitmap& bitmap, float strength) {
@@ -94,13 +117,16 @@ void auto_levels(Bitmap& bitmap, float strength) {
     luma_range(bitmap, 0.005f, 0.995f, &lo, &hi);
     if (hi - lo < 8) return;
     const float scale = 255.0f / static_cast<float>(hi - lo);
-    for (size_t i = 0; i < bitmap.pixels.size(); i += 4) {
-        for (int c = 0; c < 3; c++) {
-            float stretched = (bitmap.pixels[i + c] - lo) * scale;
-            float blended = bitmap.pixels[i + c] + (stretched - bitmap.pixels[i + c]) * strength;
-            bitmap.pixels[i + c] = static_cast<uint8_t>(clamp_byte(static_cast<int>(blended + 0.5f)));
+    const int w = bitmap.width, h = bitmap.height;
+    parallel_rows(h, [&](int begin, int end) {
+        for (size_t i = static_cast<size_t>(begin) * w * 4; i < static_cast<size_t>(end) * w * 4; i += 4) {
+            for (int c = 0; c < 3; c++) {
+                const float stretched = (bitmap.pixels[i + c] - lo) * scale;
+                const float blended = bitmap.pixels[i + c] + (stretched - bitmap.pixels[i + c]) * strength;
+                bitmap.pixels[i + c] = static_cast<uint8_t>(clamp_byte(static_cast<int>(blended + 0.5f)));
+            }
         }
-    }
+    });
 }
 
 // Trims rows and columns that stay close to the corner colour, which is the
@@ -155,17 +181,13 @@ void autocrop_border(Bitmap& bitmap) {
 
 }  // namespace
 
-// Maps the unit square onto the quad, so each output pixel reads its source
-// pixel straight from the formula; no matrix inversion.
-Status warp_quad(Bitmap& bitmap, const float (&quad)[8]) {
-    if (bitmap.empty()) return Status::error(Error::invalid_argument, "nothing to warp");
+Status validate_quad(const Bitmap& bitmap, const float (&quad)[8]) {
     for (float v : quad)
         if (!std::isfinite(v)) return Status::error(Error::invalid_argument, "the page corners are not finite");
     const int w = bitmap.width, h = bitmap.height;
     const double q[4][2] = {{quad[0] * w, quad[1] * h}, {quad[2] * w, quad[3] * h},
                             {quad[4] * w, quad[5] * h}, {quad[6] * w, quad[7] * h}};
-    // A quad with no area would warp from a line or a point; the shoelace test
-    // rejects it the same way the facade does.
+    // A quad with no area would warp from a line or a point.
     double area = 0;
     for (int i = 0; i < 4; i++) {
         const int j = (i + 1) % 4;
@@ -173,6 +195,29 @@ Status warp_quad(Bitmap& bitmap, const float (&quad)[8]) {
     }
     if (std::abs(area) < 1e-4 * static_cast<double>(w) * h)
         return Status::error(Error::invalid_argument, "the page corners are degenerate");
+    // A crossed (bowtie) quad has a non-zero shoelace area but folds the page
+    // inside out; every consecutive turn must have the same sign (F5).
+    double sign = 0;
+    for (int i = 0; i < 4; i++) {
+        const int j = (i + 1) % 4, k = (i + 2) % 4;
+        const double cross =
+            (q[j][0] - q[i][0]) * (q[k][1] - q[j][1]) - (q[j][1] - q[i][1]) * (q[k][0] - q[j][0]);
+        if (std::abs(cross) < 1e-9 * static_cast<double>(w) * h) continue;
+        const double turn = cross > 0 ? 1.0 : -1.0;
+        if (sign == 0) sign = turn;
+        else if (turn != sign) return Status::error(Error::invalid_argument, "the page corners cross each other");
+    }
+    return {};
+}
+
+// Maps the unit square onto the quad, so each output pixel reads its source
+// pixel straight from the formula; no matrix inversion.
+Status warp_quad(Bitmap& bitmap, const float (&quad)[8]) {
+    if (bitmap.empty()) return Status::error(Error::invalid_argument, "nothing to warp");
+    if (auto st = validate_quad(bitmap, quad); !st) return st;
+    const int w = bitmap.width, h = bitmap.height;
+    const double q[4][2] = {{quad[0] * w, quad[1] * h}, {quad[2] * w, quad[3] * h},
+                            {quad[4] * w, quad[5] * h}, {quad[6] * w, quad[7] * h}};
     const double dx1 = q[1][0] - q[2][0], dx2 = q[3][0] - q[2][0], dx3 = q[0][0] - q[1][0] + q[2][0] - q[3][0];
     const double dy1 = q[1][1] - q[2][1], dy2 = q[3][1] - q[2][1], dy3 = q[0][1] - q[1][1] + q[2][1] - q[3][1];
     double a, b, c, d, e, f, g, hh;
@@ -219,8 +264,8 @@ Status warp_quad(Bitmap& bitmap, const float (&quad)[8]) {
             const double den = g * u + hh * v + 1.0;
             const double sx = (a * u + b * v + c) / den, sy = (d * u + e * v + f) / den;
             uint8_t* p = &out.pixels[(static_cast<size_t>(py) * nw + px) * 4];
-            for (int ch = 0; ch < 3; ch++) p[ch] = static_cast<uint8_t>(clamp_byte(static_cast<int>(sample(sx, sy, ch) + 0.5)));
-            p[3] = 255;
+            for (int ch = 0; ch < 4; ch++)
+                p[ch] = static_cast<uint8_t>(clamp_byte(static_cast<int>(sample(sx, sy, ch) + 0.5)));
         }
     }
     bitmap = std::move(out);
@@ -283,13 +328,27 @@ Status rotate_image(Bitmap& bitmap, int degrees) {
 
 Status process_image(Bitmap& bitmap, const ImageOps& ops) {
     if (bitmap.empty()) return Status::error(Error::invalid_argument, "nothing to process");
-    // Validate both rects up front so an invalid request leaves the bitmap untouched.
+    // Validate every argument up front so an invalid request leaves the bitmap
+    // untouched (F11). Rotation and the quad were validated later before, which
+    // meant a bad quad failed after the bitmap had already been rotated.
     if (!std::isfinite(ops.region_x0) || !std::isfinite(ops.region_y0) || !std::isfinite(ops.region_x1) ||
         !std::isfinite(ops.region_y1))
         return Status::error(Error::invalid_argument, "the region rectangle is not finite");
     if (!std::isfinite(ops.crop_x0) || !std::isfinite(ops.crop_y0) || !std::isfinite(ops.crop_x1) ||
         !std::isfinite(ops.crop_y1))
         return Status::error(Error::invalid_argument, "the crop rectangle is not finite");
+    const int rotation = ((ops.rotation % 360) + 360) % 360;
+    if (rotation != 0 && rotation != 90 && rotation != 180 && rotation != 270)
+        return Status::error(Error::invalid_argument, "rotation must be 0, 90, 180 or 270");
+    // A rect that is set but inverted was meant to crop and would otherwise be
+    // skipped silently, saving a full-frame image the caller did not expect.
+    if (ops.region_touched() && !ops.has_region())
+        return Status::error(Error::invalid_argument, "the region rectangle is empty");
+    if (ops.crop_touched() && !ops.has_crop())
+        return Status::error(Error::invalid_argument, "the crop rectangle is empty");
+    if (ops.has_quad()) {
+        if (auto st = validate_quad(bitmap, ops.quad); !st) return st;
+    }
     if (auto st = rotate_image(bitmap, ops.rotation); !st) return st;
     // Fixed order: rotate, quad, region, autocrop, clear_shadow, enhance,
     // brightness, crop. The quad straightens a photographed page first, so
@@ -308,8 +367,12 @@ Status process_image(Bitmap& bitmap, const ImageOps& ops) {
     }
     if (ops.brightness != 0.0f) {
         const int shift = static_cast<int>(std::lround(std::clamp(ops.brightness, -1.0f, 1.0f) * 255.0f));
-        for (size_t i = 0; i < bitmap.pixels.size(); i += 4)
-            for (int c = 0; c < 3; c++) bitmap.pixels[i + c] = static_cast<uint8_t>(clamp_byte(bitmap.pixels[i + c] + shift));
+        const int bw = bitmap.width, bh = bitmap.height;
+        parallel_rows(bh, [&](int begin, int end) {
+            for (size_t i = static_cast<size_t>(begin) * bw * 4; i < static_cast<size_t>(end) * bw * 4; i += 4)
+                for (int c = 0; c < 3; c++)
+                    bitmap.pixels[i + c] = static_cast<uint8_t>(clamp_byte(bitmap.pixels[i + c] + shift));
+        });
     }
     if (ops.has_crop()) {
         if (auto st = crop_region(bitmap, ops.crop_x0, ops.crop_y0, ops.crop_x1, ops.crop_y1); !st) return st;

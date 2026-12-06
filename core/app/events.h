@@ -28,6 +28,8 @@ enum class EventType : int {
     scan_progress = 15,
     scan_done = 16,
     copy_text_done = 17,
+    edit_done = 18,
+    edit_preview_ready = 19,
 };
 
 struct Event {

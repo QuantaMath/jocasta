@@ -27,6 +27,14 @@ struct ImageOps {
 
     bool has_region() const { return region_x1 > region_x0 && region_y1 > region_y0; }
     bool has_crop() const { return crop_x1 > crop_x0 && crop_y1 > crop_y0; }
+    // True when any field is set, even if the rect is inverted: an inverted
+    // rect is a caller error, not "no crop".
+    bool crop_touched() const {
+        return crop_x0 != 0.0f || crop_y0 != 0.0f || crop_x1 != 0.0f || crop_y1 != 0.0f;
+    }
+    bool region_touched() const {
+        return region_x0 != 0.0f || region_y0 != 0.0f || region_x1 != 0.0f || region_y1 != 0.0f;
+    }
     bool has_quad() const {
         for (float v : quad)
             if (v != 0.0f) return true;
@@ -40,8 +48,15 @@ struct ImageOps {
 Status process_image(Bitmap& bitmap, const ImageOps& ops);
 
 // Warps the quadrilateral (four normalized corners, clockwise from the top
-// left) onto a straight rectangle of the same average side lengths.
+// left) onto a straight rectangle of the same average side lengths. Rejects
+// degenerate and self-intersecting corners without touching the bitmap, and
+// keeps alpha.
 Status warp_quad(Bitmap& bitmap, const float (&quad)[8]);
+
+// Checks the normalized corners without mutating anything: finite, non-zero
+// area, and no crossed edges. Shared by warp_quad, process_image and the
+// facade so every entry point rejects the same quads.
+Status validate_quad(const Bitmap& bitmap, const float (&quad)[8]);
 
 // Keeps the normalized rectangle and drops the rest.
 Status crop_region(Bitmap& bitmap, float x0, float y0, float x1, float y1);

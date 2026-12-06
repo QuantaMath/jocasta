@@ -5,6 +5,7 @@
 #include <algorithm>
 #include <cstring>
 #include <filesystem>
+#include <map>
 #include <mutex>
 #include <numeric>
 #include <set>
@@ -14,6 +15,7 @@
 #include "db/migrations.h"
 #include "platform.h"
 #include "search/fold.h"
+#include "text/tag_norm.h"
 
 namespace jocasta {
 namespace {
@@ -170,9 +172,11 @@ void append_search_filters(const ParsedQuery& q, std::string& where, std::vector
     for (const auto& tag : q.tags) {
         // A set membership test lets SQLite use idx_dt_tag; the correlated
         // EXISTS form scanned every document (67 ms vs 10 ms at 100k).
+        std::string normalized = normalize_tag(tag);
+        if (normalized.empty()) continue;
         where += " AND d.id IN (SELECT dt.document_id FROM document_tags dt JOIN tags t ON t.id=dt.tag_id "
-                 "WHERE t.name=? COLLATE NOCASE)";
-        filters.push_back(bt(tag));
+                 "WHERE t.normalized_name=?)";
+        filters.push_back(bt(std::move(normalized)));
     }
     if (q.tag_id) {
         where += " AND EXISTS (SELECT 1 FROM document_tags dt WHERE dt.document_id=d.id AND dt.tag_id=?)";
@@ -290,7 +294,9 @@ constexpr const char* kDocumentColumns =
     "d.id, d.sha256, d.title, d.orig_name, d.rel_path, d.mime, d.size_bytes, "
     "COALESCE(d.page_count,0), COALESCE(d.width,0), COALESCE(d.height,0), "
     "d.category_id, COALESCE(d.doc_date,''), d.added_at, d.modified_at, d.status, "
-    "COALESCE(d.trashed_at,''), COALESCE(d.notes,''), COALESCE(d.extra_json,'')";
+    "COALESCE(d.trashed_at,''), COALESCE(d.notes,''), COALESCE(d.extra_json,''), "
+    "COALESCE(d.edit_revision,0), COALESCE(d.edit_recipe,''), COALESCE(d.edit_sha256,''), "
+    "COALESCE(d.edit_mime,'')";
 
 Document read_document(sqlite3_stmt* s) {
     Document d;
@@ -313,6 +319,10 @@ Document read_document(sqlite3_stmt* s) {
     d.trashed_at = col_text(s, 15);
     d.notes = col_text(s, 16);
     d.extra_json = col_text(s, 17);
+    d.edit_revision = sqlite3_column_int64(s, 18);
+    d.edit_recipe = col_text(s, 19);
+    d.edit_sha256 = col_text(s, 20);
+    d.edit_mime = col_text(s, 21);
     return d;
 }
 
@@ -354,6 +364,7 @@ public:
         version_ = version;
 
         path_ = db_path;
+        if (auto st = backfill_tags_locked(); !st) return st;
         if (auto st = open_reader(); !st) return st;
         return open_search_reader();
     }
@@ -414,6 +425,7 @@ public:
         if (txt.step() != SQLITE_DONE) return rollback(sqlite_errmsg());
 
         for (const auto& name : tags) {
+            if (normalize_tag(name).empty()) continue;
             int64_t tag_id = 0;
             if (auto st = ensure_tag_locked(name, tag_id); !st) return rollback(st.message);
             Stmt link(db_, "INSERT OR IGNORE INTO document_tags(document_id,tag_id) VALUES(?,?)");
@@ -505,7 +517,7 @@ public:
         del.integer(1, id);
         if (del.step() != SQLITE_DONE) return rollback(sqlite_errmsg());
         for (const auto& name : names) {
-            if (trim(name).empty()) continue;
+            if (normalize_tag(name).empty()) continue;
             int64_t tag_id = 0;
             if (auto st = ensure_tag_locked(name, tag_id); !st) return rollback(st.message);
             Stmt link(db_, "INSERT OR IGNORE INTO document_tags(document_id,tag_id) VALUES(?,?)");
@@ -565,6 +577,29 @@ public:
         st.text(1, json);
         st.integer(2, id);
         return st.step() == SQLITE_DONE ? Status{} : sqlite_status(db_, "set extra json");
+    }
+
+    Status set_edit(int64_t id, int64_t revision, std::string_view recipe, std::string_view sha256,
+                    std::string_view mime) override {
+        std::lock_guard lock(mu_);
+        Stmt st(db_, "UPDATE documents SET edit_revision=?, edit_recipe=?, edit_sha256=?, edit_mime=?, "
+                     "modified_at=? WHERE id=?");
+        st.integer(1, revision);
+        st.text(2, recipe);
+        st.text(3, sha256);
+        st.text(4, mime);
+        st.text(5, now_iso8601());
+        st.integer(6, id);
+        return st.step() == SQLITE_DONE ? Status{} : sqlite_status(db_, "set edit");
+    }
+
+    Status clear_edit(int64_t id) override {
+        std::lock_guard lock(mu_);
+        Stmt st(db_, "UPDATE documents SET edit_revision=0, edit_recipe=NULL, edit_sha256=NULL, "
+                     "edit_mime=NULL, modified_at=? WHERE id=?");
+        st.text(1, now_iso8601());
+        st.integer(2, id);
+        return st.step() == SQLITE_DONE ? Status{} : sqlite_status(db_, "clear edit");
     }
 
     Status set_status(int64_t id, std::string_view status) override {
@@ -761,7 +796,8 @@ public:
     Result<std::vector<Tag>> tags() override {
         std::lock_guard lock(read_mu_);
         Stmt st(read_,
-                "SELECT t.id,t.name,COALESCE(t.color,0),"
+                "SELECT t.id,t.name,COALESCE(t.normalized_name,''),COALESCE(t.created_at,''),"
+                "COALESCE(t.updated_at,''),COALESCE(t.color,0),"
                 "(SELECT count(*) FROM document_tags dt JOIN documents d ON d.id=dt.document_id "
                 " WHERE dt.tag_id=t.id AND d.status='active') "
                 "FROM tags t ORDER BY t.name COLLATE NOCASE");
@@ -771,8 +807,11 @@ public:
             Tag t;
             t.id = sqlite3_column_int64(st.get(), 0);
             t.name = col_text(st.get(), 1);
-            t.color = sqlite3_column_int(st.get(), 2);
-            t.document_count = sqlite3_column_int(st.get(), 3);
+            t.normalized_name = col_text(st.get(), 2);
+            t.created_at = col_text(st.get(), 3);
+            t.updated_at = col_text(st.get(), 4);
+            t.color = sqlite3_column_int(st.get(), 5);
+            t.document_count = sqlite3_column_int(st.get(), 6);
             out.push_back(std::move(t));
         }
         return out;
@@ -787,14 +826,25 @@ public:
 
     Status rename_tag(int64_t id, std::string_view name) override {
         std::lock_guard lock(mu_);
-        std::string clean = trim(name);
-        if (clean.empty()) return Status::error(Error::invalid_argument, "tag name is empty");
+        std::string display = clean_tag_display(name);
+        std::string normalized = normalize_tag(display);
+        if (normalized.empty()) return Status::error(Error::invalid_argument, "tag name is empty");
+        {
+            Stmt taken(db_, "SELECT id FROM tags WHERE normalized_name=? AND id<>?");
+            taken.text(1, normalized);
+            taken.integer(2, id);
+            if (taken.step() == SQLITE_ROW)
+                return Status::error(Error::already_exists, "tag already exists");
+        }
         if (auto st = begin(); !st) return st;
-        Stmt st(db_, "UPDATE tags SET name=? WHERE id=?");
+        Stmt st(db_, "UPDATE tags SET name=?,normalized_name=?,updated_at=? WHERE id=?");
         if (!st) return rollback(st.error());
-        st.text(1, clean);
-        st.integer(2, id);
+        st.text(1, display);
+        st.text(2, normalized);
+        st.text(3, now_iso8601());
+        st.integer(4, id);
         if (st.step() != SQLITE_DONE) return rollback(sqlite_errmsg());
+        if (sqlite3_changes(db_) == 0) return rollback("tag not found");
         // Reindex documents carrying this tag so the FTS tags column is current.
         Stmt docs(db_, "SELECT document_id FROM document_tags WHERE tag_id=?");
         if (!docs) return rollback(docs.error());
@@ -1199,15 +1249,96 @@ private:
         return {};
     }
 
+    Status backfill_tags_locked() {
+        // The tag identity migration leaves normalized_name empty. Fill it in
+        // C++ because the mapping (Persian/Arabic variants, joiners) is not
+        // expressible as portable SQL. Idempotent, so a crash between the
+        // migration and this pass is harmless.
+        if (!db_) return Status::error(Error::database, "database is not open");
+        Stmt count(db_, "SELECT count(*) FROM tags WHERE normalized_name IS NULL OR normalized_name=''");
+        if (count.step() == SQLITE_ROW && sqlite3_column_int(count.get(), 0) == 0) return {};
+        if (auto st = begin(); !st) return st;
+        const std::string now = now_iso8601();
+        Stmt all(db_, "SELECT id,name FROM tags ORDER BY id");
+        if (!all) return rollback(all.error());
+        std::map<std::string, int64_t> canonical;
+        std::set<int64_t> touched;
+        while (all.step() == SQLITE_ROW) {
+            int64_t id = sqlite3_column_int64(all.get(), 0);
+            std::string display = clean_tag_display(col_text(all.get(), 1));
+            std::string normalized = normalize_tag(display);
+            if (normalized.empty()) {
+                Stmt docs(db_, "SELECT document_id FROM document_tags WHERE tag_id=?");
+                docs.integer(1, id);
+                while (docs.step() == SQLITE_ROW) touched.insert(sqlite3_column_int64(docs.get(), 0));
+                Stmt unlink(db_, "DELETE FROM document_tags WHERE tag_id=?");
+                unlink.integer(1, id);
+                if (unlink.step() != SQLITE_DONE) return rollback(sqlite_errmsg());
+                Stmt detach(db_, "UPDATE rules SET add_tag_id=NULL WHERE add_tag_id=?");
+                detach.integer(1, id);
+                detach.step();
+                Stmt drop(db_, "DELETE FROM tags WHERE id=?");
+                drop.integer(1, id);
+                if (drop.step() != SQLITE_DONE) return rollback(sqlite_errmsg());
+                continue;
+            }
+            auto [it, inserted] = canonical.emplace(normalized, id);
+            if (inserted) {
+                Stmt update(db_,
+                            "UPDATE tags SET name=?,normalized_name=?,"
+                            "created_at=COALESCE(created_at,?),updated_at=COALESCE(updated_at,?) WHERE id=?");
+                update.text(1, display);
+                update.text(2, normalized);
+                update.text(3, now);
+                update.text(4, now);
+                update.integer(5, id);
+                if (update.step() != SQLITE_DONE) return rollback(sqlite_errmsg());
+            } else {
+                int64_t keep = it->second;
+                Stmt docs(db_, "SELECT document_id FROM document_tags WHERE tag_id=?");
+                docs.integer(1, id);
+                while (docs.step() == SQLITE_ROW) touched.insert(sqlite3_column_int64(docs.get(), 0));
+                Stmt move(db_,
+                          "INSERT OR IGNORE INTO document_tags(document_id,tag_id) "
+                          "SELECT document_id,? FROM document_tags WHERE tag_id=?");
+                move.integer(1, keep);
+                move.integer(2, id);
+                if (move.step() != SQLITE_DONE) return rollback(sqlite_errmsg());
+                Stmt unlink(db_, "DELETE FROM document_tags WHERE tag_id=?");
+                unlink.integer(1, id);
+                if (unlink.step() != SQLITE_DONE) return rollback(sqlite_errmsg());
+                Stmt rules(db_, "UPDATE rules SET add_tag_id=? WHERE add_tag_id=?");
+                rules.integer(1, keep);
+                rules.integer(2, id);
+                rules.step();
+                Stmt drop(db_, "DELETE FROM tags WHERE id=?");
+                drop.integer(1, id);
+                if (drop.step() != SQLITE_DONE) return rollback(sqlite_errmsg());
+            }
+        }
+        for (int64_t doc_id : touched)
+            if (auto st = reindex_locked(doc_id); !st) return rollback(st.message);
+        return commit();
+    }
+
     Status ensure_tag_locked(std::string_view name, int64_t& id) {
-        std::string clean = trim(name);
-        if (clean.empty()) return Status::error(Error::invalid_argument, "tag name is empty");
-        Stmt ins(db_, "INSERT INTO tags(name,color) VALUES(?,0) ON CONFLICT(name) DO NOTHING");
+        std::string display = clean_tag_display(name);
+        std::string normalized = normalize_tag(display);
+        if (normalized.empty()) return Status::error(Error::invalid_argument, "tag name is empty");
+        // The unique index on normalized_name is the concurrency guarantee:
+        // two processes may race here, and only one insert survives.
+        Stmt ins(db_,
+                 "INSERT INTO tags(name,normalized_name,color,created_at,updated_at) "
+                 "VALUES(?,?,0,?,?) ON CONFLICT DO NOTHING");
         if (!ins) return Status::error(Error::database, ins.error());
-        ins.text(1, clean);
+        const std::string now = now_iso8601();
+        ins.text(1, display);
+        ins.text(2, normalized);
+        ins.text(3, now);
+        ins.text(4, now);
         if (ins.step() != SQLITE_DONE) return sqlite_status(db_, "create tag");
-        Stmt sel(db_, "SELECT id FROM tags WHERE name=? COLLATE NOCASE");
-        sel.text(1, clean);
+        Stmt sel(db_, "SELECT id FROM tags WHERE normalized_name=?");
+        sel.text(1, normalized);
         if (sel.step() != SQLITE_ROW) return Status::error(Error::internal, "tag disappeared");
         id = sqlite3_column_int64(sel.get(), 0);
         return {};

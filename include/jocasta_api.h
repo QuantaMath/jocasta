@@ -27,8 +27,14 @@ typedef struct jn_result_page jn_result_page;
  *    back as a new document. Source compatible with version 2 callers.
  * 4: added the page corners (a photographed page straightened before anything
  *    else), a separate enhance amount and a brightness shift at the end of
- *    jn_image_ops. Source compatible with version 3 callers. */
-#define JN_API_VERSION 4
+ *    jn_image_ops. Source compatible with version 3 callers.
+ * 5: added locale/calendar presentation calls, tag normalization, the shared
+ *    category assignment call, and normalized_name at the end of jn_tag.
+ *    Source compatible with version 4 callers.
+ * 6: added replace-in-place editing: jn_get_edit, jn_apply_edit,
+ *    jn_apply_image_ops, jn_revert_edit, jn_current_path, jn_export_original,
+ *    and JN_EVENT_EDIT_DONE. Source compatible with version 5 callers. */
+#define JN_API_VERSION 6
 
 enum {
     JN_OK = 0,
@@ -69,7 +75,9 @@ enum {
     JN_EVENT_PRINT_DONE = 14,
     JN_EVENT_SCAN_PROGRESS = 15,
     JN_EVENT_SCAN_DONE = 16,
-    JN_EVENT_COPY_TEXT_DONE = 17
+    JN_EVENT_COPY_TEXT_DONE = 17,
+    JN_EVENT_EDIT_DONE = 18,
+    JN_EVENT_EDIT_PREVIEW_READY = 19
 };
 
 typedef struct jn_event {
@@ -119,6 +127,7 @@ typedef struct jn_tag {
     char name[256];
     int color;
     int document_count;
+    char normalized_name[256];   /* stable matching key; display name is `name` */
 } jn_tag;
 
 typedef struct jn_rule {
@@ -361,6 +370,15 @@ jn_status jn_scan_to_pdf_ex(jn_lib *lib, const jn_scan_page *pages, int count, c
 jn_status jn_detect_regions(jn_lib *lib, const jn_scan_page *page, float sensitivity,
                             jn_rect *out, int cap, int *count);
 
+/* Preview -------------------------------------------------------------------
+ * jn_edit_preview queues the same work jn_scan_preview does on the job pool and
+ * returns immediately with a generation. Poll jn_edit_preview_poll with that
+ * generation until it stops returning JN_PENDING; only the newest request for a
+ * source is kept, so a slider drag can start one per frame without a backlog.
+ * The bitmap is owned by the library until the next preview call. */
+jn_status jn_edit_preview(jn_lib *lib, const jn_scan_page *page, int max_side, uint64_t *generation);
+jn_status jn_edit_preview_poll(jn_lib *lib, uint64_t generation, jn_bitmap *out);
+
 /* Processes one page and returns it scaled to fit `max_side` pixels, for the
  * wizard previews. Blocking. Invalid operations are rejected before the image
  * is loaded. The bitmap stays valid until the next call. */
@@ -373,6 +391,43 @@ jn_status jn_scan_preview(jn_lib *lib, const jn_scan_page *page, int max_side, j
  * 2 cancelled. Rejects a non-image document (JN_ERR_UNSUPPORTED) and invalid
  * operations (JN_ERR_INVALID) before any work is queued. */
 jn_status jn_save_image_edit(jn_lib *lib, jn_id id, const jn_image_ops *ops, uint64_t *generation);
+
+/* Replace-in-place editing ---------------------------------------------------
+ * A document keeps an immutable ORIGINAL and optionally one EDIT: a recipe
+ * (opaque JSON here) plus a rendered PNG under derived/<id>/<revision>. The
+ * current version is the edit render when present, else the original, and the
+ * viewer, thumbnails, print, export and the PDF creator all read it. Applying
+ * an edit never creates a document, never changes the original hash, and never
+ * stacks on the previous render: every apply starts from the original. */
+
+/* Copies the current recipe JSON into `json` and the revision into `*revision`.
+ * Both may be null. `json` is NUL-terminated and truncated to `cap`. A document
+ * with no edit yields an empty string and revision 0. */
+jn_status jn_get_edit(jn_lib *lib, jn_id id, char *json, int cap, int *revision);
+
+/* Replaces the current edit with `recipe_json`. Asynchronous; one
+ * JN_EVENT_EDIT_DONE with the request generation: code 0 applied, 1 failed
+ * (the previous state is kept and the message says why), 2 cancelled,
+ * 3 identical to the current render (nothing written). Rejects malformed JSON
+ * (JN_ERR_INVALID), a missing document (JN_ERR_NOT_FOUND) and a non-image
+ * (JN_ERR_UNSUPPORTED) before any work is queued. */
+jn_status jn_apply_edit(jn_lib *lib, jn_id id, const char *recipe_json, uint64_t *generation);
+
+/* Same as jn_apply_edit with the legacy operations, converted to a recipe. */
+jn_status jn_apply_image_ops(jn_lib *lib, jn_id id, const jn_image_ops *ops, uint64_t *generation);
+
+/* Drops the edit so the original is current again. Asynchronous; one
+ * JN_EVENT_EDIT_DONE: 0 reverted, 1 failed, 2 cancelled, 3 the original was
+ * already current. */
+jn_status jn_revert_edit(jn_lib *lib, jn_id id, uint64_t *generation);
+
+/* Absolute path of the current version (the edit render or the original).
+ * `out` receives a NUL-terminated path truncated to `cap`. */
+jn_status jn_current_path(jn_lib *lib, jn_id id, char *out, int cap);
+
+/* Copies the untouched ORIGINAL of one document to `path`, overwriting it.
+ * Blocking; the caller owns `path`. */
+jn_status jn_export_original(jn_lib *lib, jn_id id, const char *path);
 
 /* Lifecycle ----------------------------------------------------------------- */
 jn_status jn_open(const char *root, jn_lib **out);
@@ -432,6 +487,10 @@ jn_status jn_get_doc(jn_lib *lib, jn_id id, jn_doc *out);
 jn_status jn_update_doc(jn_lib *lib, jn_id id, const jn_doc_patch *patch);
 jn_status jn_set_tags(jn_lib *lib, jn_id id, const char *const *names, int count);
 jn_status jn_set_category(jn_lib *lib, jn_id id, jn_id category_id);   /* 0 clears */
+/* The one category-assignment operation behind every UI surface. Validates
+ * the document and category, is idempotent, and returns JN_ERR_NOT_FOUND for
+ * a missing document or category. */
+jn_status jn_assign_category(jn_lib *lib, jn_id id, jn_id category_id);
 jn_status jn_trash_doc(jn_lib *lib, jn_id id);
 jn_status jn_restore_doc(jn_lib *lib, jn_id id);
 jn_status jn_purge_doc(jn_lib *lib, jn_id id);
@@ -445,6 +504,26 @@ jn_status jn_delete_category(jn_lib *lib, jn_id id);
 jn_status jn_list_tags(jn_lib *lib, jn_tag *out, int cap, int *count);
 jn_status jn_ensure_tag(jn_lib *lib, const char *name, jn_id *out_id);
 jn_status jn_delete_tag(jn_lib *lib, jn_id id);
+/* Stable matching key for a tag: trims, folds Persian/Arabic variants, drops
+ * joiners for matching, and leaves the display spelling alone. */
+jn_status jn_normalize_tag(const char *name, char *out, int cap);
+
+/* Locale and presentation --------------------------------------------------- */
+/* Locale tags: "en", "fa". Calendar tags: "gregorian", "jalali". */
+const char *jn_locale(jn_lib *lib);
+int jn_locale_rtl(jn_lib *lib);
+jn_status jn_set_locale(jn_lib *lib, const char *tag);
+const char *jn_calendar(jn_lib *lib);
+jn_status jn_set_calendar(jn_lib *lib, const char *tag);
+/* Localized date from an ISO date or timestamp; long_form uses month names. */
+jn_status jn_format_date(jn_lib *lib, const char *iso, int long_form, char *out, int cap);
+/* Localized date and time in the machine's current UTC offset. */
+jn_status jn_format_timestamp(jn_lib *lib, const char *iso_utc, char *out, int cap);
+jn_status jn_format_number(jn_lib *lib, int64_t value, char *out, int cap);
+/* Localizes a preset decimal string such as "1.5" for measures that keep an
+ * untranslated unit (file sizes). */
+jn_status jn_format_decimal(jn_lib *lib, const char *preset, char *out, int cap);
+jn_status jn_format_currency(jn_lib *lib, double amount, const char *unit, char *out, int cap);
 jn_status jn_list_audit(jn_lib *lib, jn_audit_entry *out, int cap, int *count);
 
 /* Classification ------------------------------------------------------------ */

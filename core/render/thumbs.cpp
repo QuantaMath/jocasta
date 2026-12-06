@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <cstdio>
 #include <cstdlib>
+#include <fstream>
 
 #define STB_IMAGE_WRITE_STATIC
 #define STB_IMAGE_WRITE_IMPLEMENTATION
@@ -34,6 +35,11 @@ Result<std::vector<uint8_t>> render_thumbnail_png(std::string_view mime, const s
     if (scale <= 0) scale = 1;
     Bitmap bitmap;
     if (auto st = engine->render(0, scale, bitmap); !st) return st;
+    return encode_png(bitmap);
+}
+
+Result<std::vector<uint8_t>> encode_png(const Bitmap& bitmap) {
+    if (bitmap.empty()) return Status::error(Error::invalid_argument, "nothing to encode");
     std::vector<uint8_t> png;
     png.reserve(bitmap.pixels.size() / 4);
     if (!stbi_write_png_to_func(png_writer, &png, bitmap.width, bitmap.height, 4, bitmap.pixels.data(),
@@ -45,8 +51,15 @@ Result<std::vector<uint8_t>> render_thumbnail_png(std::string_view mime, const s
 
 bool write_png_file(const std::filesystem::path& path, const Bitmap& bitmap) {
     if (bitmap.empty()) return false;
-    return stbi_write_png(path.string().c_str(), bitmap.width, bitmap.height, 4, bitmap.pixels.data(),
-                          bitmap.stride) != 0;
+    // Encode to memory and write through std::ofstream: stb takes a narrow
+    // path, which mangles non-ASCII locations on Windows (F8).
+    auto png = encode_png(bitmap);
+    if (!png) return false;
+    std::ofstream out(path, std::ios::binary | std::ios::trunc);
+    if (!out) return false;
+    out.write(reinterpret_cast<const char*>(png->data()), static_cast<std::streamsize>(png->size()));
+    out.flush();
+    return static_cast<bool>(out);
 }
 
 }  // namespace jocasta

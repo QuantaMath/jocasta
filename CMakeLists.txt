@@ -33,6 +33,7 @@ set(CUI_BUILD_TESTS OFF CACHE BOOL "" FORCE)
 set(CUI_WITH_APP ON CACHE BOOL "" FORCE)
 set(CUI_STB_IMAGE ON CACHE BOOL "" FORCE)
 set(CUI_IMAGE_ALL_FORMATS ON CACHE BOOL "" FORCE)   # BMP and GIF previews
+set(CUI_TEXT_SHAPING ON CACHE BOOL "" FORCE)        # Persian/Arabic joining
 add_subdirectory(third_party/cui EXCLUDE_FROM_ALL)
 
 set(JOCASTA_SQLITE_ROOT "" CACHE PATH "SQLite prefix with include/ and lib/ (Linux release builds)")
@@ -79,6 +80,9 @@ endif()
 
 add_library(jocasta_core STATIC
     core/common.cpp
+    core/i18n/jalali.cpp
+    core/i18n/locale.cpp
+    core/text/tag_norm.cpp
     core/db/sqlite_repo.cpp
     core/db/migrations.cpp
     core/storage/sha256.cpp
@@ -92,6 +96,9 @@ add_library(jocasta_core STATIC
     core/imaging/process.cpp
     core/imaging/load.cpp
     core/imaging/detect.cpp
+    core/imaging/pyramid.cpp
+    core/edit/recipe_store.cpp
+    core/jobs/parallel.cpp
     core/pdf/build_pdf.cpp
     core/rules/regex.cpp
     core/ingest/text_extract.cpp
@@ -108,6 +115,7 @@ add_library(jocasta_core STATIC
     core/jobs/job_queue.cpp
     core/api/jocasta_api.cpp
     core/app/library.cpp
+    core/app/library_edit.cpp
     core/app/view_prefs.cpp
 )
 target_include_directories(jocasta_core PUBLIC
@@ -125,6 +133,9 @@ target_compile_definitions(jocasta_core PUBLIC JOCASTA_VERSION="${PROJECT_VERSIO
 add_executable(jocasta
     ui/main.c
     ui/state.c
+    ui/i18n.c
+    ui/font_data.c
+    ui/autocomplete.c
     ui/screen_library.c
     ui/screen_viewer.c
     ui/screen_storage.c
@@ -164,6 +175,11 @@ endif()
 
 add_executable(jocasta-bench tools/jocasta_bench.cpp)
 target_link_libraries(jocasta-bench PRIVATE jocasta_core)
+add_executable(jocasta-bench-imaging tools/jocasta_bench_imaging.cpp)
+target_link_libraries(jocasta-bench-imaging PRIVATE jocasta_core)
+if(NOT WIN32)
+    set_target_properties(jocasta-bench-imaging PROPERTIES BUILD_RPATH "${JOCASTA_MUPDF_RPATH}")
+endif()
 if(NOT WIN32)
     set_target_properties(jocasta-bench PROPERTIES BUILD_RPATH "${JOCASTA_MUPDF_RPATH}")
 endif()
@@ -181,6 +197,8 @@ if(JOCASTA_BUILD_TESTS)
     add_executable(jocasta_tests
         tests/test_main.cpp
         tests/test_fold.cpp
+        tests/test_i18n.cpp
+        tests/test_tag_norm.cpp
         tests/test_query_parser.cpp
         tests/test_regex.cpp
         tests/test_rules.cpp
@@ -190,13 +208,16 @@ if(JOCASTA_BUILD_TESTS)
         tests/test_search.cpp
         tests/test_library.cpp
         tests/test_facade.cpp
+        tests/test_integration.cpp
         tests/test_print.cpp
         tests/test_imaging.cpp
+        tests/test_edit.cpp
+        tests/test_text_edit.cpp
         tests/test_view_prefs.cpp
     )
     target_include_directories(jocasta_tests PRIVATE
         "${CMAKE_CURRENT_SOURCE_DIR}/third_party/doctest")
-    target_link_libraries(jocasta_tests PRIVATE jocasta_core)
+    target_link_libraries(jocasta_tests PRIVATE jocasta_core cui::cui)
     target_compile_definitions(jocasta_tests PRIVATE JOCASTA_SOURCE_DIR="${CMAKE_CURRENT_SOURCE_DIR}")
     set_target_properties(jocasta_tests PROPERTIES BUILD_RPATH "${JOCASTA_MUPDF_RPATH}")
     add_test(NAME core COMMAND jocasta_tests)

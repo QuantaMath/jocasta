@@ -83,6 +83,12 @@ typedef struct thumb_entry {
     uint64_t used;
 } thumb_entry;
 
+typedef struct tag_autocomplete {
+    char query[256];
+    char pending[96];     /* text typed but not yet committed to the CSV */
+    bool reset;           /* clear leftover text on the next draw */
+} tag_autocomplete;
+
 typedef struct undo_entry {
     int kind;             /* 1 trash, 2 tags, 3 category */
     jn_id doc;
@@ -112,6 +118,17 @@ typedef struct app {
     uint32_t filter_mask[4]; /* chips: type, category, tag, date */
     int ctx_row;          /* list row owning the context menu, -1 for none */
     int ctx_index;        /* grid card owning the context menu, -1 for none */
+
+    /* Internal drag-to-category. The sidebar publishes its category rectangles
+       once per frame; the library starts a drag from a row or card and the
+       release calls the shared assignment operation. */
+    jn_id drag_doc;
+    bool drag_armed;
+    bool drag_active;
+    float drag_x0, drag_y0;
+    cui_rect cat_rects[JN_MAX_CATS];
+    jn_id cat_ids[JN_MAX_CATS];
+    int ncat_rects;
     char page_jump[16];   /* page number typed into the jump field */
     char q[256];
     char search_text[256];
@@ -161,6 +178,7 @@ typedef struct app {
     jn_id e_cat;
     char e_tags[512];
     char e_category[256];
+    tag_autocomplete tag_auto;
 
     bool dlg_bulk;
     char bulk_tags[512];
@@ -177,6 +195,8 @@ typedef struct app {
     int set_trash;
     int set_maxmb;
     int set_workers;
+    int set_locale;        /* 0 English, 1 Persian */
+    int set_calendar;      /* 0 Gregorian, 1 Jalali */
     char set_files_dir[1024];
     char lib_root[1024];
 
@@ -281,6 +301,8 @@ typedef struct app {
     int edit_image_corner;         /* the corner being dragged, -1 for none */
     bool edit_image_auto;          /* the cleaning amounts are the defaults */
     uint64_t edit_save_gen;        /* generation of the pending save, 0 for none */
+    uint64_t edit_image_preview_gen; /* async preview request, 0 when idle */
+    uint64_t edit_image_async_gen;   /* async source request for crop/straighten */
 
     char toast[256];
     int toast_tone;
@@ -435,4 +457,69 @@ void viewer_ensure_texture(cui_ctx *ui, app *a, doc_tab *tab, int page, float re
 page_tex *viewer_find_texture(doc_tab *tab, int page, int bucket, int rotation);
 void viewer_drop_textures(cui_ctx *ui, doc_tab *tab);
 
+/* i18n.c ------------------------------------------------------------------- */
+extern const unsigned char jocasta_font_vazirmatn[];
+extern const size_t jocasta_font_vazirmatn_len;
+void i18n_init(app *a);
+void i18n_reload(app *a);
+bool i18n_rtl(void);
+const char *i18n_tr(const char *text);
+const char *i18n_date(const char *iso, char *buf, size_t cap);
+const char *i18n_timestamp(const char *iso, char *buf, size_t cap);
+const char *i18n_number(int64_t value, char *buf, size_t cap);
+const char *i18n_decimal(const char *preset, char *buf, size_t cap);
+
+/* autocomplete.c ----------------------------------------------------------- */
+bool tag_autocomplete_draw(cui_ctx *ui, app *a, const char *id, tag_autocomplete *state,
+                           char *buf, size_t cap, const char *label);
+
 #endif /* JOCASTA_UI_H */
+
+/* Locale-aware component layer. Every screen uses these macros, so a new
+ * language only adds catalog rows in i18n.c. CUI resolves direction from the
+ * context, which i18n_init updates when the locale changes. */
+#define T(text) i18n_tr(text)
+
+#undef cui_text
+#define cui_text(ui, text, ...) \
+    cui_text_ex((ui), T(text), CUI__OPTS(cui_text_opts, __VA_ARGS__))
+#undef cui_heading
+#define cui_heading(ui, text, level) cui_heading((ui), T(text), (level))
+#undef cui_label
+#define cui_label(ui, text) cui_label((ui), T(text))
+#undef cui_secondary
+#define cui_secondary(ui, text) cui_secondary((ui), T(text))
+#undef cui_muted
+#define cui_muted(ui, text) cui_muted((ui), T(text))
+#undef cui_nav_section
+#define cui_nav_section(ui, text) cui_nav_section((ui), T(text))
+#undef cui_tooltip
+#define cui_tooltip(ui, text) cui_tooltip((ui), T(text))
+#undef cui_button
+#define cui_button(ui, label, ...) \
+    cui_button_ex((ui), T(label), CUI__OPTS(cui_button_opts, __VA_ARGS__))
+#undef cui_nav_item
+#define cui_nav_item(ui, label, ...) \
+    cui_nav_item_ex((ui), T(label), CUI__OPTS(cui_nav_opts, __VA_ARGS__))
+#undef cui_menu_item
+#define cui_menu_item(ui, label, ...) \
+    cui_menu_item_ex((ui), T(label), CUI__OPTS(cui_menu_item_opts, __VA_ARGS__))
+#undef cui_badge
+#define cui_badge(ui, text, ...) \
+    cui_badge_ex((ui), T(text), CUI__OPTS(cui_badge_opts, __VA_ARGS__))
+#undef cui_chip
+#define cui_chip(ui, label, sel, ...) \
+    cui_chip_ex((ui), T(label), (sel), CUI__OPTS(cui_chip_opts, __VA_ARGS__))
+#undef cui_toast
+#define cui_toast(ui, title, ...) \
+    cui_toast_ex((ui), T(title), CUI__OPTS(cui_toast_opts, __VA_ARGS__))
+#undef cui_empty_state
+#define cui_empty_state(ui, title, ...) \
+    cui_empty_state_ex((ui), T(title), CUI__OPTS(cui_empty_opts, __VA_ARGS__))
+#undef cui_list_item
+#define cui_list_item(ui, title, ...) \
+    cui_list_item_ex((ui), T(title), CUI__OPTS(cui_list_item_opts, __VA_ARGS__))
+#undef cui_dialog
+#define cui_dialog(ui, title, open, ...) \
+    CUI__SCOPE_IF(cui_dialog_begin((ui), T(title), (open), CUI__OPTS(cui_dialog_opts, __VA_ARGS__)), \
+                  cui_dialog_end(ui))

@@ -123,8 +123,35 @@ CREATE TRIGGER documents_ad AFTER DELETE ON documents BEGIN
 END;
 )SQL";
 
+const char* kTagIdentity = R"SQL(
+CREATE TABLE tags_v2 (
+  id INTEGER PRIMARY KEY,
+  name TEXT NOT NULL,
+  normalized_name TEXT,
+  color INTEGER,
+  created_at TEXT,
+  updated_at TEXT
+);
+INSERT INTO tags_v2(id,name,normalized_name,color,created_at,updated_at)
+  SELECT id,name,NULL,color,NULL,NULL FROM tags;
+DROP TABLE tags;
+ALTER TABLE tags_v2 RENAME TO tags;
+CREATE UNIQUE INDEX idx_tags_normalized ON tags(normalized_name);
+CREATE INDEX idx_tags_name ON tags(name);
+)SQL";
+
+const char* kEditColumns = R"SQL(
+ALTER TABLE documents ADD COLUMN edit_revision INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE documents ADD COLUMN edit_recipe TEXT;
+ALTER TABLE documents ADD COLUMN edit_sha256 TEXT;
+ALTER TABLE documents ADD COLUMN edit_mime TEXT;
+CREATE INDEX idx_doc_edit ON documents(edit_revision) WHERE edit_revision > 0;
+)SQL";
+
 const std::vector<Migration> kMigrations = {
     {1, kInitialSchema},
+    {2, kTagIdentity},
+    {3, kEditColumns},
 };
 
 }  // namespace
@@ -144,18 +171,32 @@ Status apply_migrations(sqlite3* db, int* out_version) {
         }
     }
     if (out_version) *out_version = current;
+    bool pending = false;
+    for (const Migration& m : kMigrations)
+        if (m.version > current) pending = true;
+    if (!pending) return {};
+
+    // Rebuilding a referenced table (the tag identity migration) needs FK
+    // enforcement off, which SQLite only honors outside a transaction. Check
+    // the whole database before turning it back on.
+    sqlite3_exec(db, "PRAGMA foreign_keys=OFF", nullptr, nullptr, nullptr);
+    auto restore_foreign_keys = [&]() {
+        sqlite3_exec(db, "PRAGMA foreign_keys=ON", nullptr, nullptr, nullptr);
+    };
     for (const Migration& m : kMigrations) {
         if (m.version <= current) continue;
         char* err = nullptr;
         if (sqlite3_exec(db, "BEGIN IMMEDIATE", nullptr, nullptr, &err) != SQLITE_OK) {
             std::string msg = err ? err : "begin failed";
             sqlite3_free(err);
+            restore_foreign_keys();
             return Status::error(Error::database, "migration begin failed: " + msg);
         }
         if (sqlite3_exec(db, m.sql, nullptr, nullptr, &err) != SQLITE_OK) {
             std::string msg = err ? err : "migration failed";
             sqlite3_free(err);
             sqlite3_exec(db, "ROLLBACK", nullptr, nullptr, nullptr);
+            restore_foreign_keys();
             return Status::error(Error::database, "migration " + std::to_string(m.version) + " failed: " + msg);
         }
         sqlite3_stmt* stmt = nullptr;
@@ -164,6 +205,7 @@ Status apply_migrations(sqlite3* db, int* out_version) {
             sqlite3_step(stmt) != SQLITE_DONE) {
             sqlite3_finalize(stmt);
             sqlite3_exec(db, "ROLLBACK", nullptr, nullptr, nullptr);
+            restore_foreign_keys();
             return Status::error(Error::database, "could not record schema version");
         }
         sqlite3_finalize(stmt);
@@ -171,10 +213,21 @@ Status apply_migrations(sqlite3* db, int* out_version) {
             std::string msg = err ? err : "commit failed";
             sqlite3_free(err);
             sqlite3_exec(db, "ROLLBACK", nullptr, nullptr, nullptr);
+            restore_foreign_keys();
             return Status::error(Error::database, "migration commit failed: " + msg);
         }
         current = m.version;
         if (out_version) *out_version = current;
+    }
+    {
+        sqlite3_stmt* check = nullptr;
+        bool violated = false;
+        if (sqlite3_prepare_v2(db, "PRAGMA foreign_key_check", -1, &check, nullptr) == SQLITE_OK &&
+            sqlite3_step(check) == SQLITE_ROW)
+            violated = true;
+        sqlite3_finalize(check);
+        restore_foreign_keys();
+        if (violated) return Status::error(Error::database, "migration left a foreign key violation");
     }
     return {};
 }

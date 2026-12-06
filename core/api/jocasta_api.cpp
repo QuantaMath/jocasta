@@ -9,11 +9,15 @@
 #include <vector>
 
 #include "app/library.h"
+#include "edit/recipe_store.h"
+#include "i18n/locale.h"
+#include "text/tag_norm.h"
 #include "imaging/detect.h"
 #include "imaging/load.h"
 #include "imaging/process.h"
 #include "ingest/mime_sniff.h"
 #include "db/repo.h"
+#include "platform.h"
 
 using jocasta::Document;
 using jocasta::Error;
@@ -302,6 +306,18 @@ Status validate_ops(const jn_image_ops& in) {
         }
         if (std::abs(area) < 1e-4)
             return Status::error(Error::invalid_argument, "the page corners enclose no area");
+        // Folded corners pass the area test but warp the page inside out (F5).
+        double sign = 0;
+        for (int i = 0; i < 4; i++) {
+            const int j = (i + 1) % 4, k = (i + 2) % 4;
+            const double cross = (quad[j * 2] - quad[i * 2]) * (quad[k * 2 + 1] - quad[j * 2 + 1]) -
+                                 (quad[j * 2 + 1] - quad[i * 2 + 1]) * (quad[k * 2] - quad[j * 2]);
+            if (std::abs(cross) < 1e-6) continue;
+            const double turn = cross > 0 ? 1.0 : -1.0;
+            if (sign == 0) sign = turn;
+            else if (turn != sign)
+                return Status::error(Error::invalid_argument, "the page corners cross each other");
+        }
     }
     const float region[4] = {in.region_x0, in.region_y0, in.region_x1, in.region_y1};
     if (auto st = validate_rect(region, "region"); !st) return st;
@@ -404,6 +420,32 @@ jn_status jn_scan_to_pdf(jn_lib* lib, const jn_scan_page* pages, int count, cons
     return jn_scan_to_pdf_ex(lib, pages, count, options, title, category_id, tags, tag_count, generation, 0);
 }
 
+jn_status jn_edit_preview(jn_lib* lib, const jn_scan_page* page, int max_side, uint64_t* generation) {
+    if (generation) *generation = 0;
+    if (!lib || !page || !page->path[0] || !generation)
+        return make_status(Status::error(Error::invalid_argument, "bad preview request"));
+    if (auto st = validate_ops(page->ops); !st) return make_status(st);
+    const uint64_t gen = lib->lib.request_preview(page->path, page->path, to_image_ops(page->ops), max_side);
+    if (!gen) return make_status(Status::error(Error::conflict, "the preview could not be queued"));
+    *generation = gen;
+    return ok_status();
+}
+
+jn_status jn_edit_preview_poll(jn_lib* lib, uint64_t generation, jn_bitmap* out) {
+    if (!lib || !out || !generation)
+        return make_status(Status::error(Error::invalid_argument, "bad preview request"));
+    std::shared_ptr<const jocasta::Bitmap> bitmap;
+    const int state = lib->lib.poll_preview(generation, &bitmap);
+    if (state == 1) return pending_status();
+    if (state == 2) return make_status(Status::error(Error::io, "the preview could not be built"));
+    lib->preview = std::move(bitmap);
+    out->pixels = lib->preview->pixels.data();
+    out->width = lib->preview->width;
+    out->height = lib->preview->height;
+    out->stride = lib->preview->stride;
+    return ok_status();
+}
+
 jn_status jn_scan_preview(jn_lib* lib, const jn_scan_page* page, int max_side, jn_bitmap* out) {
     try {
         if (!lib || !page || !page->path[0] || !out)
@@ -486,6 +528,80 @@ jn_status jn_save_image_edit(jn_lib* lib, jn_id id, const jn_image_ops* ops, uin
     if (!gen) return make_status(Status::error(Error::conflict, "the image could not be edited"));
     *generation = gen;
     return ok_status();
+}
+
+jn_status jn_get_edit(jn_lib* lib, jn_id id, char* json, int cap, int* revision) {
+    if (revision) *revision = 0;
+    if (json && cap > 0) json[0] = '\0';
+    if (!lib || id <= 0 || (json && cap <= 0))
+        return make_status(Status::error(Error::invalid_argument, "bad edit request"));
+    int64_t rev = 0;
+    auto recipe = lib->lib.edit_recipe(id, &rev);
+    if (!recipe) return make_status(recipe.status());
+    if (revision) *revision = static_cast<int>(rev);
+    if (json && cap > 0) copy_str(json, static_cast<size_t>(cap), *recipe);
+    return ok_status();
+}
+
+jn_status jn_apply_edit(jn_lib* lib, jn_id id, const char* recipe_json, uint64_t* generation) {
+    if (generation) *generation = 0;
+    if (!lib || id <= 0 || !recipe_json || !generation)
+        return make_status(Status::error(Error::invalid_argument, "bad edit request"));
+    auto recipe = jocasta::recipe_from_json(recipe_json);
+    if (!recipe) return make_status(recipe.status());
+    auto doc = lib->lib.document(id);
+    if (!doc) return make_status(doc.status());
+    if (!jocasta::mime_is_image(doc->mime))
+        return make_status(Status::error(Error::unsupported, "only images can be edited in place"));
+    uint64_t gen = lib->lib.apply_edit(id, std::move(*recipe));
+    if (!gen) return make_status(Status::error(Error::conflict, "the edit could not be queued"));
+    *generation = gen;
+    return ok_status();
+}
+
+jn_status jn_apply_image_ops(jn_lib* lib, jn_id id, const jn_image_ops* ops, uint64_t* generation) {
+    if (generation) *generation = 0;
+    if (!lib || !ops || !generation)
+        return make_status(Status::error(Error::invalid_argument, "bad image edit request"));
+    if (auto st = validate_ops(*ops); !st) return make_status(st);
+    auto doc = lib->lib.document(id);
+    if (!doc) return make_status(doc.status());
+    if (!jocasta::mime_is_image(doc->mime))
+        return make_status(Status::error(Error::unsupported, "only images can be edited in place"));
+    const std::string json = jocasta::recipe_to_json(jocasta::recipe_from_image_ops(to_image_ops(*ops)));
+    auto recipe = jocasta::recipe_from_json(json);
+    if (!recipe) return make_status(recipe.status());
+    uint64_t gen = lib->lib.apply_edit(id, std::move(*recipe));
+    if (!gen) return make_status(Status::error(Error::conflict, "the edit could not be queued"));
+    *generation = gen;
+    return ok_status();
+}
+
+jn_status jn_revert_edit(jn_lib* lib, jn_id id, uint64_t* generation) {
+    if (generation) *generation = 0;
+    if (!lib || id <= 0 || !generation)
+        return make_status(Status::error(Error::invalid_argument, "bad edit request"));
+    auto doc = lib->lib.document(id);
+    if (!doc) return make_status(doc.status());
+    uint64_t gen = lib->lib.revert_edit(id);
+    if (!gen) return make_status(Status::error(Error::conflict, "the revert could not be queued"));
+    *generation = gen;
+    return ok_status();
+}
+
+jn_status jn_current_path(jn_lib* lib, jn_id id, char* out, int cap) {
+    if (!lib || id <= 0 || !out || cap <= 0)
+        return make_status(Status::error(Error::invalid_argument, "bad path request"));
+    const auto path = lib->lib.current_path(id);
+    if (path.empty()) return make_status(Status::error(Error::not_found, "document not found"));
+    copy_str(out, static_cast<size_t>(cap), jocasta::path_to_utf8(path));
+    return ok_status();
+}
+
+jn_status jn_export_original(jn_lib* lib, jn_id id, const char* path) {
+    if (!lib || id <= 0 || !path || !*path)
+        return make_status(Status::error(Error::invalid_argument, "bad export request"));
+    return make_status(lib->lib.export_original(id, std::filesystem::path(path)));
 }
 
 const char* jn_last_error(jn_lib* lib) {
@@ -716,6 +832,11 @@ jn_status jn_set_category(jn_lib* lib, jn_id id, jn_id category_id) {
     return make_status(lib->lib.set_category(id, category_id ? std::optional<int64_t>(category_id) : std::nullopt));
 }
 
+jn_status jn_assign_category(jn_lib* lib, jn_id id, jn_id category_id) {
+    if (!lib) return make_status(Status::error(Error::conflict, "library is not open"));
+    return make_status(lib->lib.assign_category(id, category_id ? std::optional<int64_t>(category_id) : std::nullopt));
+}
+
 jn_status jn_trash_doc(jn_lib* lib, jn_id id) {
     return lib ? make_status(lib->lib.trash_document(id))
                : make_status(Status::error(Error::conflict, "library is not open"));
@@ -781,6 +902,7 @@ jn_status jn_list_tags(jn_lib* lib, jn_tag* out, int cap, int* count) {
         std::memset(&o, 0, sizeof o);
         o.id = t.id;
         copy_str(o.name, sizeof o.name, t.name);
+        copy_str(o.normalized_name, sizeof o.normalized_name, t.normalized_name);
         o.color = t.color;
         o.document_count = t.document_count;
     }
@@ -799,6 +921,81 @@ jn_status jn_ensure_tag(jn_lib* lib, const char* name, jn_id* out_id) {
 jn_status jn_delete_tag(jn_lib* lib, jn_id id) {
     return lib ? make_status(lib->lib.delete_tag(id))
                : make_status(Status::error(Error::conflict, "library is not open"));
+}
+
+jn_status jn_normalize_tag(const char* name, char* out, int cap) {
+    if (!name || !out || cap <= 0) return make_status(Status::error(Error::invalid_argument, "bad tag buffer"));
+    copy_str(out, static_cast<size_t>(cap), jocasta::normalize_tag(name));
+    return ok_status();
+}
+
+const char* jn_locale(jn_lib* lib) {
+    if (!lib) return "en";
+    return jocasta::locale_tag(lib->lib.locale_config().locale);
+}
+
+int jn_locale_rtl(jn_lib* lib) {
+    return lib && lib->lib.locale_config().locale == jocasta::Locale::persian ? 1 : 0;
+}
+
+jn_status jn_set_locale(jn_lib* lib, const char* tag) {
+    if (!lib || !tag) return make_status(Status::error(Error::invalid_argument, "locale tag is required"));
+    std::string_view value(tag);
+    if (value != "en" && value != "fa" && value != "fa-IR" && value != "fa_IR" &&
+        value != "persian" && value != "english")
+        return make_status(Status::error(Error::invalid_argument, "unsupported locale"));
+    return make_status(lib->lib.set_locale(jocasta::parse_locale(value)));
+}
+
+const char* jn_calendar(jn_lib* lib) {
+    if (!lib) return "gregorian";
+    return jocasta::calendar_tag(lib->lib.locale_config().calendar);
+}
+
+jn_status jn_set_calendar(jn_lib* lib, const char* tag) {
+    if (!lib || !tag) return make_status(Status::error(Error::invalid_argument, "calendar tag is required"));
+    std::string_view value(tag);
+    if (value != "gregorian" && value != "jalali" && value != "shamsi" && value != "solar")
+        return make_status(Status::error(Error::invalid_argument, "unsupported calendar"));
+    return make_status(lib->lib.set_calendar(jocasta::parse_calendar(value)));
+}
+
+jn_status jn_format_date(jn_lib* lib, const char* iso, int long_form, char* out, int cap) {
+    if (!lib || !iso || !out || cap <= 0)
+        return make_status(Status::error(Error::invalid_argument, "bad date request"));
+    auto style = long_form ? jocasta::DateStyle::long_date : jocasta::DateStyle::short_date;
+    copy_str(out, static_cast<size_t>(cap), lib->lib.locale_service().date(iso, style));
+    return ok_status();
+}
+
+jn_status jn_format_timestamp(jn_lib* lib, const char* iso_utc, char* out, int cap) {
+    if (!lib || !iso_utc || !out || cap <= 0)
+        return make_status(Status::error(Error::invalid_argument, "bad timestamp request"));
+    copy_str(out, static_cast<size_t>(cap),
+             lib->lib.locale_service().timestamp(iso_utc, jocasta::local_utc_offset_minutes()));
+    return ok_status();
+}
+
+jn_status jn_format_number(jn_lib* lib, int64_t value, char* out, int cap) {
+    if (!lib || !out || cap <= 0)
+        return make_status(Status::error(Error::invalid_argument, "bad number request"));
+    copy_str(out, static_cast<size_t>(cap), lib->lib.locale_service().number(value));
+    return ok_status();
+}
+
+jn_status jn_format_decimal(jn_lib* lib, const char* preset, char* out, int cap) {
+    if (!lib || !preset || !out || cap <= 0)
+        return make_status(Status::error(Error::invalid_argument, "bad decimal request"));
+    copy_str(out, static_cast<size_t>(cap),
+             jocasta::localize_decimal(preset, lib->lib.locale_config().locale));
+    return ok_status();
+}
+
+jn_status jn_format_currency(jn_lib* lib, double amount, const char* unit, char* out, int cap) {    if (!lib || !out || cap <= 0)
+        return make_status(Status::error(Error::invalid_argument, "bad currency request"));
+    copy_str(out, static_cast<size_t>(cap),
+             lib->lib.locale_service().currency(amount, unit ? unit : ""));
+    return ok_status();
 }
 
 jn_status jn_list_audit(jn_lib* lib, jn_audit_entry* out, int cap, int* count) {

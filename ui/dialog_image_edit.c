@@ -51,11 +51,11 @@ void dialog_open_image_edit(app *a, jn_id id) {
     jn_doc doc;
     if (jn_get_doc(a->lib, id, &doc).code != JN_OK) return;
     if (strncmp(doc.mime, "image/", 6) != 0) {
-        app_notify(a, "Only images can be edited", CUI_TONE_WARNING);
+        app_notify(a, T("Only images can be edited"), CUI_TONE_WARNING);
         return;
     }
     if (jn_doc_path(a->lib, id, a->edit_image_path, sizeof a->edit_image_path).code != JN_OK) {
-        app_notify(a, "The stored image is missing", CUI_TONE_DANGER);
+        app_notify(a, T("The stored image is missing"), CUI_TONE_DANGER);
         return;
     }
     edit_release_texture(a);
@@ -77,6 +77,8 @@ void dialog_open_image_edit(app *a, jn_id id) {
     a->edit_image_warp = false;
     a->edit_image_corner = -1;
     a->edit_image_auto = true;
+    a->edit_image_preview_gen = 0;
+    a->edit_image_async_gen = 0;
     a->dlg_edit_image = true;
 }
 
@@ -97,14 +99,29 @@ static bool edit_ensure_src(cui_ctx *ui, app *a) {
         if (a->edit_image_warp) edit_quad_apply(&page.ops, a->edit_image_quad);
     }
     jn_bitmap bitmap = {0};
-    jn_status st = jn_scan_preview(a->lib, &page, 1400, &bitmap);
-    edit_release_src(a);
-    a->edit_image_src_dirty = false;
-    if (st.code != JN_OK) {
-        a->edit_image_failed = true;
-        app_status(a, st.msg);
+    if (a->edit_image_src_dirty) {
+        // The page or the frame changed: the in-flight result (if any) is for
+        // the old frame. Starting a new request supersedes it by key.
+        a->edit_image_async_gen = 0;
+        if (jn_edit_preview(a->lib, &page, 1400, &a->edit_image_async_gen).code != JN_OK) {
+            a->edit_image_failed = true;
+            return false;
+        }
         return false;
     }
+    if (!a->edit_image_async_gen) return false;
+    {
+        jn_status poll = jn_edit_preview_poll(a->lib, a->edit_image_async_gen, &bitmap);
+        if (poll.code == JN_PENDING) return false;   /* keep drawing the last texture */
+        a->edit_image_async_gen = 0;
+        if (poll.code != JN_OK) {
+            a->edit_image_failed = true;
+            app_status(a, poll.msg);
+            return false;
+        }
+    }
+    edit_release_src(a);
+    a->edit_image_src_dirty = false;
     a->edit_image_src_tex = cui_image_create(ui, bitmap.width, bitmap.height, bitmap.pixels);
     a->edit_image_src_w = bitmap.width;
     a->edit_image_src_h = bitmap.height;
@@ -130,14 +147,29 @@ static bool edit_ensure_preview(cui_ctx *ui, app *a) {
     if (a->edit_image_warp) edit_quad_apply(&page.ops, a->edit_image_quad);
     else edit_quad_zero(&page.ops);
     jn_bitmap bitmap = {0};
-    jn_status st = jn_scan_preview(a->lib, &page, side, &bitmap);
-    edit_release_texture(a);
-    a->edit_image_dirty = false;
-    if (st.code != JN_OK) {
-        a->edit_image_failed = true;
-        app_status(a, st.msg);
-        return true;
+    if (a->edit_image_dirty) {
+        // New ops: supersede whatever was in flight. The UI thread returns at
+        // once; the next frame collects the result.
+        a->edit_image_preview_gen = 0;
+        if (jn_edit_preview(a->lib, &page, side, &a->edit_image_preview_gen).code != JN_OK) {
+            a->edit_image_failed = true;
+            return true;
+        }
+        return false;
     }
+    if (!a->edit_image_preview_gen) return false;
+    {
+        jn_status poll = jn_edit_preview_poll(a->lib, a->edit_image_preview_gen, &bitmap);
+        if (poll.code == JN_PENDING) return false;   /* the previous texture keeps showing */
+        a->edit_image_preview_gen = 0;
+        a->edit_image_dirty = false;
+        if (poll.code != JN_OK) {
+            a->edit_image_failed = true;
+            app_status(a, poll.msg);
+            return true;
+        }
+    }
+    edit_release_texture(a);
     a->edit_image_tex = cui_image_create(ui, bitmap.width, bitmap.height, bitmap.pixels);
     a->edit_image_w = bitmap.width;
     a->edit_image_h = bitmap.height;
@@ -251,8 +283,8 @@ void edit_image_dialog_draw(cui_ctx *ui, app *a) {
         if (a->edit_image_src_tex) edit_release_src(a);
         return;
     }
-    if (!cui_dialog_begin(ui, "Edit image", &a->dlg_edit_image,
-                          &(cui_dialog_opts){.description = "Saved as a new image; the original stays as it is.",
+    if (!cui_dialog_begin(ui, T("Edit image"), &a->dlg_edit_image,
+                          &(cui_dialog_opts){.description = T("Saved as a new image; the original stays as it is."),
                                              .width = 940, .resizable = true}))
         return;
     jn_image_ops *ops = &a->edit_image_ops;
@@ -284,7 +316,7 @@ void edit_image_dialog_draw(cui_ctx *ui, app *a) {
                 cui_muted(ui, a->edit_image_warp ? "Preview shows the straightened, cleaned page."
                                                  : "Preview shows the cleaned page.");
             } else if (a->edit_image_failed) {
-                cui_alert(ui, "This image could not be opened", .tone = CUI_TONE_DANGER, .dismissible = false);
+                cui_alert(ui, T("This image could not be opened"), .tone = CUI_TONE_DANGER, .dismissible = false);
             } else {
                 cui_muted(ui, "Preparing preview…");
             }
@@ -296,10 +328,14 @@ void edit_image_dialog_draw(cui_ctx *ui, app *a) {
                     edit_rotate(a, 270);
                 if (cui_button(ui, "Right###edit-rot-r", .icon = CUI_ICON_REFRESH_CW, .size = CUI_SIZE_SM))
                     edit_rotate(a, 90);
-                if (cui_button(ui, "180###edit-rot-180", .size = CUI_SIZE_SM)) edit_rotate(a, 180);
+                char deg180[8];
+                i18n_number(180, deg180, sizeof deg180);
+                char label180[32];
+                snprintf(label180, sizeof label180, "%s###edit-rot-180", deg180);
+                if (cui_button(ui, label180, .size = CUI_SIZE_SM)) edit_rotate(a, 180);
             }
             bool auto_mode = a->edit_image_auto;
-            if (cui_switch(ui, "Auto", &auto_mode)) {
+            if (cui_switch(ui, T("Auto"), &auto_mode)) {
                 a->edit_image_auto = auto_mode;
                 if (auto_mode) {
                     ops->strength = 0.6f;
@@ -311,7 +347,7 @@ void edit_image_dialog_draw(cui_ctx *ui, app *a) {
                 a->edit_image_dirty = true;
             }
             bool shadow = ops->clear_shadow != 0;
-            if (cui_switch(ui, "Clear shadows", &shadow)) {
+            if (cui_switch(ui, T("Clear shadows"), &shadow)) {
                 ops->clear_shadow = shadow;
                 a->edit_image_dirty = true;
             }
@@ -319,20 +355,20 @@ void edit_image_dialog_draw(cui_ctx *ui, app *a) {
                 // The core reads 0 as "use the default", so the slider stops
                 // just short of it; the switch turns the effect off.
                 float v = ops->strength;
-                if (cui_slider(ui, "Shadow amount", &v, 0.05f, 1.0f, .step = 0.05f, .show_value = true, .format = "%.2f") &&
+                if (cui_slider(ui, T("Shadow amount"), &v, 0.05f, 1.0f, .step = 0.05f, .show_value = true, .format = "%.2f") &&
                     v != ops->strength) {
                     ops->strength = v;
                     a->edit_image_dirty = true;
                 }
             }
             bool enhance = ops->enhance != 0;
-            if (cui_switch(ui, "Enhance contrast", &enhance)) {
+            if (cui_switch(ui, T("Enhance contrast"), &enhance)) {
                 ops->enhance = enhance;
                 a->edit_image_dirty = true;
             }
             if (ops->enhance && !a->edit_image_auto) {
                 float v = ops->enhance_strength;
-                if (cui_slider(ui, "Enhance amount", &v, 0.05f, 1.0f, .step = 0.05f, .show_value = true, .format = "%.2f") &&
+                if (cui_slider(ui, T("Enhance amount"), &v, 0.05f, 1.0f, .step = 0.05f, .show_value = true, .format = "%.2f") &&
                     v != ops->enhance_strength) {
                     ops->enhance_strength = v;
                     a->edit_image_dirty = true;
@@ -341,7 +377,7 @@ void edit_image_dialog_draw(cui_ctx *ui, app *a) {
             if (!a->edit_image_auto) {
                 // Slider units are -100..100 so the label reads like a camera's.
                 float v = ops->brightness * 100.0f;
-                if (cui_slider(ui, "Brightness", &v, -100.0f, 100.0f, .step = 1.0f, .show_value = true) &&
+                if (cui_slider(ui, T("Brightness"), &v, -100.0f, 100.0f, .step = 1.0f, .show_value = true) &&
                     v != ops->brightness * 100.0f) {
                     ops->brightness = v / 100.0f;
                     a->edit_image_dirty = true;
@@ -350,7 +386,7 @@ void edit_image_dialog_draw(cui_ctx *ui, app *a) {
                 cui_muted(ui, "Auto picks the shadow, contrast and brightness amounts.");
             }
             bool autocrop = ops->autocrop != 0;
-            if (cui_switch(ui, "Auto-crop the border", &autocrop)) {
+            if (cui_switch(ui, T("Auto-crop the border"), &autocrop)) {
                 ops->autocrop = autocrop;
                 a->edit_image_dirty = true;
             }
@@ -419,4 +455,7 @@ void edit_image_dialog_draw(cui_ctx *ui, app *a) {
     // The widgets above are what change the ops, so the preview is rebuilt
     // after them and the next frame shows it.
     if (edit_ensure_preview(ui, a)) cui_request_redraw(ui);
+    // A request in flight finishes on a worker; keep the frames coming so the
+    // poll above runs and the result appears without another user action.
+    if (a->edit_image_preview_gen || a->edit_image_async_gen) cui_request_redraw(ui);
 }

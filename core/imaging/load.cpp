@@ -6,9 +6,13 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstring>
+#include <fstream>
 #include <mutex>
 #include <string>
 #include <vector>
+
+#include "imaging/process.h"
 
 #define STB_IMAGE_STATIC
 #define STB_IMAGE_IMPLEMENTATION
@@ -194,6 +198,96 @@ Result<Bitmap> decode_with_mupdf(const std::filesystem::path& path, int max_mega
 
 }  // namespace
 
+int read_exif_orientation(const std::filesystem::path& path) {
+    // Only JPEG carries the orientation tag in practice; a tiny in-tree reader
+    // avoids a metadata dependency. Returns 1 (upright) when absent or broken.
+    std::ifstream in(path, std::ios::binary);
+    if (!in) return 1;
+    unsigned char soi[2] = {0, 0};
+    if (!in.read(reinterpret_cast<char*>(soi), 2) || soi[0] != 0xFF || soi[1] != 0xD8) return 1;
+    for (int guard = 0; guard < 64; guard++) {
+        unsigned char marker[2] = {0, 0};
+        if (!in.read(reinterpret_cast<char*>(marker), 2)) return 1;
+        if (marker[0] != 0xFF) return 1;
+        if (marker[1] == 0xD9 || marker[1] == 0xDA) return 1;   // end of image / start of scan
+        unsigned char length_bytes[2] = {0, 0};
+        if (!in.read(reinterpret_cast<char*>(length_bytes), 2)) return 1;
+        const int length = (length_bytes[0] << 8) | length_bytes[1];
+        if (length < 2) return 1;
+        if (marker[1] != 0xE1) {
+            in.seekg(length - 2, std::ios::cur);
+            continue;
+        }
+        std::vector<unsigned char> payload(static_cast<size_t>(length - 2));
+        if (!in.read(reinterpret_cast<char*>(payload.data()), static_cast<std::streamsize>(payload.size())))
+            return 1;
+        // "Exif\0\0" then a TIFF header whose IFD0 holds tag 0x0112.
+        if (payload.size() < 14 || std::memcmp(payload.data(), "Exif\0\0", 6) != 0) continue;
+        const unsigned char* tiff = payload.data() + 6;
+        const bool little = tiff[0] == 'I' && tiff[1] == 'I';
+        auto u16 = [little](const unsigned char* p) {
+            return little ? (p[0] | (p[1] << 8)) : ((p[0] << 8) | p[1]);
+        };
+        auto u32 = [little](const unsigned char* p) {
+            return little ? (p[0] | (p[1] << 8) | (p[2] << 16) | (p[3] << 24))
+                          : ((p[0] << 24) | (p[1] << 16) | (p[2] << 8) | p[3]);
+        };
+        const size_t tiff_size = payload.size() - 6;
+        if (tiff_size < 8) continue;
+        const size_t ifd = u32(tiff + 4);
+        if (ifd + 2 > tiff_size) continue;
+        const int entries = u16(tiff + ifd);
+        for (int i = 0; i < entries; i++) {
+            const size_t entry = ifd + 2 + static_cast<size_t>(i) * 12;
+            if (entry + 12 > tiff_size) break;
+            if (u16(tiff + entry) != 0x0112) continue;
+            const int value = u16(tiff + entry + 8);
+            return (value >= 1 && value <= 8) ? value : 1;
+        }
+    }
+    return 1;
+}
+
+Status apply_orientation(Bitmap& bitmap, int orientation) {
+    switch (orientation) {
+        case 1: return {};
+        case 2:  // mirror horizontal
+            for (int y = 0; y < bitmap.height; y++)
+                for (int x = 0; x < bitmap.width / 2; x++) {
+                    uint8_t* a = &bitmap.pixels[static_cast<size_t>(y * bitmap.width + x) * 4];
+                    uint8_t* b = &bitmap.pixels[static_cast<size_t>(y * bitmap.width + bitmap.width - 1 - x) * 4];
+                    for (int c = 0; c < 4; c++) std::swap(a[c], b[c]);
+                }
+            return {};
+        case 3: return rotate_image(bitmap, 180);
+        case 4:  // mirror vertical
+            for (int y = 0; y < bitmap.height / 2; y++)
+                for (int x = 0; x < bitmap.width; x++) {
+                    uint8_t* a = &bitmap.pixels[static_cast<size_t>(y * bitmap.width + x) * 4];
+                    uint8_t* b =
+                        &bitmap.pixels[static_cast<size_t>((bitmap.height - 1 - y) * bitmap.width + x) * 4];
+                    for (int c = 0; c < 4; c++) std::swap(a[c], b[c]);
+                }
+            return {};
+        case 5:  // transpose
+        case 6:  // rotate 90 clockwise: EXIF 6
+        case 7:  // transverse
+        case 8:  // rotate 270 clockwise
+            if (auto st = rotate_image(bitmap, orientation == 6 ? 90 : orientation == 8 ? 270 : 90); !st) return st;
+            if (orientation == 5 || orientation == 7) {
+                for (int y = 0; y < bitmap.height; y++)
+                    for (int x = 0; x < bitmap.width / 2; x++) {
+                        uint8_t* a = &bitmap.pixels[static_cast<size_t>(y * bitmap.width + x) * 4];
+                        uint8_t* b =
+                            &bitmap.pixels[static_cast<size_t>(y * bitmap.width + bitmap.width - 1 - x) * 4];
+                        for (int c = 0; c < 4; c++) std::swap(a[c], b[c]);
+                    }
+            }
+            return {};
+        default: return {};
+    }
+}
+
 Result<Bitmap> load_image_rgba(const std::filesystem::path& path, int max_megapixels) {
     int w = 0, h = 0, channels = 0;
     // stb takes a narrow path; the wizard deals in the same encoding.
@@ -213,6 +307,8 @@ Result<Bitmap> load_image_rgba(const std::filesystem::path& path, int max_megapi
             out.pixels.assign(data,
                               data + static_cast<size_t>(w) * static_cast<size_t>(h) * 4);
             stbi_image_free(data);
+            // stb ignores EXIF; a portrait phone photo would open sideways.
+            if (auto st = apply_orientation(out, read_exif_orientation(path)); !st) return st;
             return out;
         }
     }

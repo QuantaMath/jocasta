@@ -15,6 +15,7 @@
 
 #include "ingest/mime_sniff.h"
 #include "ingest/text_extract.h"
+#include "jobs/parallel.h"
 #include "imaging/load.h"
 #include "print/cups.h"
 #include "rules/rule_engine.h"
@@ -105,10 +106,14 @@ void Library::load_config() {
     config.cache_mb = std::clamp(json_int(json, "cache_mb", 256), 32, 4096);
     config.trash_retention_days = std::clamp(json_int(json, "trash_retention_days", 30), 0, 3650);
     config.max_file_mb = std::clamp(json_int(json, "max_file_mb", 2048), 1, 65536);
+    config.edit_memory_mb = std::clamp(json_int(json, "edit_memory_mb", 1536), 128, 65536);
     config.workers = std::clamp(json_int(json, "workers", 0), 0, 32);
     config.files_dir = json_string(json, "files_dir", "");
+    config.locale = parse_locale(json_string(json, "locale", "en"));
+    config.calendar = parse_calendar(json_string(json, "calendar", "gregorian"));
     std::lock_guard lock(config_mu_);
     config_ = std::move(config);
+    locale_.set_config({config_.locale, config_.calendar});
 }
 
 Status Library::save_config(const LibraryConfig& config) {
@@ -125,10 +130,15 @@ Status Library::save_config(const LibraryConfig& config) {
         << "  \"cache_mb\": " << config.cache_mb << ",\n"
         << "  \"trash_retention_days\": " << config.trash_retention_days << ",\n"
         << "  \"max_file_mb\": " << config.max_file_mb << ",\n"
+        << "  \"edit_memory_mb\": " << config.edit_memory_mb << ",\n"
         << "  \"workers\": " << config.workers << ",\n"
+        << "  \"locale\": \"" << locale_tag(config.locale) << "\",\n"
+        << "  \"calendar\": \"" << calendar_tag(config.calendar) << "\",\n"
         << "  \"files_dir\": \"" << json_escape(config.files_dir) << "\"\n"
         << "}\n";
+    locale_.set_config({config.locale, config.calendar});
     cache_.set_budget(static_cast<size_t>(config.cache_mb) * 1024 * 1024);
+    memory_governor().set_budget(static_cast<size_t>(config.edit_memory_mb) * 1024 * 1024);
     return out ? Status{} : Status::error(Error::io, "could not write config.json");
 }
 
@@ -138,6 +148,20 @@ LibraryConfig Library::config_snapshot() const {
 }
 
 LibraryConfig Library::config() const { return config_snapshot(); }
+
+LocaleConfig Library::locale_config() const { return locale_.config(); }
+
+Status Library::set_locale(Locale locale) {
+    LibraryConfig cfg = config_snapshot();
+    cfg.locale = locale;
+    return save_config(cfg);
+}
+
+Status Library::set_calendar(Calendar calendar) {
+    LibraryConfig cfg = config_snapshot();
+    cfg.calendar = calendar;
+    return save_config(cfg);
+}
 
 const fs::path& Library::files_root() const {
     static const fs::path none;
@@ -167,6 +191,7 @@ Status Library::open(const fs::path& root, LibraryConfig config) {
     store_ = std::make_unique<BlobStore>(root_, files_root);
     if (auto st = store_->ensure_layout(); !st) return st;
     store_->clear_tmp();
+    derived_ = std::make_unique<RecipeStore>(root_ / "derived");
 
     // Explicit values passed by the caller override the file.
     if (config.workers != 0) config_.workers = config.workers;
@@ -179,6 +204,8 @@ Status Library::open(const fs::path& root, LibraryConfig config) {
     }
     config_.workers = workers;
     jobs_ = std::make_unique<JobQueue>(workers);
+    set_thread_budget(workers);
+    memory_governor().set_budget(static_cast<size_t>(config_.edit_memory_mb) * 1024 * 1024);
     search_ = std::make_unique<SearchService>(*repo_);
     cache_.set_budget(static_cast<size_t>(config_.cache_mb) * 1024 * 1024);
     repo_->requeue_running_jobs();
@@ -504,7 +531,22 @@ Result<std::vector<AuditEntry>> Library::audit(int limit) {
 
 Status Library::update_document(int64_t id, const DocPatch& patch) {
     if (!repo_) return Status::error(Error::conflict, "library is not open");
-    if (auto st = repo_->update_document(id, patch); !st) return st;
+    // Category changes go through the shared assignment operation, even when
+    // a caller reaches them through the general metadata patch.
+    bool wants_category = patch.category_id.has_value() || patch.clear_category;
+    std::optional<int64_t> category = patch.clear_category ? std::nullopt : patch.category_id;
+    DocPatch rest = patch;
+    rest.category_id.reset();
+    rest.clear_category = false;
+    /* Validate the category before committing metadata so a rejected category
+     * does not leave a half-applied edit behind. */
+    if (wants_category) {
+        if (auto st = validate_category(category); !st) return st;
+    }
+    if (auto st = repo_->update_document(id, rest); !st) return st;
+    if (wants_category) {
+        if (auto st = assign_category(id, category); !st) return st;
+    }
     repo_->audit("edit", id, patch.title.value_or(""));
     return {};
 }
@@ -517,9 +559,28 @@ Status Library::set_tags(int64_t id, const std::vector<std::string>& tags) {
 }
 
 Status Library::set_category(int64_t id, std::optional<int64_t> category_id) {
+    return assign_category(id, category_id);
+}
+
+Status Library::validate_category(std::optional<int64_t> category_id) {
+    if (!category_id) return {};
+    auto categories = repo_->categories();
+    if (!categories) return categories.status();
+    for (const Category& category : *categories)
+        if (category.id == *category_id) return {};
+    return Status::error(Error::not_found, "category not found");
+}
+
+Status Library::assign_category(int64_t id, std::optional<int64_t> category_id) {
     if (!repo_) return Status::error(Error::conflict, "library is not open");
+    auto doc = repo_->get_document(id);
+    if (!doc) return doc.status();
+    if (auto st = validate_category(category_id); !st) return st;
+    // Assigning the current category is a successful no-op, not a second
+    // audit entry or modified_at bump.
+    if (doc->category_id == category_id) return {};
     if (auto st = repo_->set_category(id, category_id); !st) return st;
-    repo_->audit("category", id, {});
+    repo_->audit("category", id, category_id ? std::to_string(*category_id) : "");
     return {};
 }
 
@@ -562,6 +623,8 @@ Status Library::purge_document(int64_t id) {
     fs::remove(trash, ec);
     fs::remove(store_->absolute(doc->rel_path), ec);
     fs::remove(store_->thumbnail_path(doc->sha256), ec);
+    if (derived_) derived_->remove_document(id);
+    pyramid_.erase(static_cast<uint64_t>(id));
     repo_->audit("purge", 0, doc->title);
     return {};
 }
@@ -788,7 +851,10 @@ std::shared_ptr<ViewHandle> Library::open_view(int64_t document_id) {
     auto view = std::make_shared<ViewHandle>();
     view->document_id = document_id;
     view->mime = doc->mime;
-    view->path = store_->absolute(doc->rel_path);
+    // The current version: the derived render when one exists, else the
+    // original. Every surface goes through current_path so they cannot drift.
+    view->path = current_path(document_id);
+    if (view->path.empty()) view->path = store_->absolute(doc->rel_path);
     const RenderLimits limits = config_snapshot().limits;
     jobs_->post("viewopen:" + std::to_string(document_id), [this, view, limits](std::stop_token stop) {
         if (stop.stop_requested() || view->closed) return;
@@ -1057,9 +1123,12 @@ uint64_t Library::free_disk_bytes() { return store_ ? store_->free_disk_bytes() 
 namespace {
 
 // Resolves the stored originals for a print job. A document that disappeared
-// since the click is reported once and skipped.
+// since the click is reported once and skipped. `current` maps a document id to
+// its current version (the edit render when one exists), so print and export
+// show what the library shows.
 ComposeInput build_compose_input(IDocumentRepo& repo, BlobStore& store, const std::vector<int64_t>& documents,
-                                 const PrintOptions& options) {
+                                 const PrintOptions& options,
+                                 const std::function<std::filesystem::path(int64_t)>& current = {}) {
     ComposeInput input;
     input.options = options;
     for (int64_t id : documents) {
@@ -1069,7 +1138,8 @@ ComposeInput build_compose_input(IDocumentRepo& repo, BlobStore& store, const st
         PrintSource source;
         source.document_index = static_cast<int>(id);
         source.title = doc->title;
-        source.path = store.absolute(doc->rel_path);
+        source.path = current ? current(id) : std::filesystem::path{};
+        if (source.path.empty()) source.path = store.absolute(doc->rel_path);
         input.sources.push_back(std::move(source));
     }
     // {title} and the CUPS job name fall back to the first document.
@@ -1091,7 +1161,8 @@ uint64_t Library::print_preview(const std::vector<int64_t>& documents, const Pri
     std::string key = "print-preview:" + std::to_string(gen);
     jobs_->post(key, [this, documents, options, sheet, dpi, gen](std::stop_token stop) {
         if (stop.stop_requested()) return;
-        ComposeInput input = build_compose_input(*repo_, *store_, documents, options);
+        ComposeInput input = build_compose_input(*repo_, *store_, documents, options,
+                                            [this](int64_t id) { return current_path(id); });
         auto pages = collect_pages(input);
         if (!pages) {
             events_.push(make_event(EventType::job_error, 0, gen, 0, 0, 1, pages.status().message));
@@ -1125,7 +1196,8 @@ uint64_t Library::print_start(const std::vector<int64_t>& documents, const Print
     uint64_t gen = next_generation_.fetch_add(1);
     if (!open_ || !jobs_ || !repo_ || !store_ || documents.empty()) return 0;
     jobs_->post("print:" + std::to_string(gen), [this, documents, options, gen](std::stop_token stop) {
-        ComposeInput input = build_compose_input(*repo_, *store_, documents, options);
+        ComposeInput input = build_compose_input(*repo_, *store_, documents, options,
+                                            [this](int64_t id) { return current_path(id); });
         auto pages = collect_pages(input);
         if (!pages) {
             events_.push(make_event(EventType::print_done, 0, gen, 0, 0, 1, pages.status().message));
@@ -1159,7 +1231,8 @@ Status Library::print_export(const std::vector<int64_t>& documents, const PrintO
                              const fs::path& path) {
     if (!open_ || !repo_ || !store_) return Status::error(Error::conflict, "library is not open");
     if (documents.empty()) return Status::error(Error::invalid_argument, "nothing to print");
-    ComposeInput input = build_compose_input(*repo_, *store_, documents, options);
+    ComposeInput input = build_compose_input(*repo_, *store_, documents, options,
+                                            [this](int64_t id) { return current_path(id); });
     auto pages = collect_pages(input);
     if (!pages) return pages.status();
     return write_pdf(input, *pages, path);
@@ -1315,7 +1388,7 @@ uint64_t Library::scan_to_pdf(ScanRequest request) {
                         add_warning("title update failed: " + st.message);
                 }
                 if (request.category_id) {
-                    if (auto st = repo_->set_category(outcome.document_id, request.category_id); !st)
+                    if (auto st = assign_category(outcome.document_id, request.category_id); !st)
                         add_warning("category update failed: " + st.message);
                 }
                 if (!request.tags.empty()) {
@@ -1398,7 +1471,7 @@ uint64_t Library::save_image_edit(int64_t document_id, const ImageOps& ops) {
             DocPatch patch;
             patch.title = title;
             repo_->update_document(outcome.document_id, patch);
-            if (category) repo_->set_category(outcome.document_id, category);
+            if (category) assign_category(outcome.document_id, category);
             if (!tags.empty()) repo_->set_tags(outcome.document_id, tags);
             queue_followups(outcome.document_id, outcome.mime);
             repo_->checkpoint();

@@ -5,6 +5,7 @@
 #include <atomic>
 #include <cstdint>
 #include <filesystem>
+#include <functional>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -16,7 +17,10 @@
 #include "app/events.h"
 #include "common.h"
 #include "db/repo.h"
+#include "edit/recipe_store.h"
+#include "i18n/locale.h"
 #include "imaging/process.h"
+#include "imaging/pyramid.h"
 #include "ingest/ingest.h"
 #include "jobs/job_queue.h"
 #include "pdf/build_pdf.h"
@@ -38,6 +42,9 @@ struct LibraryConfig {
     int trash_retention_days = 30;
     int max_file_mb = 2048;
     int workers = 0;                          // 0 = cores - 1, at least 2
+    int edit_memory_mb = 1536;                // cap for in-flight edit and batch renders
+    Locale locale = Locale::english;
+    Calendar calendar = Calendar::gregorian;
     RenderLimits limits;
 };
 
@@ -100,6 +107,12 @@ public:
     // Same as config(), named for workers that must not touch config_ directly.
     LibraryConfig config_snapshot() const;
     Status save_config(const LibraryConfig& config);
+    // Locale is persisted with the library so every client of the same library
+    // follows the same presentation setting.
+    LocaleConfig locale_config() const;
+    const LocaleService& locale_service() const { return locale_; }
+    Status set_locale(Locale locale);
+    Status set_calendar(Calendar calendar);
 
     EventSink& events() { return events_; }
     int pending_jobs() const { return jobs_ ? jobs_->pending() : 0; }
@@ -124,6 +137,11 @@ public:
     // Mutations.
     Status update_document(int64_t id, const DocPatch& patch);
     Status set_tags(int64_t id, const std::vector<std::string>& tags);
+    // The single category-assignment operation. Validates the document and
+    // category, is idempotent, and records the change once. Every UI surface
+    // (dialog, context menu, keyboard action, drag) calls this through the
+    // facade; no caller writes the category itself.
+    Status assign_category(int64_t id, std::optional<int64_t> category_id);
     Status set_category(int64_t id, std::optional<int64_t> category_id);
     Status trash_document(int64_t id);
     Status restore_document(int64_t id);
@@ -217,7 +235,38 @@ public:
     // edited pixels duplicate an existing document).
     uint64_t save_image_edit(int64_t document_id, const ImageOps& ops);
 
+    // Replace-in-place edit. The original stays untouched; the render lands in
+    // derived/<id>/<revision>.png and every surface reads the current version.
+    // One edit_done event reports the result (code 0 ok, 1 failed with the
+    // recipe kept, 2 cancelled, 3 no-op).
+    uint64_t apply_edit(int64_t document_id, EditRecipe recipe);
+    uint64_t revert_edit(int64_t document_id);
+    // Current recipe JSON (empty when the original is current) and revision.
+    Result<std::string> edit_recipe(int64_t document_id, int64_t* revision = nullptr);
+    // Path of the current version: the derived render when present, else the
+    // stored original. Empty when the document has no readable file.
+    std::filesystem::path current_path(int64_t document_id);
+    // Writes the untouched original to `out_path`. Used by Export original.
+    Status export_original(int64_t document_id, const std::filesystem::path& out_path);
+    // Drops every cached render, thumbnail and open view for one document.
+    void invalidate_document(int64_t document_id);
+
+    // Asynchronous preview. The UI starts a request, keeps drawing, and polls
+    // for the result; the UI thread never decodes or filters. Only the newest
+    // request for a source is kept, so a slider drag cannot queue a backlog.
+    // `request_preview` returns the generation to poll, or 0 on bad input.
+    uint64_t request_preview(std::string source_key, const std::filesystem::path& path, const ImageOps& ops,
+                             int max_side);
+    // JN-style poll: 0 when `generation` is the newest result, 1 while pending
+    // or superseded, 2 when the request failed. `out` is filled on success and
+    // stays valid until the next poll.
+    int poll_preview(uint64_t generation, std::shared_ptr<const Bitmap>* out);
+    // Decoded source at a pyramid level, loading and caching it on first use.
+    // Used by detection so a page is decoded once per session.
+    Result<std::shared_ptr<const Bitmap>> pyramid_source(const std::filesystem::path& path, int target_long_side);
+
 private:
+    Status validate_category(std::optional<int64_t> category_id);
     void load_config();
     void queue_followups(int64_t document_id, std::string_view mime);
     void apply_text_rules(int64_t document_id, std::string_view body);
@@ -231,8 +280,11 @@ private:
     std::unique_ptr<BlobStore> store_;
     std::unique_ptr<JobQueue> jobs_;
     std::unique_ptr<SearchService> search_;
+    std::unique_ptr<RecipeStore> derived_;
+    ImagePyramid pyramid_;
     PageCache cache_;
     EventSink events_;
+    LocaleService locale_;
     std::atomic<uint64_t> next_generation_{1};
 
     mutable std::mutex state_mu_;
@@ -243,6 +295,11 @@ private:
     std::shared_ptr<RulePreview> rules_preview_;
     std::shared_ptr<const Bitmap> print_preview_;
     uint64_t print_preview_gen_ = 0;
+    // Newest preview request and its result, guarded by state_mu_.
+    uint64_t preview_generation_ = 0;
+    uint64_t preview_done_generation_ = 0;
+    std::shared_ptr<const Bitmap> preview_result_;
+    std::string preview_error_;
     std::string last_error_;
     std::atomic<bool> integrity_running_{false};
     std::atomic<bool> rules_running_{false};

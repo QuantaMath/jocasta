@@ -35,6 +35,12 @@ struct Document {
     std::string notes;
     std::string extra_json;
     std::vector<std::string> tags;
+    // Replace-in-place edit. Revision 0 means the original is current; the
+    // derived render then lives under derived/<id>/<revision>.
+    int64_t edit_revision = 0;
+    std::string edit_recipe;
+    std::string edit_sha256;
+    std::string edit_mime;
 };
 
 struct DocText {
@@ -63,6 +69,9 @@ struct Category {
 struct Tag {
     int64_t id = 0;
     std::string name;
+    std::string normalized_name;
+    std::string created_at;
+    std::string updated_at;
     int color = 0;
     int document_count = 0;
 };
@@ -181,6 +190,9 @@ public:
     virtual Status set_page_count(int64_t id, int pages) = 0;
     virtual Status set_dimensions(int64_t id, int width, int height) = 0;
     virtual Status set_extra_json(int64_t id, std::string_view json) = 0;
+    virtual Status set_edit(int64_t id, int64_t revision, std::string_view recipe, std::string_view sha256,
+                            std::string_view mime) = 0;
+    virtual Status clear_edit(int64_t id) = 0;
     virtual Status set_status(int64_t id, std::string_view status) = 0;
     virtual Status delete_document(int64_t id) = 0;
     virtual Status increment_duplicates_avoided() = 0;
