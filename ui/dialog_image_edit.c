@@ -267,22 +267,19 @@ static void edit_history_apply(app *a) {
     a->edit_image_src_dirty = true;
 }
 
+// Reset means the untouched image: every tool goes neutral, so the preview is
+// the stored original. Nothing is written until Apply.
 static void edit_reset(app *a) {
     memset(&a->edit_image_ops, 0, sizeof a->edit_image_ops);
-    a->edit_image_ops.strength = 0.6f;
-    a->edit_image_ops.enhance_strength = 0.6f;
-    a->edit_image_ops.gamma = 1.0f;
-    a->edit_image_ops.clear_shadow = true;
-    a->edit_image_ops.enhance = true;
+    a->edit_image_ops.gamma = 1.0f;   /* neutral; 0 would clamp the slider */
     a->edit_image_rect = (cui_rect){0};
     a->edit_image_crop_aspect = 0.0f;
     a->edit_image_preset = 0;
     edit_quad_full(a->edit_image_quad);
     a->edit_image_warp = false;
-    a->edit_image_auto = true;
+    a->edit_image_auto = false;
     a->edit_image_show_before = false;
     a->edit_image_dirty = true;
-    // Reset drops the rotation, so the untouched page has to be decoded again.
     a->edit_image_src_dirty = true;
     edit_history_push(a);
 }
