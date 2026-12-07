@@ -659,7 +659,7 @@ void edit_panel_draw(cui_ctx *ui, app *a, doc_tab *t) {
             // The core reads 0 as "use the default", so the slider stops
             // just short of it; the switch turns the effect off.
             float v = ops->strength;
-            if (cui_slider(ui, T("Shadow amount"), &v, 0.05f, 1.0f, .step = 0.05f, .show_value = true, .format = "%.2f") &&
+            if (cui_slider(ui, T("Shadow strength"), &v, 0.05f, 1.0f, .step = 0.05f, .show_value = true, .format = "%.2f") &&
                 v != ops->strength) {
                 ops->strength = v;
                 a->edit_image_dirty = true;
@@ -740,11 +740,16 @@ void edit_panel_draw(cui_ctx *ui, app *a, doc_tab *t) {
             }
         }
         {
-            const char *modes[5] = {T("Colour"), T("Enhanced"), T("Grey"), T("Black & white"),
-                                    T("Ink saver")};
-            int mode = ops->output_mode;
-            if (cui_select(ui, "Output###edit-mode", modes, 5, &mode, .label = T("Output"))) {
-                ops->output_mode = mode;
+            /* The same five filters CamScanner offers, in the same order. */
+            const char *modes[7] = {T("Original"), T("Magic Color"), T("Black & white"),
+                                    T("Grayscale"), T("Lighten"), T("Enhanced"), T("Ink saver")};
+            const int values[7] = {JN_MODE_COLOR, JN_MODE_MAGIC_COLOR, JN_MODE_BW, JN_MODE_GRAY,
+                                   JN_MODE_LIGHTEN, JN_MODE_ENHANCED, JN_MODE_INK_SAVER};
+            int picked = 0;
+            for (int i = 0; i < 7; i++)
+                if (values[i] == ops->output_mode) picked = i;
+            if (cui_select(ui, "Filter###edit-mode", modes, 7, &picked, .label = T("Filter"))) {
+                ops->output_mode = values[picked];
                 a->edit_image_dirty = true;
             }
         }

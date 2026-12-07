@@ -407,6 +407,48 @@ void apply_output_mode(Bitmap& bitmap, OutputMode mode) {
         case OutputMode::ink_saver:
             ink_saver(bitmap);
             return;
+        case OutputMode::magic_color: {
+            // Scanned-page look: lift saturation around the page grey, pull the
+            // ends of the tone curve apart, then push paper toward white. Ink
+            // stays dark because the S-curve is anchored at both ends.
+            uint8_t curve[256];
+            for (int i = 0; i < 256; i++) {
+                const float x = i / 255.0f;
+                float v = (x + (x * x * (3.0f - 2.0f * x) - x) * 0.35f) * 255.0f;
+                if (v > 205.0f) v = 255.0f - (255.0f - v) * 0.62f;
+                curve[i] = static_cast<uint8_t>(clamp_byte(static_cast<int>(v + 0.5f)));
+            }
+            parallel_rows(h, [&](int begin, int end) {
+                for (int y = begin; y < end; y++) {
+                    for (int x = 0; x < w; x++) {
+                        uint8_t* p = &bitmap.pixels[(static_cast<size_t>(y) * w + x) * 4];
+                        const int grey = luma_of(p);
+                        for (int c = 0; c < 3; c++) {
+                            const float saturated = grey + (p[c] - grey) * 1.35f;
+                            p[c] = curve[clamp_byte(static_cast<int>(saturated + 0.5f))];
+                        }
+                    }
+                }
+            });
+            return;
+        }
+        case OutputMode::lighten: {
+            // f(0)=0 and f(255)=255 keep ink and paper in place, and f(v) >= v
+            // in between, so the filter can only ever brighten a page.
+            uint8_t curve[256];
+            constexpr float p = 1.35f;
+            const float norm = std::pow(255.0f, p - 1.0f);
+            for (int i = 0; i < 256; i++) {
+                const float lifted = 255.0f - std::pow(255.0f - static_cast<float>(i), p) / norm;
+                curve[i] = static_cast<uint8_t>(
+                    clamp_byte(static_cast<int>(std::max(lifted, static_cast<float>(i)) + 0.5f)));
+            }
+            parallel_rows(h, [&](int begin, int end) {
+                for (size_t i = static_cast<size_t>(begin) * w * 4; i < static_cast<size_t>(end) * w * 4; i += 4)
+                    for (int c = 0; c < 3; c++) bitmap.pixels[i + c] = curve[bitmap.pixels[i + c]];
+            });
+            return;
+        }
     }
 }
 

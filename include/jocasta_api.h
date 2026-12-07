@@ -358,7 +358,9 @@ typedef enum jn_output_mode {
     JN_MODE_ENHANCED = 1,
     JN_MODE_GRAY = 2,
     JN_MODE_BW = 3,
-    JN_MODE_INK_SAVER = 4
+    JN_MODE_INK_SAVER = 4,
+    JN_MODE_MAGIC_COLOR = 5,  /* saturation, S-curve and paper pull: scanner look */
+    JN_MODE_LIGHTEN = 6       /* lift shadows only; never darkens a pixel */
 } jn_output_mode;
 
 typedef enum jn_page_sizing {

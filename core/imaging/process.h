@@ -67,12 +67,19 @@ struct ImageOps {
     }
 };
 
-// Applies the enabled steps in a fixed order: rotate, flip, quad, region,
-// autocrop, clear_shadow, enhance, white balance, denoise, show-through,
-// brightness, contrast, gamma, sharpen, crop, output mode, redact. Returns an
-// error only when the result would be empty. The optional stop token is checked
-// between stages and inside the wide passes, so a batch cancels within one stage.
-Status process_image(Bitmap& bitmap, const ImageOps& ops, std::stop_token stop = {});
+// Applies the enabled steps in a fixed order: rotate, flip, quad, deskew,
+// region, autocrop, clear_shadow, enhance, white balance, denoise,
+// show-through, brightness, contrast, gamma, sharpen, crop, output mode,
+// redact. Returns an error only when the result would be empty. The optional
+// stop token is checked between stages and inside the wide passes, so a batch
+// cancels within one stage.
+//
+// `cached_bg` is the illumination estimate from an earlier `analyze()` of the
+// same image. It is resolution independent, so passing it keeps a preview and
+// a full render on one gain field and skips the estimate. A `nullptr` or empty
+// map estimates one here.
+Status process_image(Bitmap& bitmap, const ImageOps& ops, std::stop_token stop = {},
+                     const ShadowGainMap* cached_bg = nullptr);
 
 // Named starting points for the editor. Each returns `base` with its cleaning
 // and tone tools replaced; geometry (rotation, corners, crop) is kept.

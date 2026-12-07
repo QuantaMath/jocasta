@@ -66,7 +66,7 @@ int usage() {
                  "       jocasta-cli <library> makepdf --images a.jpg,b.png [--rotate 90] [--autocrop]\n"
                  "                              [--enhance] [--shadow] [--strength F] [--page a4|letter|image]\n"
                  "                              [--split] [--sensitivity F] [--per-page]\n"
-                 "                              [--auto-page] [--mode color|enhanced|gray|bw|ink]\n"
+                 "                              [--auto-page] [--mode color|enhanced|gray|bw|ink|magic|lighten]\n"
                  "                              [--corners FILE] [--apply-to-library] [--report FILE]\n"
                  "                              [--margin MM] [--category ID] [--tags a,b] [--title TEXT]\n"
                  "       --apply-to-library applies the same recipe to library images before the PDF.\n"
@@ -468,8 +468,10 @@ int makepdf_command(Library& lib, int argc, char** argv) {
     else if (mode_name == "gray" || mode_name == "grey") mode = OutputMode::gray;
     else if (mode_name == "bw" || mode_name == "black_white") mode = OutputMode::black_white;
     else if (mode_name == "ink" || mode_name == "ink_saver") mode = OutputMode::ink_saver;
+    else if (mode_name == "magic" || mode_name == "magic_color") mode = OutputMode::magic_color;
+    else if (mode_name == "lighten") mode = OutputMode::lighten;
     else {
-        std::fprintf(stderr, "--mode takes color, enhanced, gray, bw or ink\n");
+        std::fprintf(stderr, "--mode takes color, enhanced, gray, bw, ink, magic or lighten\n");
         return 2;
     }
 

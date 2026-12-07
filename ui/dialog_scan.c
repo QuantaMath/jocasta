@@ -594,14 +594,18 @@ static void process_step(cui_ctx *ui, app *a) {
             }
             float strength = ops->strength;
             // The cached preview keys on this value, so it rebuilds next frame.
-            if (cui_slider(ui, T("Strength"), &strength, 0.0f, 1.0f, .step = 0.05f, .show_value = true))
+            if (cui_slider(ui, T("Shadow strength"), &strength, 0.0f, 1.0f, .step = 0.05f, .show_value = true))
                 ops->strength = strength;
             {
-                const char *modes[5] = {T("Colour"), T("Enhanced"), T("Grey"), T("Black & white"),
-                                        T("Ink saver")};
-                int mode = ops->output_mode;
-                if (cui_select(ui, "scan-mode", modes, 5, &mode, .label = T("Output"))) {
-                    ops->output_mode = mode;
+                const char *modes[7] = {T("Original"), T("Magic Color"), T("Black & white"),
+                                        T("Grayscale"), T("Lighten"), T("Enhanced"), T("Ink saver")};
+                const int values[7] = {JN_MODE_COLOR, JN_MODE_MAGIC_COLOR, JN_MODE_BW, JN_MODE_GRAY,
+                                       JN_MODE_LIGHTEN, JN_MODE_ENHANCED, JN_MODE_INK_SAVER};
+                int picked = 0;
+                for (int i = 0; i < 7; i++)
+                    if (values[i] == ops->output_mode) picked = i;
+                if (cui_select(ui, "scan-mode", modes, 7, &picked, .label = T("Filter"))) {
+                    ops->output_mode = values[picked];
                     scan_release_texture(a);
                 }
             }

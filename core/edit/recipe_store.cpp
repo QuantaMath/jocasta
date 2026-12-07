@@ -292,6 +292,8 @@ const char* output_mode_name(OutputMode mode) {
         case OutputMode::gray: return "gray";
         case OutputMode::black_white: return "bw";
         case OutputMode::ink_saver: return "ink";
+        case OutputMode::magic_color: return "magic";
+        case OutputMode::lighten: return "lighten";
         case OutputMode::color: break;
     }
     return "color";
@@ -302,6 +304,8 @@ OutputMode output_mode_from_name(std::string_view name) {
     if (name == "gray" || name == "grey") return OutputMode::gray;
     if (name == "bw" || name == "black_white") return OutputMode::black_white;
     if (name == "ink" || name == "ink_saver") return OutputMode::ink_saver;
+    if (name == "magic" || name == "magic_color") return OutputMode::magic_color;
+    if (name == "lighten") return OutputMode::lighten;
     return OutputMode::color;
 }
 

@@ -339,6 +339,8 @@ jocasta::OutputMode to_output_mode(int mode) {
         case JN_MODE_GRAY: return jocasta::OutputMode::gray;
         case JN_MODE_BW: return jocasta::OutputMode::black_white;
         case JN_MODE_INK_SAVER: return jocasta::OutputMode::ink_saver;
+        case JN_MODE_MAGIC_COLOR: return jocasta::OutputMode::magic_color;
+        case JN_MODE_LIGHTEN: return jocasta::OutputMode::lighten;
         default: return jocasta::OutputMode::color;
     }
 }

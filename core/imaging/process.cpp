@@ -6,6 +6,7 @@
 #include <cmath>
 #include <vector>
 
+#include "imaging/filters.h"
 #include "imaging/shadow.h"
 #include "jobs/parallel.h"
 
@@ -16,68 +17,6 @@ int clamp_byte(int v) {
     if (v < 0) return 0;
     if (v > 255) return 255;
     return v;
-}
-
-// Histogram percentiles over the luma channel. Ignoring the extreme ends keeps
-// a single black speck or white margin from deciding the whole range.
-void luma_range(const Bitmap& bitmap, float low_pct, float high_pct, int* low, int* high) {
-    const size_t count = static_cast<size_t>(bitmap.width) * static_cast<size_t>(bitmap.height);
-    std::array<uint32_t, 256> hist{};
-    if (count > 200000) {
-        // Per-strip histograms merged at the end: a single 12 MP sweep costs
-        // tens of milliseconds on one core.
-        const int strips = std::clamp(thread_budget(), 1, 16);
-        const size_t rows = static_cast<size_t>(bitmap.height);
-        const size_t strip_rows = (rows + static_cast<size_t>(strips) - 1) / static_cast<size_t>(strips);
-        std::vector<std::array<uint32_t, 256>> partials(static_cast<size_t>(strips));
-        parallel_for(rows, strip_rows, [&](size_t begin, size_t end) {
-            auto& local = partials[begin / strip_rows];
-            for (size_t y = begin; y < end; y++)
-                for (int x = 0; x < bitmap.width; x++) {
-                    const uint8_t* p = &bitmap.pixels[(y * bitmap.width + x) * 4];
-                    local[static_cast<size_t>((p[0] * 77 + p[1] * 150 + p[2] * 29) >> 8)]++;
-                }
-        });
-        for (const auto& local : partials)
-            for (size_t i = 0; i < hist.size(); i++) hist[i] += local[i];
-    } else {
-        for (size_t i = 0; i < count; i++) {
-            const uint8_t* p = &bitmap.pixels[i * 4];
-            hist[static_cast<size_t>((p[0] * 77 + p[1] * 150 + p[2] * 29) >> 8)]++;
-        }
-    }
-    int lo_target = static_cast<int>(count * low_pct);
-    int hi_target = static_cast<int>(count * high_pct);
-    int acc = 0, lo = 0, hi = 255;
-    for (int v = 0; v < 256; v++) {
-        acc += hist[v];
-        if (acc >= lo_target) { lo = v; break; }
-    }
-    acc = 0;
-    for (int v = 255; v >= 0; v--) {
-        acc += hist[v];
-        if (acc >= static_cast<int>(count) - hi_target) { hi = v; break; }
-    }
-    if (hi <= lo) { lo = 0; hi = 255; }
-    *low = lo;
-    *high = hi;
-}
-
-void auto_levels(Bitmap& bitmap, float strength) {
-    int lo = 0, hi = 255;
-    luma_range(bitmap, 0.005f, 0.995f, &lo, &hi);
-    if (hi - lo < 8) return;
-    const float scale = 255.0f / static_cast<float>(hi - lo);
-    const int w = bitmap.width, h = bitmap.height;
-    parallel_rows(h, [&](int begin, int end) {
-        for (size_t i = static_cast<size_t>(begin) * w * 4; i < static_cast<size_t>(end) * w * 4; i += 4) {
-            for (int c = 0; c < 3; c++) {
-                const float stretched = (bitmap.pixels[i + c] - lo) * scale;
-                const float blended = bitmap.pixels[i + c] + (stretched - bitmap.pixels[i + c]) * strength;
-                bitmap.pixels[i + c] = static_cast<uint8_t>(clamp_byte(static_cast<int>(blended + 0.5f)));
-            }
-        }
-    });
 }
 
 // Trims rows and columns that stay close to the corner colour, which is the
@@ -341,17 +280,6 @@ void flip_image(Bitmap& bitmap, bool horizontal, bool vertical) {
 
 namespace {
 
-// sRGB-ish curve for gamma. A lookup table keeps the pass to one table read
-// per channel instead of a pow call per pixel.
-struct GammaTable {
-    uint8_t v[256];
-    explicit GammaTable(float gamma) {
-        const float inv = 1.0f / std::clamp(gamma, 0.2f, 5.0f);
-        for (int i = 0; i < 256; i++)
-            v[i] = static_cast<uint8_t>(clamp_byte(static_cast<int>(std::pow(i / 255.0f, inv) * 255.0f + 0.5f)));
-    }
-};
-
 // 3x3 box blur used as the low-pass half of the unsharp mask and the
 // smoothing half of the denoiser. Separable, O(1) per pixel.
 void box3(Bitmap& bitmap, int passes) {
@@ -394,7 +322,8 @@ void box3(Bitmap& bitmap, int passes) {
 
 }  // namespace
 
-Status process_image(Bitmap& bitmap, const ImageOps& ops, std::stop_token stop) {
+Status process_image(Bitmap& bitmap, const ImageOps& ops, std::stop_token stop,
+                     const ShadowGainMap* cached_bg) {
     if (bitmap.empty()) return Status::error(Error::invalid_argument, "nothing to process");
     // Validate every argument up front so an invalid request leaves the bitmap
     // untouched (F11). Rotation and the quad were validated later before, which
@@ -448,18 +377,28 @@ Status process_image(Bitmap& bitmap, const ImageOps& ops, std::stop_token stop) 
         if (auto st = crop_region(bitmap, ops.region_x0, ops.region_y0, ops.region_x1, ops.region_y1); !st) return st;
     }
     if (ops.autocrop) autocrop_border(bitmap);
-    if (ops.clear_shadow) {
-        // The new estimate runs at a fixed working size, so preview and final
-        // give the same correction (F7). The old in-place filter stays below
-        // for callers that never set a strength.
-        ShadowOptions shadow;
-        shadow.strength = std::clamp(ops.strength, 0.0f, 1.0f);
-        remove_shadow(bitmap, shadow, stop);
-        if (stop.stop_requested()) return Status::error(Error::cancelled, "the edit was cancelled");
-    }
-    if (ops.enhance) {
-        const float amount = ops.enhance_strength > 0.0f ? ops.enhance_strength : ops.strength;
-        auto_levels(bitmap, std::clamp(amount, 0.0f, 1.0f));
+    // Shadow flattening and the auto-levels stretch share one write pass: the
+    // levels range is measured on the gain-corrected luma, so the page is read
+    // once for the histogram and written once, instead of twice each.
+    {
+        const float shadow_strength = ops.clear_shadow ? std::clamp(ops.strength, 0.0f, 1.0f) : 0.0f;
+        const float levels = ops.enhance
+                                 ? std::clamp(ops.enhance_strength > 0.0f ? ops.enhance_strength : ops.strength,
+                                              0.0f, 1.0f)
+                                 : 0.0f;
+        if (shadow_strength > 0.0f || levels > 0.0f) {
+            ShadowGainMap estimated;
+            const ShadowGainMap* map = cached_bg;
+            if (shadow_strength > 0.0f && (!map || map->empty())) {
+                ShadowOptions shadow;
+                shadow.strength = shadow_strength;
+                estimated = shadow_gain_map(bitmap, shadow, stop);
+                map = &estimated;
+            }
+            apply_shadow_levels(bitmap, ShadowGainSampler(map ? *map : ShadowGainMap{}, bitmap.width, bitmap.height),
+                                shadow_strength, 0.0f, levels, stop);
+            if (stop.stop_requested()) return Status::error(Error::cancelled, "the edit was cancelled");
+        }
     }
     if (ops.auto_white_balance || ops.white_balance_r != 0.0f || ops.white_balance_g != 0.0f ||
         ops.white_balance_b != 0.0f) {
@@ -525,28 +464,10 @@ Status process_image(Bitmap& bitmap, const ImageOps& ops, std::stop_token stop) 
             }
         });
     }
-    if (ops.brightness != 0.0f || ops.contrast != 0.0f) {
-        const int shift = static_cast<int>(std::lround(std::clamp(ops.brightness, -1.0f, 1.0f) * 255.0f));
-        // Contrast pivots on mid-grey; the factor keeps full strength short of
-        // collapsing the page to two tones.
-        const float factor = 1.0f + std::clamp(ops.contrast, -1.0f, 1.0f) * 0.75f;
-        const int bw = bitmap.width, bh = bitmap.height;
-        parallel_rows(bh, [&](int begin, int end) {
-            for (size_t i = static_cast<size_t>(begin) * bw * 4; i < static_cast<size_t>(end) * bw * 4; i += 4)
-                for (int c = 0; c < 3; c++) {
-                    int v = bitmap.pixels[i + c] + shift;
-                    if (ops.contrast != 0.0f) v = static_cast<int>((v - 128) * factor + 128);
-                    bitmap.pixels[i + c] = static_cast<uint8_t>(clamp_byte(v));
-                }
-        });
-    }
-    if (ops.gamma != 1.0f) {
-        const GammaTable table(ops.gamma);
-        const int bw = bitmap.width;
-        parallel_rows(bitmap.height, [&](int begin, int end) {
-            for (size_t i = static_cast<size_t>(begin) * bw * 4; i < static_cast<size_t>(end) * bw * 4; i += 4)
-                for (int c = 0; c < 3; c++) bitmap.pixels[i + c] = table.v[bitmap.pixels[i + c]];
-        });
+    if (ops.brightness != 0.0f || ops.contrast != 0.0f || ops.gamma != 1.0f) {
+        // One table, one pass: brightness, then contrast, then gamma, which is
+        // the order the separate stages used.
+        apply_tone(bitmap, tone_table(ops.brightness, ops.contrast, ops.gamma), stop);
     }
     if (ops.sharpen > 0.0f) {
         // Unsharp mask: add back the difference between the page and a blurred
