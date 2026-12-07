@@ -12,7 +12,7 @@ Reference machine: i9-13900H, 14C/20T, 15 GiB RAM, Linux, `RelWithDebInfo -O2 -g
 | 2 Auto page | done | G2 passing | see below |
 | 3 Shadow + modes | done | G3 passing | see below |
 | 4 Batch + PDF + CLI | done | G4 passing | see below |
-| 5 Other tools | next | — | |
+| 5 Other tools | done | G5 passing | see below |
 | 6 Optimization | pending | — | |
 | 7 Stretch | pending | — | only after G6 |
 
@@ -191,6 +191,78 @@ printing `result: MISS` when anything else on the host steals the cores.
 | Report | written JSON lists pages, created ids, confidence, source and applied stages |
 | Full suite | 236 cases, 31282 assertions, green |
 | ASan + UBSan | 18 filtered cases / 229 assertions green |
+
+## Phase 5 — what shipped
+
+- Redaction: `ImageOps.redact_count` + up to 16 normalized boxes, filled with
+  opaque white as the last stage. All boxes are validated (finite, ordered,
+  count 0..16) before any pixel changes; out-of-frame parts are clipped. Recipe
+  stage `redact` with `boxes:[x0,y0,x1,y1,...]` round trips through save and
+  reopen. Facade: `jn_image_ops.redact_*` and the same validation.
+- Presets: `edit_preset_ops` returns a named starting point (Document, Receipt,
+  Whiteboard, Book page, ID card, Photo). Each resets the tone tools first, so
+  picking one twice gives the same page, and geometry (rotation, corners, crop,
+  flips, redactions) is untouched. Facade `jn_apply_preset`; unknown values fall
+  back to Document.
+- Editor: flip horizontal/vertical, brightness, contrast, gamma, sharpen,
+  denoise, show-through, auto white balance, output-mode select, crop presets
+  (Free/A4/Letter/1:1/4:3/ID-1), preset picker, redact mode with click-drag
+  boxes and a clear button, Show-original switch, 64-bucket histogram built from
+  the preview bitmap. The tool column scrolls, so every control stays reachable
+  in a 1080 px dialog.
+- Straighten keyboard path (F15): keys 1–4 pick a corner, arrows nudge it by
+  0.002 (0.02 with Shift); the selected corner draws larger.
+- Undo history: a slider drag commits one snapshot (the per-frame commit is
+  gated on the left mouse button being up), so a drag no longer fills the
+  10-entry history.
+- i18n: every new string has a Persian entry, and the output-mode and preset
+  item arrays now go through `T()`.
+- Bug found and fixed in Phase 3 code: `Library::close_view` cancelled the
+  shared `viewopen:<doc>` job key, which killed the newly opened view whenever
+  `viewer_reopen` opened the new one before closing the old one (Original toggle
+  stuck on "Preparing viewer…"). Views now carry a unique `serial` in the key.
+- Editor preview fix: `edit_image_dirty` is cleared when the request is posted,
+  so a frame no longer supersedes its own preview request.
+
+## Phase 5 — G5 evidence
+
+| Check | Result |
+|---|---|
+| Redaction covers the box exactly | `redaction covers its box exactly...` — inside white, outside untouched |
+| Redaction survives a tone pass | same test, contrast applied after, cover stays white |
+| Invalid box rejected before mutation | inverted box rejected, bitmap byte-identical |
+| Out-of-frame box clipped | same test, no crash, no wrap |
+| Redaction round trips | `test_edit` ops/recipe round trip carries `redact_count == 1` and both corners |
+| Facade validation | `test_facade` rejects 17 boxes and an inverted box with `JN_ERR_INVALID` |
+| Presets set what they name | `presets set the tools they name and keep the geometry` |
+| Preset idempotence | same test, second apply equals first |
+| Preset geometry kept | rotation, corners and crop unchanged; facade test across the C boundary |
+| Drag costs one undo step | verified in the editor: 10-entry history, one entry per drag |
+| Revert end to end | GUI: viewer Revert → `edit_revision=0`, thumbnail and canvas back to the original, derived file kept |
+| Original toggle | GUI: shows the uncropped, unredacted render, then returns to the edited one |
+| Apply end to end | GUI: editor Apply writes `derived/1/1.png`, recipe JSON has the new stages, viewer shows the render |
+| Persian strings | GUI: preset and output selects render Persian; English restored after |
+| Full suite | 242 cases, 31371 assertions, green |
+| ASan + UBSan | 10 filtered cases / 200 assertions green |
+| Strict warnings | changed C and C++ files compile with `-Wall -Wextra -Werror` (`-Wpedantic` fails on pre-existing empty variadic macro calls project-wide, so it is not the project gate) |
+
+## Benchmarks after Phase 5
+
+Same 12 MP page, `-O2`, budget 16 threads. Redaction and the histogram sit on
+top of the preview path; neither shows up in the numbers.
+
+| Operation | Phase 3 | Phase 5 | Budget |
+|---|---|---|---|
+| shadow+enhance 12 MP | 192 ms | 217 ms | 1500 ms |
+| shadow+enhance 2000 px | 91 ms | 86 ms | 100 ms |
+| drag tier (480 px) | 23 ms | 21 ms | 30 ms |
+| shadow gain map 12 MP | 54 ms | 56 ms | 150 ms |
+| auto page 12 MP | 251 ms | 208 ms | 300 ms |
+| straighten 12 MP | 658 ms | 611 ms | — |
+| PNG encode 12 MP | 1455 ms | 1253 ms | — |
+| pyramid build (4 levels) | 289 ms | 142 ms | — |
+
+`result: PASS` from `jocasta-bench-imaging`.
 
 ## Benchmarks after Phase 3
 

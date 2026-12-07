@@ -307,7 +307,35 @@ typedef struct jn_image_ops {
     float brightness;         /* -1..1 added to every channel; 0 leaves it alone */
     float deskew_degrees;     /* residual rotation after the corners, -15..15 */
     int output_mode;          /* jn_output_mode: final conversion, 0 leaves colour */
+    /* Tone and detail tools; each is neutral at 0 (gamma at 1). */
+    float contrast;           /* -1..1 around mid-grey */
+    float gamma;              /* 0.2..5, 1 leaves it alone */
+    float sharpen;            /* 0..1 unsharp for text */
+    float denoise;            /* 0..1 edge-preserving smoothing */
+    float show_through;       /* 0..1 reverse-side ink suppression */
+    int auto_white_balance;   /* neutralise a colour cast */
+    float white_balance_r, white_balance_g, white_balance_b;  /* -1..1 manual tint */
+    int flip_horizontal, flip_vertical;
+    /* Redaction boxes, normalized in the output frame (after crop), filled with
+     * white last. Up to JN_MAX_REDACTIONS; each needs x1 > x0 and y1 > y0. */
+    int redact_count;
+    float redact_x0[16], redact_y0[16], redact_x1[16], redact_y1[16];
 } jn_image_ops;
+
+typedef enum jn_edit_preset {
+    JN_PRESET_NONE = 0,
+    JN_PRESET_DOCUMENT,
+    JN_PRESET_RECEIPT,
+    JN_PRESET_WHITEBOARD,
+    JN_PRESET_BOOK,
+    JN_PRESET_ID_CARD,
+    JN_PRESET_PHOTO
+} jn_edit_preset;
+
+/* Replaces the cleaning and tone fields of `ops` with the preset's values and
+ * leaves the geometry (rotation, corners, crop, flips, redactions) alone. An
+ * unknown preset is treated as JN_PRESET_DOCUMENT. */
+void jn_apply_preset(jn_image_ops *ops, int preset);
 
 /* Final conversion, applied after the crop. */
 typedef enum jn_output_mode {

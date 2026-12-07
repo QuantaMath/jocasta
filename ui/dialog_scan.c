@@ -597,7 +597,8 @@ static void process_step(cui_ctx *ui, app *a) {
             if (cui_slider(ui, T("Strength"), &strength, 0.0f, 1.0f, .step = 0.05f, .show_value = true))
                 ops->strength = strength;
             {
-                static const char *const modes[] = {"Colour", "Enhanced", "Grey", "Black & white", "Ink saver"};
+                const char *modes[5] = {T("Colour"), T("Enhanced"), T("Grey"), T("Black & white"),
+                                        T("Ink saver")};
                 int mode = ops->output_mode;
                 if (cui_select(ui, "scan-mode", modes, 5, &mode, .label = T("Output"))) {
                     ops->output_mode = mode;

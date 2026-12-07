@@ -323,7 +323,14 @@ Status validate_ops(const jn_image_ops& in) {
     const float region[4] = {in.region_x0, in.region_y0, in.region_x1, in.region_y1};
     if (auto st = validate_rect(region, "region"); !st) return st;
     const float crop[4] = {in.crop_x0, in.crop_y0, in.crop_x1, in.crop_y1};
-    return validate_rect(crop, "crop");
+    if (auto st = validate_rect(crop, "crop"); !st) return st;
+    if (in.redact_count < 0 || in.redact_count > 16)
+        return Status::error(Error::invalid_argument, "redact_count must be within 0..16");
+    for (int i = 0; i < in.redact_count; i++) {
+        const float box[4] = {in.redact_x0[i], in.redact_y0[i], in.redact_x1[i], in.redact_y1[i]};
+        if (auto st = validate_rect(box, "redaction"); !st) return st;
+    }
+    return {};
 }
 
 jocasta::OutputMode to_output_mode(int mode) {
@@ -367,6 +374,24 @@ jocasta::ImageOps to_image_ops(const jn_image_ops& in) {
     // Auto page measures the sign of the text angle; the ops field is the
     // clockwise correction a caller applies.
     if (std::isfinite(in.deskew_degrees)) ops.deskew_degrees = std::clamp(in.deskew_degrees, -15.0f, 15.0f);
+    ops.contrast = std::clamp(in.contrast, -1.0f, 1.0f);
+    ops.gamma = in.gamma > 0.0f ? std::clamp(in.gamma, 0.2f, 5.0f) : 1.0f;
+    ops.sharpen = std::clamp(in.sharpen, 0.0f, 1.0f);
+    ops.denoise = std::clamp(in.denoise, 0.0f, 1.0f);
+    ops.show_through = std::clamp(in.show_through, 0.0f, 1.0f);
+    ops.auto_white_balance = in.auto_white_balance != 0;
+    ops.white_balance_r = std::clamp(in.white_balance_r, -1.0f, 1.0f);
+    ops.white_balance_g = std::clamp(in.white_balance_g, -1.0f, 1.0f);
+    ops.white_balance_b = std::clamp(in.white_balance_b, -1.0f, 1.0f);
+    ops.flip_horizontal = in.flip_horizontal != 0;
+    ops.flip_vertical = in.flip_vertical != 0;
+    ops.redact_count = std::clamp(in.redact_count, 0, 16);
+    for (int i = 0; i < ops.redact_count; i++) {
+        ops.redact[i][0] = in.redact_x0[i];
+        ops.redact[i][1] = in.redact_y0[i];
+        ops.redact[i][2] = in.redact_x1[i];
+        ops.redact[i][3] = in.redact_y1[i];
+    }
     return ops;
 }
 
@@ -1340,6 +1365,39 @@ jn_status jn_view_take_page_text(jn_view* view, uint64_t generation, char* out, 
     if (!st) return make_status(st);
     copy_str(out, static_cast<size_t>(cap), text);
     return ok_status();
+}
+
+void jn_apply_preset(jn_image_ops* ops, int preset) {
+    if (!ops) return;
+    jocasta::EditPreset kind = jocasta::EditPreset::document;
+    switch (preset) {
+        case JN_PRESET_NONE: kind = jocasta::EditPreset::none; break;
+        case JN_PRESET_RECEIPT: kind = jocasta::EditPreset::receipt; break;
+        case JN_PRESET_WHITEBOARD: kind = jocasta::EditPreset::whiteboard; break;
+        case JN_PRESET_BOOK: kind = jocasta::EditPreset::book; break;
+        case JN_PRESET_ID_CARD: kind = jocasta::EditPreset::id_card; break;
+        case JN_PRESET_PHOTO: kind = jocasta::EditPreset::photo; break;
+        case JN_PRESET_DOCUMENT:
+        default: break;
+    }
+    const jocasta::ImageOps before = to_image_ops(*ops);
+    const jocasta::ImageOps after = jocasta::edit_preset_ops(before, kind);
+    ops->autocrop = after.autocrop ? 1 : 0;
+    ops->enhance = after.enhance ? 1 : 0;
+    ops->clear_shadow = after.clear_shadow ? 1 : 0;
+    ops->strength = after.strength;
+    ops->enhance_strength = after.enhance_strength;
+    ops->brightness = after.brightness;
+    ops->contrast = after.contrast;
+    ops->gamma = after.gamma;
+    ops->sharpen = after.sharpen;
+    ops->denoise = after.denoise;
+    ops->show_through = after.show_through;
+    ops->auto_white_balance = after.auto_white_balance ? 1 : 0;
+    ops->white_balance_r = after.white_balance_r;
+    ops->white_balance_g = after.white_balance_g;
+    ops->white_balance_b = after.white_balance_b;
+    ops->output_mode = static_cast<int>(after.output_mode);
 }
 
 }  // extern "C"

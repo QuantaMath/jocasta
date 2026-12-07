@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cmath>
 #include <vector>
 
@@ -320,6 +321,79 @@ Status rotate_fine(Bitmap& bitmap, float degrees) {
     return {};
 }
 
+void flip_image(Bitmap& bitmap, bool horizontal, bool vertical) {
+    if (bitmap.empty() || (!horizontal && !vertical)) return;
+    const int w = bitmap.width, h = bitmap.height;
+    auto swap_px = [&](int x0, int y0, int x1, int y1) {
+        uint8_t* a = &bitmap.pixels[(static_cast<size_t>(y0) * w + x0) * 4];
+        uint8_t* b = &bitmap.pixels[(static_cast<size_t>(y1) * w + x1) * 4];
+        for (int c = 0; c < 4; c++) std::swap(a[c], b[c]);
+    };
+    if (horizontal) {
+        for (int y = 0; y < h; y++)
+            for (int x = 0; x < w / 2; x++) swap_px(x, y, w - 1 - x, y);
+    }
+    if (vertical) {
+        for (int y = 0; y < h / 2; y++)
+            for (int x = 0; x < w; x++) swap_px(x, y, x, h - 1 - y);
+    }
+}
+
+namespace {
+
+// sRGB-ish curve for gamma. A lookup table keeps the pass to one table read
+// per channel instead of a pow call per pixel.
+struct GammaTable {
+    uint8_t v[256];
+    explicit GammaTable(float gamma) {
+        const float inv = 1.0f / std::clamp(gamma, 0.2f, 5.0f);
+        for (int i = 0; i < 256; i++)
+            v[i] = static_cast<uint8_t>(clamp_byte(static_cast<int>(std::pow(i / 255.0f, inv) * 255.0f + 0.5f)));
+    }
+};
+
+// 3x3 box blur used as the low-pass half of the unsharp mask and the
+// smoothing half of the denoiser. Separable, O(1) per pixel.
+void box3(Bitmap& bitmap, int passes) {
+    const int w = bitmap.width, h = bitmap.height;
+    if (w < 3 || h < 3) return;
+    std::vector<uint8_t> tmp(bitmap.pixels.size());
+    for (int pass = 0; pass < passes; pass++) {
+        // Horizontal, into tmp.
+        for (int y = 0; y < h; y++) {
+            const uint8_t* row = &bitmap.pixels[static_cast<size_t>(y) * w * 4];
+            uint8_t* out = &tmp[static_cast<size_t>(y) * w * 4];
+            for (int c = 0; c < 4; c++) {
+                int left = row[c], mid = row[c], right = row[4 + c];
+                for (int x = 0; x < w; x++) {
+                    const int sum = left + mid + right;
+                    out[x * 4 + c] = static_cast<uint8_t>((sum + 1) / 3);
+                    left = mid;
+                    mid = right;
+                    const int nx = std::min(w - 1, x + 2);
+                    right = row[nx * 4 + c];
+                }
+            }
+        }
+        // Vertical, back into the bitmap.
+        for (int x = 0; x < w; x++) {
+            auto at = [&](int y, int c) { return tmp[(static_cast<size_t>(y) * w + x) * 4 + c]; };
+            for (int c = 0; c < 4; c++) {
+                int top = at(0, c), mid = at(0, c), bottom = at(1, c);
+                for (int y = 0; y < h; y++) {
+                    const int sum = top + mid + bottom;
+                    bitmap.pixels[(static_cast<size_t>(y) * w + x) * 4 + c] = static_cast<uint8_t>((sum + 1) / 3);
+                    top = mid;
+                    mid = bottom;
+                    bottom = at(std::min(h - 1, y + 2), c);
+                }
+            }
+        }
+    }
+}
+
+}  // namespace
+
 Status process_image(Bitmap& bitmap, const ImageOps& ops, std::stop_token stop) {
     if (bitmap.empty()) return Status::error(Error::invalid_argument, "nothing to process");
     // Validate every argument up front so an invalid request leaves the bitmap
@@ -345,11 +419,23 @@ Status process_image(Bitmap& bitmap, const ImageOps& ops, std::stop_token stop) 
     if (ops.has_quad()) {
         if (auto st = validate_quad(bitmap, ops.quad); !st) return st;
     }
+    // Redaction boxes are validated here too, so a bad box fails before the
+    // rotation and filters run (F11).
+    if (ops.redact_count < 0 || ops.redact_count > 16)
+        return Status::error(Error::invalid_argument, "the redaction list is too long");
+    for (int i = 0; i < ops.redact_count; i++) {
+        const float* box = ops.redact[i];
+        if (!std::isfinite(box[0]) || !std::isfinite(box[1]) || !std::isfinite(box[2]) || !std::isfinite(box[3]))
+            return Status::error(Error::invalid_argument, "a redaction box is not finite");
+        if (!(box[2] > box[0]) || !(box[3] > box[1]))
+            return Status::error(Error::invalid_argument, "a redaction box is empty");
+    }
     if (stop.stop_requested()) return Status::error(Error::cancelled, "the edit was cancelled");
     if (auto st = rotate_image(bitmap, ops.rotation); !st) return st;
     // Fixed order: rotate, quad, region, autocrop, clear_shadow, enhance,
     // brightness, crop. The quad straightens a photographed page first, so
     // every later step and every normalized rect sees the page upright.
+    if (ops.flip_horizontal || ops.flip_vertical) flip_image(bitmap, ops.flip_horizontal, ops.flip_vertical);
     if (ops.has_quad()) {
         if (auto st = warp_quad(bitmap, ops.quad); !st) return st;
     }
@@ -375,13 +461,109 @@ Status process_image(Bitmap& bitmap, const ImageOps& ops, std::stop_token stop) 
         const float amount = ops.enhance_strength > 0.0f ? ops.enhance_strength : ops.strength;
         auto_levels(bitmap, std::clamp(amount, 0.0f, 1.0f));
     }
-    if (ops.brightness != 0.0f) {
+    if (ops.auto_white_balance || ops.white_balance_r != 0.0f || ops.white_balance_g != 0.0f ||
+        ops.white_balance_b != 0.0f) {
+        const int bw = bitmap.width, bh = bitmap.height;
+        const size_t count = static_cast<size_t>(bw) * static_cast<size_t>(bh);
+        // Grey-world estimate: the mean of each channel over the page, pulled
+        // toward the overall mean. Saturated colour regions are capped so a
+        // red stamp cannot decide the whole correction.
+        std::atomic<double> total[3] = {{0.0}, {0.0}, {0.0}};
+        parallel_rows(bh, [&](int begin, int end) {
+            double local[3] = {0, 0, 0};
+            for (int y = begin; y < end; y++)
+                for (int x = 0; x < bw; x++) {
+                    const uint8_t* p = &bitmap.pixels[(static_cast<size_t>(y) * bw + x) * 4];
+                    for (int c = 0; c < 3; c++) local[c] += p[c];
+                }
+            for (int c = 0; c < 3; c++) total[c].fetch_add(local[c], std::memory_order_relaxed);
+        });
+        const double sum[3] = {total[0].load(), total[1].load(), total[2].load()};
+        const double mean = (sum[0] + sum[1] + sum[2]) / (3.0 * static_cast<double>(count));
+        float gain[3];
+        for (int c = 0; c < 3; c++) {
+            const double channel = sum[c] / static_cast<double>(count);
+            gain[c] = channel > 1.0 ? static_cast<float>(std::clamp(mean / channel, 0.7, 1.4)) : 1.0f;
+        }
+        const float manual[3] = {ops.white_balance_r, ops.white_balance_g, ops.white_balance_b};
+        for (int c = 0; c < 3; c++) gain[c] *= 1.0f + std::clamp(manual[c], -1.0f, 1.0f) * 0.5f;
+        parallel_rows(bh, [&](int begin, int end) {
+            for (int y = begin; y < end; y++)
+                for (int x = 0; x < bw; x++) {
+                    uint8_t* p = &bitmap.pixels[(static_cast<size_t>(y) * bw + x) * 4];
+                    for (int c = 0; c < 3; c++) p[c] = static_cast<uint8_t>(clamp_byte(static_cast<int>(p[c] * gain[c] + 0.5f)));
+                }
+        });
+    }
+    if (ops.denoise > 0.0f) {
+        // A 3x3 box at a strength that scales the blend, so the slider stays
+        // continuous and 0 is the identity.
+        const Bitmap before = bitmap;
+        box3(bitmap, 1);
+        const float amount = std::clamp(ops.denoise, 0.0f, 1.0f);
+        parallel_rows(bitmap.height, [&](int begin, int end) {
+            for (size_t i = static_cast<size_t>(begin) * bitmap.width * 4;
+                 i < static_cast<size_t>(end) * bitmap.width * 4; i++) {
+                bitmap.pixels[i] = static_cast<uint8_t>(before.pixels[i] + (bitmap.pixels[i] - before.pixels[i]) * amount);
+            }
+        });
+    }
+    if (ops.show_through > 0.0f) {
+        // The reverse-side ink is a low-contrast ghost. Pull the lower half of
+        // the range toward white, keeping real ink (dark) untouched.
+        const float amount = std::clamp(ops.show_through, 0.0f, 1.0f);
+        parallel_rows(bitmap.height, [&](int begin, int end) {
+            for (size_t i = static_cast<size_t>(begin) * bitmap.width * 4;
+                 i < static_cast<size_t>(end) * bitmap.width * 4; i += 4) {
+                const int l = (bitmap.pixels[i] * 77 + bitmap.pixels[i + 1] * 150 + bitmap.pixels[i + 2] * 29) >> 8;
+                if (l < 110) continue;   // real ink stays
+                const float lift = (l - 110) / 145.0f;
+                for (int c = 0; c < 3; c++) {
+                    const float v = bitmap.pixels[i + c];
+                    bitmap.pixels[i + c] = static_cast<uint8_t>(clamp_byte(static_cast<int>(v + (255.0f - v) * lift * amount * 0.6f)));
+                }
+            }
+        });
+    }
+    if (ops.brightness != 0.0f || ops.contrast != 0.0f) {
         const int shift = static_cast<int>(std::lround(std::clamp(ops.brightness, -1.0f, 1.0f) * 255.0f));
+        // Contrast pivots on mid-grey; the factor keeps full strength short of
+        // collapsing the page to two tones.
+        const float factor = 1.0f + std::clamp(ops.contrast, -1.0f, 1.0f) * 0.75f;
         const int bw = bitmap.width, bh = bitmap.height;
         parallel_rows(bh, [&](int begin, int end) {
             for (size_t i = static_cast<size_t>(begin) * bw * 4; i < static_cast<size_t>(end) * bw * 4; i += 4)
-                for (int c = 0; c < 3; c++)
-                    bitmap.pixels[i + c] = static_cast<uint8_t>(clamp_byte(bitmap.pixels[i + c] + shift));
+                for (int c = 0; c < 3; c++) {
+                    int v = bitmap.pixels[i + c] + shift;
+                    if (ops.contrast != 0.0f) v = static_cast<int>((v - 128) * factor + 128);
+                    bitmap.pixels[i + c] = static_cast<uint8_t>(clamp_byte(v));
+                }
+        });
+    }
+    if (ops.gamma != 1.0f) {
+        const GammaTable table(ops.gamma);
+        const int bw = bitmap.width;
+        parallel_rows(bitmap.height, [&](int begin, int end) {
+            for (size_t i = static_cast<size_t>(begin) * bw * 4; i < static_cast<size_t>(end) * bw * 4; i += 4)
+                for (int c = 0; c < 3; c++) bitmap.pixels[i + c] = table.v[bitmap.pixels[i + c]];
+        });
+    }
+    if (ops.sharpen > 0.0f) {
+        // Unsharp mask: add back the difference between the page and a blurred
+        // copy, which restores stroke edges without the ringing a strong kernel
+        // would leave on paper grain.
+        // `blurred` is a snapshot; `low` is its blurred twin.
+        const Bitmap blurred = bitmap;
+        Bitmap low = blurred;
+        box3(low, 1);
+        const float amount = std::clamp(ops.sharpen, 0.0f, 1.0f) * 1.6f;
+        const int bw = bitmap.width;
+        parallel_rows(bitmap.height, [&](int begin, int end) {
+            for (size_t i = static_cast<size_t>(begin) * bw * 4; i < static_cast<size_t>(end) * bw * 4; i += 4)
+                for (int c = 0; c < 3; c++) {
+                    const int v = blurred.pixels[i + c] + static_cast<int>((blurred.pixels[i + c] - low.pixels[i + c]) * amount);
+                    bitmap.pixels[i + c] = static_cast<uint8_t>(clamp_byte(v));
+                }
         });
     }
     if (ops.has_crop()) {
@@ -389,8 +571,96 @@ Status process_image(Bitmap& bitmap, const ImageOps& ops, std::stop_token stop) 
     }
     if (stop.stop_requested()) return Status::error(Error::cancelled, "the edit was cancelled");
     if (ops.output_mode != OutputMode::color) apply_output_mode(bitmap, ops.output_mode);
+    // Redaction goes last: a box the user drew covers the page, not the tone
+    // curve the page happened to have when it was drawn.
+    if (ops.redact_count > 0) {
+        if (auto st = apply_redactions(bitmap, ops.redact, ops.redact_count); !st) return st;
+    }
     if (bitmap.empty()) return Status::error(Error::invalid_argument, "the crop removed every pixel");
     return {};
+}
+
+Status apply_redactions(Bitmap& bitmap, const float (*rects)[4], int count) {
+    if (count < 0 || (count > 0 && !rects))
+        return Status::error(Error::invalid_argument, "bad redaction list");
+    if (count == 0) return {};
+    // Validate every box first so a bad tail cannot leave a half-covered page.
+    for (int i = 0; i < count; i++) {
+        for (int k = 0; k < 4; k++)
+            if (!std::isfinite(rects[i][k]))
+                return Status::error(Error::invalid_argument, "a redaction box is not finite");
+        if (!(rects[i][2] > rects[i][0]) || !(rects[i][3] > rects[i][1]))
+            return Status::error(Error::invalid_argument, "a redaction box is empty");
+    }
+    const int w = bitmap.width, h = bitmap.height;
+    for (int i = 0; i < count; i++) {
+        const int x0 = std::clamp(static_cast<int>(rects[i][0] * w), 0, w);
+        const int y0 = std::clamp(static_cast<int>(rects[i][1] * h), 0, h);
+        const int x1 = std::clamp(static_cast<int>(std::ceil(rects[i][2] * w)), 0, w);
+        const int y1 = std::clamp(static_cast<int>(std::ceil(rects[i][3] * h)), 0, h);
+        if (x1 <= x0 || y1 <= y0) continue;   // entirely outside the frame
+        for (int y = y0; y < y1; y++)
+            std::fill_n(&bitmap.pixels[(static_cast<size_t>(y) * w + x0) * 4], static_cast<size_t>(x1 - x0) * 4, 255);
+    }
+    return {};
+}
+
+ImageOps edit_preset_ops(const ImageOps& base, EditPreset preset) {
+    ImageOps ops = base;
+    // Every preset starts from neutral tone tools, so picking one twice gives
+    // the same page instead of compounding the previous sliders.
+    ops.brightness = 0.0f;
+    ops.contrast = 0.0f;
+    ops.gamma = 1.0f;
+    ops.sharpen = 0.0f;
+    ops.denoise = 0.0f;
+    ops.show_through = 0.0f;
+    ops.auto_white_balance = false;
+    ops.white_balance_r = ops.white_balance_g = ops.white_balance_b = 0.0f;
+    ops.clear_shadow = true;
+    ops.enhance = true;
+    ops.strength = 0.6f;
+    ops.enhance_strength = 0.6f;
+    ops.output_mode = OutputMode::color;
+    ops.autocrop = true;
+    switch (preset) {
+        case EditPreset::receipt:
+            ops.strength = 0.8f;
+            ops.enhance_strength = 0.8f;
+            ops.contrast = 0.35f;
+            ops.sharpen = 0.5f;
+            ops.output_mode = OutputMode::enhanced;
+            break;
+        case EditPreset::whiteboard:
+            ops.strength = 0.7f;
+            ops.enhance_strength = 0.7f;
+            ops.contrast = 0.5f;
+            ops.output_mode = OutputMode::enhanced;
+            break;
+        case EditPreset::book:
+            ops.strength = 0.75f;
+            ops.enhance_strength = 0.6f;
+            ops.show_through = 0.5f;
+            ops.gamma = 1.1f;
+            break;
+        case EditPreset::id_card:
+            ops.strength = 0.4f;
+            ops.enhance_strength = 0.4f;
+            ops.auto_white_balance = true;
+            ops.output_mode = OutputMode::color;
+            break;
+        case EditPreset::photo:
+            ops.clear_shadow = false;
+            ops.enhance = false;
+            ops.autocrop = false;
+            ops.denoise = 0.2f;
+            ops.sharpen = 0.2f;
+            break;
+        case EditPreset::document:
+        case EditPreset::none:
+            break;
+    }
+    return ops;
 }
 
 }  // namespace jocasta

@@ -50,6 +50,9 @@ struct LibraryConfig {
 
 struct ViewHandle {
     int64_t document_id = 0;
+    /* Unique per open call. Job keys carry it, so closing an old view cannot
+       cancel the open of a newer one for the same document (Original toggle). */
+    uint64_t serial = 0;
     std::string mime;
     std::filesystem::path path;
     std::unique_ptr<IViewEngine> engine;
@@ -290,6 +293,7 @@ private:
     EventSink events_;
     LocaleService locale_;
     std::atomic<uint64_t> next_generation_{1};
+    std::atomic<uint64_t> next_view_serial_{1};
 
     mutable std::mutex state_mu_;
     std::shared_ptr<SearchPage> last_search_;

@@ -246,6 +246,40 @@ TEST_CASE("C facade: save_image_edit writes a cleaned copy as a new document") {
     jn_image_ops over = ops;
     over.enhance_strength = -0.5f;
     CHECK(jn_save_image_edit(lib, 1, &over, &rejected).code == JN_ERR_INVALID);
+    jn_image_ops too_many = ops;
+    too_many.redact_count = 17;
+    CHECK(jn_save_image_edit(lib, 1, &too_many, &rejected).code == JN_ERR_INVALID);
+    jn_image_ops inverted = ops;
+    inverted.redact_count = 1;
+    inverted.redact_x0[0] = 0.6f;
+    inverted.redact_x1[0] = 0.4f;
+    inverted.redact_y1[0] = 0.5f;
+    CHECK(jn_save_image_edit(lib, 1, &inverted, &rejected).code == JN_ERR_INVALID);
+
+    // A preset replaces the cleaning and tone tools and keeps the geometry the
+    // caller set, across the C boundary.
+    jn_image_ops preset = ops;
+    preset.rotation = 90;
+    preset.quad_x0 = preset.quad_y0 = 0.1f;
+    preset.quad_x1 = preset.quad_y1 = 0.9f;
+    preset.quad_x2 = preset.quad_y2 = 0.1f;
+    preset.quad_x3 = preset.quad_y3 = 0.9f;
+    preset.crop_x0 = preset.crop_y0 = 0.05f;
+    preset.crop_x1 = preset.crop_y1 = 0.95f;
+    jn_apply_preset(&preset, JN_PRESET_RECEIPT);
+    CHECK(preset.rotation == 90);
+    CHECK(preset.quad_x1 == doctest::Approx(0.9f));
+    CHECK(preset.crop_x1 == doctest::Approx(0.95f));
+    CHECK(preset.clear_shadow == 1);
+    CHECK(preset.strength == doctest::Approx(0.8f));
+    CHECK(preset.enhance == 1);
+    CHECK(preset.contrast == doctest::Approx(0.35f));
+    CHECK(preset.sharpen == doctest::Approx(0.5f));
+    CHECK(preset.output_mode == JN_MODE_ENHANCED);
+    jn_apply_preset(&preset, 999);   // unknown falls back to Document
+    CHECK(preset.clear_shadow == 1);
+    CHECK(preset.strength == doctest::Approx(0.6f));
+    CHECK(preset.rotation == 90);
 
     std::string pdf = data_path("sample.pdf").string();
     const char* pdf_paths[] = {pdf.c_str()};

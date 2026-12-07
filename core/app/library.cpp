@@ -850,13 +850,15 @@ std::shared_ptr<ViewHandle> Library::open_view(int64_t document_id, bool show_or
     if (!mime_is_pdf(doc->mime) && !mime_is_image(doc->mime)) return {};
     auto view = std::make_shared<ViewHandle>();
     view->document_id = document_id;
+    view->serial = next_view_serial_.fetch_add(1);
     view->mime = doc->mime;
     // The current version: the derived render when one exists, else the
     // original. Every surface goes through current_path so they cannot drift.
     view->path = show_original ? fs::path{} : current_path(document_id);
     if (view->path.empty()) view->path = store_->absolute(doc->rel_path);
     const RenderLimits limits = config_snapshot().limits;
-    jobs_->post("viewopen:" + std::to_string(document_id), [this, view, limits](std::stop_token stop) {
+    jobs_->post("viewopen:" + std::to_string(document_id) + ":" + std::to_string(view->serial),
+                [this, view, limits](std::stop_token stop) {
         if (stop.stop_requested() || view->closed) return;
         auto engine = make_view_engine(view->mime, limits);
         if (!engine) {
@@ -891,7 +893,9 @@ void Library::close_view(const std::shared_ptr<ViewHandle>& view) {
     if (!view) return;
     view->closed = true;
     if (jobs_) {
-        jobs_->cancel("viewopen:" + std::to_string(view->document_id));
+        // The open job is keyed by this view's serial: another view of the
+        // same document (the Original toggle) has its own key and survives.
+        jobs_->cancel("viewopen:" + std::to_string(view->document_id) + ":" + std::to_string(view->serial));
         jobs_->cancel_prefix("render:" + std::to_string(view->document_id) + ":");
         jobs_->cancel("find:" + std::to_string(view->document_id));
         jobs_->cancel_prefix("copytext:" + std::to_string(view->document_id) + ":");

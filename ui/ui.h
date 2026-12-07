@@ -298,18 +298,38 @@ typedef struct app {
     int edit_image_w, edit_image_h;
     bool edit_image_dirty;         /* the preview no longer matches the ops */
     bool edit_image_failed;
-    int edit_image_mode;           /* 0 preview, 1 crop, 2 straighten */
+    int edit_image_mode;           /* 0 preview, 1 crop, 2 straighten, 3 redact */
     cui_rect edit_image_rect;      /* cropper rect in preview pixels */
+    float edit_image_crop_aspect;  /* width / height kept by the cropper, 0 for free */
     cui_texture edit_image_src_tex; /* the page before the straighten, for the corners */
     int edit_image_src_w, edit_image_src_h;
     bool edit_image_src_dirty;
     float edit_image_quad[8];      /* page corners, normalized, clockwise from top left */
     bool edit_image_warp;          /* the corners are applied on save */
     int edit_image_corner;         /* the corner being dragged, -1 for none */
+    int edit_image_corner_key;     /* corner selected by keyboard, 0..3 */
+    int edit_image_preset;         /* 0 document .. 5 photo, shown by the picker */
     bool edit_image_auto;          /* the cleaning amounts are the defaults */
     uint64_t edit_save_gen;        /* generation of the pending save, 0 for none */
     uint64_t edit_image_preview_gen; /* async preview request, 0 when idle */
     uint64_t edit_image_async_gen;   /* async source request for crop/straighten */
+    /* Undo/redo for the editor: a snapshot of the ops and corners after each
+       change, with `edit_image_hist_at` pointing at the current one. A new
+       change truncates anything after it, like a text editor. */
+    jn_image_ops edit_image_hist_ops[10];
+    float edit_image_hist_quad[10][8];
+    int edit_image_hist_count;
+    int edit_image_hist_at;
+    /* Before/after and redaction: the untouched page for comparison, and a
+       box being dragged in redact mode (normalized to the preview, which is
+       the output frame). */
+    bool edit_image_show_before;
+    int edit_image_redact_drag;
+    float edit_image_redact_box[4];
+    /* Luma histogram of the cleaned preview, 64 buckets, refreshed with the
+       texture. The preview bitmap is the only CPU copy the UI holds. */
+    unsigned edit_image_histogram[64];
+    bool edit_image_histogram_ready;
 
     char toast[256];
     int toast_tone;

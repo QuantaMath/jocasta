@@ -226,6 +226,32 @@ EditRecipe recipe_from_image_ops(const ImageOps& ops) {
     recipe.set(stage("enhance",
                      "\"strength\":" + number(ops.enhance ? std::clamp(enhance, 0.0f, 1.0f) : 0.0f) + ""));
     if (ops.brightness != 0.0f) recipe.set(stage("brightness", "\"value\":" + number(ops.brightness)));
+    if (ops.contrast != 0.0f) recipe.set(stage("contrast", "\"value\":" + number(ops.contrast)));
+    if (ops.gamma != 1.0f) recipe.set(stage("gamma", "\"value\":" + number(ops.gamma)));
+    if (ops.sharpen > 0.0f) recipe.set(stage("sharpen", "\"value\":" + number(ops.sharpen)));
+    if (ops.denoise > 0.0f) recipe.set(stage("denoise", "\"value\":" + number(ops.denoise)));
+    if (ops.show_through > 0.0f) recipe.set(stage("show_through", "\"value\":" + number(ops.show_through)));
+    if (ops.auto_white_balance || ops.white_balance_r != 0.0f || ops.white_balance_g != 0.0f ||
+        ops.white_balance_b != 0.0f)
+        recipe.set(stage("white_balance", "\"auto\":" + boolean(ops.auto_white_balance) + ",\"r\":" +
+                                               number(ops.white_balance_r) + ",\"g\":" +
+                                               number(ops.white_balance_g) + ",\"b\":" +
+                                               number(ops.white_balance_b)));
+    if (ops.flip_horizontal || ops.flip_vertical)
+        recipe.set(stage("flip", "\"horizontal\":" + boolean(ops.flip_horizontal) + ",\"vertical\":" +
+                                     boolean(ops.flip_vertical)));
+    if (ops.redact_count > 0) {
+        std::string body = "\"boxes\":[";
+        for (int i = 0; i < ops.redact_count && i < 16; i++) {
+            if (i) body += ',';
+            for (int k = 0; k < 4; k++) {
+                if (k) body += ',';
+                body += number(ops.redact[i][k]);
+            }
+        }
+        body += ']';
+        recipe.set(stage("redact", body));
+    }
     if (ops.has_crop()) {
         recipe.set(stage("crop", "\"rect\":[" + number(ops.crop_x0) + "," + number(ops.crop_y0) + "," +
                                      number(ops.crop_x1) + "," + number(ops.crop_y1) + "]"));
@@ -244,6 +270,18 @@ bool parse_floats(std::string text, float* out, int count) {
         if (!(in >> out[i])) return false;
     float extra = 0;
     return !(in >> extra);
+}
+
+// Same as parse_floats, for a list of unknown length. Truncates at `cap`.
+bool parse_floats_many(std::string text, float* out, int cap, int* count) {
+    for (char& c : text)
+        if (c == '[' || c == ']' || c == ',') c = ' ';
+    std::istringstream in(text);
+    int n = 0;
+    float value = 0;
+    while (n < cap && (in >> value)) out[n++] = value;
+    *count = n;
+    return true;
 }
 
 }  // namespace
@@ -308,6 +346,43 @@ ImageOps image_ops_from_recipe(const EditRecipe& recipe) {
     }
     if (const EditStage* brightness = recipe.find("brightness"))
         ops.brightness = std::clamp(float_field(brightness, "value", 0.0f), -1.0f, 1.0f);
+    if (const EditStage* contrast = recipe.find("contrast"))
+        ops.contrast = std::clamp(float_field(contrast, "value", 0.0f), -1.0f, 1.0f);
+    if (const EditStage* gamma = recipe.find("gamma")) {
+        const float value = float_field(gamma, "value", 1.0f);
+        ops.gamma = std::clamp(value, 0.2f, 5.0f);
+    }
+    if (const EditStage* sharpen = recipe.find("sharpen"))
+        ops.sharpen = std::clamp(float_field(sharpen, "value", 0.0f), 0.0f, 1.0f);
+    if (const EditStage* denoise = recipe.find("denoise"))
+        ops.denoise = std::clamp(float_field(denoise, "value", 0.0f), 0.0f, 1.0f);
+    if (const EditStage* through = recipe.find("show_through"))
+        ops.show_through = std::clamp(float_field(through, "value", 0.0f), 0.0f, 1.0f);
+    if (const EditStage* balance = recipe.find("white_balance")) {
+        auto enabled = json_field(balance->params_json, "auto");
+        ops.auto_white_balance = enabled && (*enabled == "true" || *enabled == "1");
+        ops.white_balance_r = std::clamp(float_field(balance, "r", 0.0f), -1.0f, 1.0f);
+        ops.white_balance_g = std::clamp(float_field(balance, "g", 0.0f), -1.0f, 1.0f);
+        ops.white_balance_b = std::clamp(float_field(balance, "b", 0.0f), -1.0f, 1.0f);
+    }
+    if (const EditStage* flip = recipe.find("flip")) {
+        auto horizontal = json_field(flip->params_json, "horizontal");
+        auto vertical = json_field(flip->params_json, "vertical");
+        ops.flip_horizontal = horizontal && (*horizontal == "true" || *horizontal == "1");
+        ops.flip_vertical = vertical && (*vertical == "true" || *vertical == "1");
+    }
+    if (const EditStage* redact = recipe.find("redact")) {
+        auto value = json_field(redact->params_json, "boxes");
+        if (value) {
+            float v[64];
+            int count = 0;
+            if (parse_floats_many(*value, v, 64, &count)) {
+                ops.redact_count = std::min(count / 4, 16);
+                for (int i = 0; i < ops.redact_count; i++)
+                    for (int k = 0; k < 4; k++) ops.redact[i][k] = v[i * 4 + k];
+            }
+        }
+    }
     if (const EditStage* mode = recipe.find("mode")) {
         auto name = json_field(mode->params_json, "name");
         if (name) ops.output_mode = output_mode_from_name(*name);

@@ -554,6 +554,218 @@ TEST_CASE("non-finite region or crop is rejected without touching the bitmap") {
     CHECK(bitmap.pixels == original.pixels);
 }
 
+TEST_CASE("flip mirrors the page and both axes cancel") {
+    Bitmap page = solid(40, 30, 0, 0, 0);
+    auto dot = [&](Bitmap& b, int x, int y) {
+        uint8_t* p = &b.pixels[(static_cast<size_t>(y) * b.width + x) * 4];
+        p[0] = p[1] = p[2] = 255;
+    };
+    auto is_white = [&](const Bitmap& b, int x, int y) {
+        return pixel_at(b, x, y, 0) > 200;
+    };
+    dot(page, 3, 5);
+    Bitmap horizontal = page;
+    flip_image(horizontal, true, false);
+    CHECK(is_white(horizontal, 36, 5));
+    CHECK_FALSE(is_white(horizontal, 3, 5));
+
+    Bitmap vertical = page;
+    flip_image(vertical, false, true);
+    CHECK(is_white(vertical, 3, 24));
+
+    Bitmap both = page;
+    flip_image(both, true, true);
+    CHECK(is_white(both, 36, 24));
+    flip_image(both, true, true);
+    CHECK(is_white(both, 3, 5));
+    CHECK(both.pixels == page.pixels);
+}
+
+TEST_CASE("contrast, gamma and white balance move the page in the stated direction") {
+    auto grey = [](int w, int h, uint8_t value) { return solid(w, h, value, value, value); };
+
+    Bitmap low = grey(32, 32, 100);
+    ImageOps more;
+    more.contrast = 0.6f;
+    REQUIRE(process_image(low, more));
+    CHECK(pixel_at(low, 16, 16, 0) < 100);   // below mid-grey moves down
+
+    Bitmap high = grey(32, 32, 180);
+    REQUIRE(process_image(high, more));
+    CHECK(pixel_at(high, 16, 16, 0) > 180);
+
+    // Gamma brightens midtones when above 1 and darkens them below.
+    Bitmap mid = grey(32, 32, 128);
+    ImageOps bright;
+    bright.gamma = 2.0f;
+    REQUIRE(process_image(mid, bright));
+    CHECK(pixel_at(mid, 16, 16, 0) > 150);
+    ImageOps dark;
+    dark.gamma = 0.5f;
+    Bitmap mid2 = grey(32, 32, 128);
+    REQUIRE(process_image(mid2, dark));
+    CHECK(pixel_at(mid2, 16, 16, 0) < 110);
+
+    // A blue cast is pulled toward grey; the red channel comes up the most.
+    Bitmap cast = solid(60, 40, 120, 160, 220);
+    ImageOps balance;
+    balance.auto_white_balance = true;
+    REQUIRE(process_image(cast, balance));
+    const int r = pixel_at(cast, 30, 20, 0), g = pixel_at(cast, 30, 20, 1), b = pixel_at(cast, 30, 20, 2);
+    CHECK(r > 120);
+    CHECK(b < 220);
+    CHECK(std::abs(r - b) < std::abs(120 - 220));
+    CHECK(std::abs((r + g + b) / 3 - 166) < 24);   // the mean is preserved
+
+    // A neutral page is left alone.
+    Bitmap neutral = grey(40, 40, 150);
+    REQUIRE(process_image(neutral, balance));
+    CHECK(std::abs(pixel_at(neutral, 20, 20, 0) - 150) <= 4);
+
+    // Manual tint still applies when auto is off.
+    Bitmap tinted = grey(20, 20, 100);
+    ImageOps manual;
+    manual.white_balance_r = 0.5f;
+    REQUIRE(process_image(tinted, manual));
+    CHECK(pixel_at(tinted, 10, 10, 0) > pixel_at(tinted, 10, 10, 2));
+}
+
+TEST_CASE("sharpen raises edge contrast and denoise lowers grain") {
+    // A sharp black/white edge: the unsharp mask overshoots on both sides.
+    Bitmap edge = solid(40, 20, 200, 200, 200);
+    for (int y = 0; y < 20; y++)
+        for (int x = 20; x < 40; x++) {
+            uint8_t* p = &edge.pixels[(static_cast<size_t>(y) * 40 + x) * 4];
+            p[0] = p[1] = p[2] = 40;
+        }
+    Bitmap sharp_edge = edge;
+    ImageOps sharp;
+    sharp.sharpen = 1.0f;
+    REQUIRE(process_image(sharp_edge, sharp));
+    // The lit side of the edge overshoots above its flat value.
+    CHECK(pixel_at(sharp_edge, 19, 10, 0) > 200);
+    CHECK(pixel_at(sharp_edge, 20, 10, 0) < 40);
+
+    // Alternate black/white columns: smoothing pulls the extremes inward.
+    Bitmap grain = solid(32, 32, 30, 30, 30);
+    for (int y = 0; y < 32; y++)
+        for (int x = 0; x < 32; x += 2)
+            for (int c = 0; c < 3; c++)
+                grain.pixels[(static_cast<size_t>(y) * 32 + x) * 4 + c] = static_cast<uint8_t>(225);
+    Bitmap smooth = grain;
+    ImageOps denoise;
+    denoise.denoise = 1.0f;
+    REQUIRE(process_image(smooth, denoise));
+    const int before = pixel_at(grain, 0, 0, 0), after = pixel_at(smooth, 0, 0, 0);
+    CHECK(std::abs(after - 128) < std::abs(before - 128));
+    CHECK(smooth.pixels != grain.pixels);
+}
+
+TEST_CASE("show-through lifts grey ghosts and keeps real ink") {
+    Bitmap page = solid(40, 40, 250, 250, 250);
+    // A faint ghost block and a solid ink block.
+    for (int y = 5; y < 20; y++)
+        for (int x = 5; x < 20; x++) {
+            uint8_t* p = &page.pixels[(static_cast<size_t>(y) * 40 + x) * 4];
+            p[0] = p[1] = p[2] = 190;
+        }
+    for (int y = 22; y < 36; y++)
+        for (int x = 22; x < 36; x++) {
+            uint8_t* p = &page.pixels[(static_cast<size_t>(y) * 40 + x) * 4];
+            p[0] = p[1] = p[2] = 30;
+        }
+    ImageOps ops;
+    ops.show_through = 1.0f;
+    REQUIRE(process_image(page, ops));
+    CHECK(pixel_at(page, 10, 10, 0) > 200);      // the ghost fades
+    CHECK(pixel_at(page, 28, 28, 0) < 40);       // ink survives
+}
+
+TEST_CASE("redaction covers its box exactly and survives a later tone pass") {
+    Bitmap page = solid(40, 40, 20, 20, 20);
+    ImageOps ops;
+    ops.redact_count = 1;
+    ops.redact[0][0] = 0.25f;
+    ops.redact[0][1] = 0.25f;
+    ops.redact[0][2] = 0.5f;
+    ops.redact[0][3] = 0.5f;
+    REQUIRE(process_image(page, ops));
+    CHECK(pixel_at(page, 10, 10, 0) == 255);        // inside the box
+    CHECK(pixel_at(page, 9, 10, 0) == 20);          // one pixel left of it
+    CHECK(pixel_at(page, 20, 20, 0) == 20);         // one past its right edge
+    CHECK(pixel_at(page, 10, 10, 3) == 255);        // opaque, so it cannot be read through
+
+    // The same box with a contrast pass on top: the cover still wins.
+    Bitmap toned = solid(40, 40, 20, 20, 20);
+    ImageOps both = ops;
+    both.contrast = 1.0f;
+    REQUIRE(process_image(toned, both));
+    CHECK(pixel_at(toned, 10, 10, 0) == 255);
+
+    // A bad box is rejected without touching the page (F11).
+    Bitmap untouched = solid(8, 8, 90, 90, 90);
+    const Bitmap before = untouched;
+    ImageOps bad;
+    bad.redact_count = 1;
+    bad.redact[0][0] = 0.6f;
+    bad.redact[0][2] = 0.4f;
+    bad.redact[0][3] = 0.5f;
+    CHECK(process_image(untouched, bad).code == Error::invalid_argument);
+    CHECK(untouched.pixels == before.pixels);
+
+    // A box that reaches past the frame is clipped, not rejected.
+    Bitmap clipped = solid(10, 10, 40, 40, 40);
+    ImageOps edge;
+    edge.redact_count = 1;
+    edge.redact[0][0] = 0.5f;
+    edge.redact[0][1] = 0.0f;
+    edge.redact[0][2] = 2.0f;
+    edge.redact[0][3] = 1.0f;
+    REQUIRE(process_image(clipped, edge));
+    CHECK(pixel_at(clipped, 0, 5, 0) == 40);
+    CHECK(pixel_at(clipped, 9, 5, 0) == 255);
+}
+
+TEST_CASE("presets set the tools they name and keep the geometry") {
+    ImageOps base;
+    base.rotation = 90;
+    base.crop_x0 = 0.1f;
+    base.crop_y1 = 0.9f;
+    base.quad[0] = 0.05f;
+
+    const ImageOps receipt = edit_preset_ops(base, EditPreset::receipt);
+    CHECK(receipt.rotation == 90);
+    CHECK(receipt.crop_x0 == 0.1f);
+    CHECK(receipt.quad[0] == 0.05f);
+    CHECK(receipt.clear_shadow);
+    CHECK(receipt.sharpen > 0.0f);
+    CHECK(receipt.contrast > 0.0f);
+
+    // A photo preset leaves the colour and lighting alone.
+    const ImageOps photo = edit_preset_ops(base, EditPreset::photo);
+    CHECK_FALSE(photo.clear_shadow);
+    CHECK_FALSE(photo.enhance);
+    CHECK_FALSE(photo.autocrop);
+    CHECK(photo.output_mode == OutputMode::color);
+
+    // Book pages suppress show-through; ID cards correct a colour cast.
+    CHECK(edit_preset_ops(base, EditPreset::book).show_through > 0.0f);
+    CHECK(edit_preset_ops(base, EditPreset::id_card).auto_white_balance);
+
+    // Re-applying a preset over its own output is stable.
+    const ImageOps once = edit_preset_ops(base, EditPreset::whiteboard);
+    const ImageOps twice = edit_preset_ops(once, EditPreset::whiteboard);
+    CHECK(twice.contrast == once.contrast);
+    CHECK(twice.strength == once.strength);
+    CHECK(twice.gamma == once.gamma);
+
+    // The document preset is the neutral recipe Auto uses.
+    const ImageOps document = edit_preset_ops(base, EditPreset::document);
+    CHECK(document.contrast == 0.0f);
+    CHECK(document.gamma == 1.0f);
+    CHECK(document.output_mode == OutputMode::color);
+}
+
 TEST_CASE("paper-filled page with large graphics stays one full-frame region") {
     // The border colour is the paper itself, so the mask is inverted: the page
     // is the content and the ink blocks must not become separate documents.

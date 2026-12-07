@@ -33,6 +33,23 @@ struct ImageOps {
     // Final conversion, applied after the crop. `color` leaves the page alone.
     OutputMode output_mode = OutputMode::color;
 
+    // Tone and detail tools. Each is neutral at its default, so an old caller
+    // that leaves them alone renders exactly what it did before.
+    float contrast = 0.0f;       // -1..1 around mid-grey; 0 leaves it alone
+    float gamma = 1.0f;          // 0.2..5; >1 brightens midtones
+    float sharpen = 0.0f;        // 0..1 unsharp amount for text
+    float denoise = 0.0f;        // 0..1 edge-preserving smoothing
+    float show_through = 0.0f;   // 0..1 suppression of ink from the reverse side
+    bool auto_white_balance = false;  // neutralise a colour cast
+    // -1..1 per channel on top of the auto pass, for a manual colour correction.
+    float white_balance_r = 0.0f, white_balance_g = 0.0f, white_balance_b = 0.0f;
+    bool flip_horizontal = false;
+    bool flip_vertical = false;
+    // Redaction boxes, normalized in the output frame (after the crop). Each is
+    // filled with white last, so no later tone pass can lift the cover.
+    int redact_count = 0;
+    float redact[16][4] = {};
+
     bool has_region() const { return region_x1 > region_x0 && region_y1 > region_y0; }
     bool has_crop() const { return crop_x1 > crop_x0 && crop_y1 > crop_y0; }
     // True when any field is set, even if the rect is inverted: an inverted
@@ -50,11 +67,22 @@ struct ImageOps {
     }
 };
 
-// Applies the enabled steps in a fixed order: rotate, quad, region, autocrop,
-// clear_shadow, enhance, brightness, crop, output mode. Returns an error only
-// when the result would be empty. The optional stop token is checked between
-// stages and inside the wide passes, so a batch cancels within one stage.
+// Applies the enabled steps in a fixed order: rotate, flip, quad, region,
+// autocrop, clear_shadow, enhance, white balance, denoise, show-through,
+// brightness, contrast, gamma, sharpen, crop, output mode, redact. Returns an
+// error only when the result would be empty. The optional stop token is checked
+// between stages and inside the wide passes, so a batch cancels within one stage.
 Status process_image(Bitmap& bitmap, const ImageOps& ops, std::stop_token stop = {});
+
+// Named starting points for the editor. Each returns `base` with its cleaning
+// and tone tools replaced; geometry (rotation, corners, crop) is kept.
+enum class EditPreset { none, document, receipt, whiteboard, book, id_card, photo };
+ImageOps edit_preset_ops(const ImageOps& base, EditPreset preset);
+
+// Fills each normalized rectangle with opaque white. Rectangles outside the
+// frame are clipped; an inverted or non-finite one is rejected before any
+// pixel changes.
+Status apply_redactions(Bitmap& bitmap, const float (*rects)[4], int count);
 
 // Warps the quadrilateral (four normalized corners, clockwise from the top
 // left) onto a straight rectangle of the same average side lengths. Rejects
@@ -77,5 +105,8 @@ Status rotate_image(Bitmap& bitmap, int degrees);
 // canvas by the rotated bounding box; uncovered corners take the nearest
 // border colour. Used for deskew.
 Status rotate_fine(Bitmap& bitmap, float degrees);
+
+// Mirrors the pixels in place. Both flags can be set at once.
+void flip_image(Bitmap& bitmap, bool horizontal, bool vertical);
 
 }  // namespace jocasta

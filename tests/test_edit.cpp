@@ -134,6 +134,22 @@ TEST_CASE("image ops and recipe convert without losing a setting") {
     std::copy(quad, quad + 8, ops.quad);
     ops.deskew_degrees = -0.6f;
     ops.output_mode = OutputMode::black_white;
+    ops.contrast = 0.3f;
+    ops.gamma = 1.4f;
+    ops.sharpen = 0.5f;
+    ops.denoise = 0.25f;
+    ops.show_through = 0.75f;
+    ops.auto_white_balance = true;
+    ops.white_balance_r = -0.2f;
+    ops.white_balance_g = 0.1f;
+    ops.white_balance_b = 0.3f;
+    ops.flip_horizontal = true;
+    ops.flip_vertical = true;
+    ops.redact_count = 1;
+    ops.redact[0][0] = 0.2f;
+    ops.redact[0][1] = 0.1f;
+    ops.redact[0][2] = 0.5f;
+    ops.redact[0][3] = 0.6f;
 
     const EditRecipe recipe = recipe_from_image_ops(ops);
     const ImageOps back = image_ops_from_recipe(recipe);
@@ -150,6 +166,19 @@ TEST_CASE("image ops and recipe convert without losing a setting") {
     CHECK(back.quad[7] == doctest::Approx(0.95f));
     CHECK(back.deskew_degrees == doctest::Approx(-0.6f));
     CHECK(back.output_mode == OutputMode::black_white);
+    CHECK(back.contrast == doctest::Approx(0.3f));
+    CHECK(back.gamma == doctest::Approx(1.4f));
+    CHECK(back.sharpen == doctest::Approx(0.5f));
+    CHECK(back.denoise == doctest::Approx(0.25f));
+    CHECK(back.show_through == doctest::Approx(0.75f));
+    CHECK(back.auto_white_balance);
+    CHECK(back.white_balance_r == doctest::Approx(-0.2f));
+    CHECK(back.white_balance_b == doctest::Approx(0.3f));
+    CHECK(back.flip_horizontal);
+    CHECK(back.flip_vertical);
+    CHECK(back.redact_count == 1);
+    CHECK(back.redact[0][0] == doctest::Approx(0.2f));
+    CHECK(back.redact[0][3] == doctest::Approx(0.6f));
     // Every mode name round trips; an unknown name falls back to colour.
     for (OutputMode mode : {OutputMode::color, OutputMode::enhanced, OutputMode::gray,
                             OutputMode::black_white, OutputMode::ink_saver})
