@@ -89,6 +89,7 @@ static void handle_events(app *a) {
                 break;
             case JN_EVENT_THUMB_READY:
                 app_thumb_ready(a, ev->document_id);
+                app_thumb_forget(a, ev->document_id);
                 break;
             case JN_EVENT_INDEX_DONE:
                 if (!a->importing) app_trigger_search(a);
@@ -106,14 +107,13 @@ static void handle_events(app *a) {
                 app_scan_events(a, ev);
                 break;
             case JN_EVENT_EDIT_DONE: {
-                // An open tab holds the previous version; close it so the next
-                // open resolves the render. The list and stats change too.
-                if (a->edit_save_gen && ev->generation == a->edit_save_gen) a->edit_save_gen = 0;
+                // Keep the viewer open: the tab reopens its view on the next
+                // frame so the render shows in place.
                 for (int k = 0; k < a->ntab; k++) {
-                    if (a->tabs[k].doc_id == ev->document_id) {
-                        app_close_tab(a, k);
-                        break;
-                    }
+                    if (a->tabs[k].doc_id != ev->document_id) continue;
+                    a->tabs[k].reopen = true;
+                    a->tabs[k].meta_loaded = false;
+                    break;
                 }
                 app_refresh_lists(a);
                 a->stats_loaded = false;
@@ -160,7 +160,7 @@ static void handle_events(app *a) {
 static bool any_dialog_open(const app *a) {
     return a->dlg_edit || a->dlg_bulk || a->dlg_newcat || a->dlg_settings || a->dlg_help ||
            a->dlg_rules || a->dlg_integrity || a->dlg_audit || a->dlg_about || a->dlg_print ||
-           a->dlg_scan || a->dlg_edit_image || a->palette_open;
+           a->dlg_scan || a->palette_open;
 }
 
 static void handle_shortcuts(cui_ctx *ui, app *a) {

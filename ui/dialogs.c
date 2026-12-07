@@ -633,7 +633,6 @@ void dialogs_draw(cui_ctx *ui, app *a) {
     audit_dialog(ui, a);
     print_dialog_draw(ui, a);
     scan_dialog_draw(ui, a);
-    edit_image_dialog_draw(ui, a);
 }
 
 void commands_draw(cui_ctx *ui, app *a) {

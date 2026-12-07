@@ -76,6 +76,7 @@ typedef struct doc_tab {
     jn_id m_cat;
     int m_revision;        /* 0 = showing the original */
     bool show_original;    /* viewer override for an edited document */
+    bool reopen;           /* the render changed: reopen the view before drawing */
 } doc_tab;
 
 typedef struct thumb_entry {
@@ -289,11 +290,15 @@ typedef struct app {
     bool scan_pdf_per_page;        /* one PDF per page instead of a single file */
     float scan_sensitivity;        /* how faint a sheet edge detection accepts */
 
-    /* Image edit dialog: a cleaned copy is saved as a new document. */
-    bool dlg_edit_image;
+    /* Image edit panel: lives in the viewer beside the metadata. Every change
+       shows in the page area at once and is saved once the pointer is up, so
+       there is no Apply step. */
     jn_id edit_image_id;
     char edit_image_path[1024];
     jn_image_ops edit_image_ops;
+    jn_image_ops edit_image_saved_ops;   /* what the last save persisted */
+    float edit_image_saved_quad[8];
+    bool edit_image_saved_warp;
     cui_texture edit_image_tex;
     int edit_image_w, edit_image_h;
     bool edit_image_dirty;         /* the preview no longer matches the ops */
@@ -310,7 +315,6 @@ typedef struct app {
     int edit_image_corner_key;     /* corner selected by keyboard, 0..3 */
     int edit_image_preset;         /* 0 document .. 5 photo, shown by the picker */
     bool edit_image_auto;          /* the cleaning amounts are the defaults */
-    uint64_t edit_save_gen;        /* generation of the pending save, 0 for none */
     uint64_t edit_image_preview_gen; /* async preview request, 0 when idle */
     uint64_t edit_image_async_gen;   /* async source request for crop/straighten */
     /* Undo/redo for the editor: a snapshot of the ops and corners after each
@@ -326,10 +330,6 @@ typedef struct app {
     bool edit_image_show_before;
     int edit_image_redact_drag;
     float edit_image_redact_box[4];
-    /* Luma histogram of the cleaned preview, 64 buckets, refreshed with the
-       texture. The preview bitmap is the only CPU copy the UI holds. */
-    unsigned edit_image_histogram[64];
-    bool edit_image_histogram_ready;
 
     char toast[256];
     int toast_tone;
@@ -349,6 +349,7 @@ typedef struct app {
     bool show_sidebar;
     bool show_preview;
     bool viewer_details;
+    int viewer_panel;      /* 0 metadata, 1 edit */
     int page_strip_start;
     bool drop_target;
     char last_path[1024];
@@ -406,6 +407,7 @@ void app_tick_search(app *a);
 bool app_thumb_should_try(app *a, jn_id id);
 void app_thumb_missing(app *a, jn_id id);
 void app_thumb_ready(app *a, jn_id id);
+void app_thumb_forget(app *a, jn_id id);
 void app_thumb_reset(app *a);
 void app_open_settings(app *a);
 void app_switch_library(app *a, const char *root);
@@ -465,9 +467,18 @@ void scan_dialog_draw(cui_ctx *ui, app *a);
 void app_scan_events(app *a, const jn_event *ev);
 
 /* dialog_image_edit.c ------------------------------------------------------ */
-/* Opens the editor for a stored image; edits are saved as a new document. */
-void dialog_open_image_edit(app *a, jn_id id);
-void edit_image_dialog_draw(cui_ctx *ui, app *a);
+/* Loads `id` into the editor and selects the Edit tab beside the metadata. */
+void edit_panel_open(app *a, jn_id id);
+/* Draws the Edit tab's tools in the viewer's right column. */
+void edit_panel_draw(cui_ctx *ui, app *a, doc_tab *t);
+/* Draws the editor's stage (crop, straighten, redact or the live result). */
+void edit_panel_stage(cui_ctx *ui, app *a, doc_tab *t);
+/* Drops the preview textures and the pending requests. */
+void edit_panel_close(cui_ctx *ui, app *a);
+/* Persists the current ops to the document. */
+void edit_panel_apply(app *a);
+/* True when the ops differ from the last saved ones. */
+bool edit_panel_unsaved(const app *a);
 void commands_draw(cui_ctx *ui, app *a);
 /* Shared by the dialogs: category labels and id lookup. */
 void categories_options(app *a, const char *const **items, int *count, jn_id **ids, int include_none,

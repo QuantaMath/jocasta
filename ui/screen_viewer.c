@@ -95,7 +95,7 @@ static void viewer_details_draw(cui_ctx *ui, app *a, doc_tab *t) {
             t->meta_failed = true;
         }
     }
-    cui_column(ui, .width = CUI_PX(320), .height = CUI_FILL, .pad = 12, .gap = 8,
+    cui_column(ui, .width = CUI_FILL, .height = CUI_FILL, .pad = 12, .gap = 8,
                .scroll_y = true, .bg = CUI_COLOR_SURFACE_MUTED, .border = 1,
                .border_color = CUI_COLOR_BORDER, .radius = 10) {
         cui_label(ui, "Metadata");
@@ -205,6 +205,16 @@ static void viewer_details_draw(cui_ctx *ui, app *a, doc_tab *t) {
 
 void viewer_draw(cui_ctx *ui, app *a, doc_tab *t) {
     int nav_step = 0;
+    // An edit finished: reopen so the view resolves the new render.
+    if (t->reopen) {
+        t->reopen = false;
+        viewer_reopen(ui, a, t);
+    }
+    // The editor belongs to one document; follow the active tab.
+    if (a->viewer_panel == 1 && a->edit_image_id != t->doc_id) {
+        if (strncmp(t->mime, "image/", 6) == 0) edit_panel_open(a, t->doc_id);
+        else a->viewer_panel = 0;
+    }
     viewer_poll(t, a);
     float dpi = cui_dpi_scale(ui);
     cui_row(ui, .width = CUI_FILL, .height = CUI_FILL, .gap = 8) {
@@ -270,8 +280,15 @@ void viewer_draw(cui_ctx *ui, app *a, doc_tab *t) {
                 if (cui_checkbox(ui, T("Scroll"), &cont)) t->continuous = cont;
                 if (strncmp(t->mime, "image/", 6) == 0 &&
                     cui_button(ui, "Edit", .icon = CUI_ICON_PENCIL, .size = CUI_SIZE_SM,
+                               .selected = a->viewer_details && a->viewer_panel == 1 &&
+                                           a->edit_image_id == t->doc_id,
                                .tooltip = T("Crop, enhance and clear shadows"))) {
-                    dialog_open_image_edit(a, t->doc_id);
+                    if (a->viewer_panel == 1 && a->viewer_details && a->edit_image_id == t->doc_id) {
+                        a->viewer_panel = 0;
+                    } else {
+                        edit_panel_open(a, t->doc_id);
+                    }
+                    app_save_view_prefs(a);
                 }
                 if (t->m_revision > 0) {
                     bool original = t->show_original;
@@ -337,7 +354,9 @@ void viewer_draw(cui_ctx *ui, app *a, doc_tab *t) {
                 }
             }
 
-            if (t->continuous) {
+            if (a->viewer_details && a->viewer_panel == 1 && a->edit_image_id == t->doc_id)
+                edit_panel_stage(ui, a, t);
+            else if (t->continuous) {
                 viewer_canvas_continuous(ui, a, t);
             } else {
                 viewer_canvas_single(ui, a, t);
@@ -371,7 +390,22 @@ void viewer_draw(cui_ctx *ui, app *a, doc_tab *t) {
                 if (dpi > 1.01f) cui_textf(ui, "· %.1fx display", dpi);
             }
         }
-        if (a->viewer_details) viewer_details_draw(ui, a, t);
+        if (a->viewer_details) {
+            cui_column(ui, .width = CUI_PX(320), .height = CUI_FILL, .gap = 8) {
+                const char *tabs[2] = {T("Metadata"), T("Edit")};
+                int panel = a->viewer_panel;
+                if (cui_segmented(ui, "viewer-panel", tabs, 2, &panel, .full_width = true) &&
+                    panel != a->viewer_panel) {
+                    a->viewer_panel = panel;
+                    if (panel == 1) {
+                        if (strncmp(t->mime, "image/", 6) == 0) edit_panel_open(a, t->doc_id);
+                        else app_notify(a, T("Only images can be edited"), CUI_TONE_WARNING);
+                    }
+                }
+                if (a->viewer_panel == 1 && a->edit_image_id == t->doc_id) edit_panel_draw(ui, a, t);
+                else viewer_details_draw(ui, a, t);
+            }
+        }
     }
     if (nav_step) app_nav_doc(a, nav_step);
 }

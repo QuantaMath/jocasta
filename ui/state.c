@@ -446,6 +446,17 @@ static void doom(app *a, cui_texture tex) {
     else cui_image_destroy(cui_app_ui(a->window), tex);
 }
 
+/* Drops the cached texture so the next draw reloads the file that was just
+ * rewritten; the event only says "ready", not which revision. */
+void app_thumb_forget(app *a, jn_id id) {
+    for (int i = 0; i < a->nthumbs; i++) {
+        if (a->thumbs[i].id != id) continue;
+        doom(a, a->thumbs[i].tex);
+        a->thumbs[i] = a->thumbs[--a->nthumbs];
+        return;
+    }
+}
+
 void app_open_doc(app *a, jn_id id) {
     for (int i = 0; i < a->ntab; i++) {
         if (a->tabs[i].doc_id == id) {
@@ -651,7 +662,7 @@ void app_switch_library(app *a, const char *root) {
     a->preview_id = 0;
     a->cursor = -1;
     a->undo.valid = false;
-    a->edit_save_gen = 0;   // its event belongs to the library being left
+    a->edit_image_id = 0;
     jn_status st = jn_switch_library(a->lib, root);
     if (st.code != JN_OK) {
         app_notify(a, st.msg, CUI_TONE_DANGER);
@@ -931,4 +942,11 @@ void app_free(app *a) {
     doom(a, a->scan_tex);
     a->scan_tex = 0;
     a->scan_tex_page = -1;
+    doom(a, a->edit_image_tex);
+    a->edit_image_tex = 0;
+    doom(a, a->edit_image_src_tex);
+    a->edit_image_src_tex = 0;
+    a->edit_image_id = 0;
+    a->edit_image_preview_gen = 0;
+    a->edit_image_async_gen = 0;
 }

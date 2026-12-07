@@ -1,6 +1,7 @@
-// Image editor: straighten a photographed page, crop, auto-crop, shadow
-// removal, enhance, brightness and the output mode. Saving applies the edit in
-// place: the original stays on disk and the document points at the render.
+// Image editor: a tab beside the metadata in the viewer. The page area shows
+// the cleaned result while the tools change it, and the ops are saved in place
+// as soon as the pointer is up. The original stays on disk; Revert puts the
+// document back on it.
 #include "ui.h"
 
 #include <math.h>
@@ -50,55 +51,73 @@ static void edit_history_init(app *a);
 static void edit_history_push(app *a);
 static void edit_history_commit(app *a, bool commit);
 
-void dialog_open_image_edit(app *a, jn_id id) {
-    a->dlg_edit_image = false;
+void edit_panel_open(app *a, jn_id id) {
     jn_doc doc;
     if (jn_get_doc(a->lib, id, &doc).code != JN_OK) return;
     if (strncmp(doc.mime, "image/", 6) != 0) {
         app_notify(a, T("Only images can be edited"), CUI_TONE_WARNING);
         return;
     }
-    if (jn_doc_path(a->lib, id, a->edit_image_path, sizeof a->edit_image_path).code != JN_OK) {
-        app_notify(a, T("The stored image is missing"), CUI_TONE_DANGER);
-        return;
+    if (a->edit_image_id != id) {
+        if (jn_doc_path(a->lib, id, a->edit_image_path, sizeof a->edit_image_path).code != JN_OK) {
+            app_notify(a, T("The stored image is missing"), CUI_TONE_DANGER);
+            return;
+        }
+        edit_release_texture(a);
+        edit_release_src(a);
+        a->edit_image_id = id;
+        memset(&a->edit_image_ops, 0, sizeof a->edit_image_ops);
+        a->edit_image_ops.strength = 0.6f;
+        a->edit_image_ops.enhance_strength = 0.6f;
+        a->edit_image_ops.gamma = 1.0f;   /* neutral; 0 would clamp the slider */
+        // Auto starts on, so the first preview shows the cleaned page instead
+        // of the raw photo; the switches stay live once Auto is turned off.
+        a->edit_image_ops.clear_shadow = true;
+        a->edit_image_ops.enhance = true;
+        a->edit_image_rect = (cui_rect){0};
+        edit_quad_full(a->edit_image_quad);
+        a->edit_image_warp = false;
+        a->edit_image_corner = -1;
+        a->edit_image_corner_key = 0;
+        a->edit_image_preset = 0;
+        a->edit_image_crop_aspect = 0.0f;
+        a->edit_image_show_before = false;
+        a->edit_image_redact_drag = 0;
+        a->edit_image_auto = true;
+        a->edit_image_preview_gen = 0;
+        a->edit_image_async_gen = 0;
+        a->edit_image_saved_ops = a->edit_image_ops;
+        memcpy(a->edit_image_saved_quad, a->edit_image_quad, sizeof a->edit_image_quad);
+        a->edit_image_saved_warp = false;
+        edit_history_init(a);
     }
-    edit_release_texture(a);
-    edit_release_src(a);
-    a->edit_image_id = id;
-    memset(&a->edit_image_ops, 0, sizeof a->edit_image_ops);
-    a->edit_image_ops.strength = 0.6f;
-    a->edit_image_ops.enhance_strength = 0.6f;
-    a->edit_image_ops.gamma = 1.0f;   /* neutral; 0 would clamp the slider */
-    // Auto starts on, so the first preview shows the cleaned page instead of
-    // the raw photo; the switches stay live once Auto is turned off.
-    a->edit_image_ops.clear_shadow = true;
-    a->edit_image_ops.enhance = true;
     a->edit_image_dirty = true;
     a->edit_image_src_dirty = true;
     a->edit_image_failed = false;
     a->edit_image_mode = 0;
-    a->edit_image_rect = (cui_rect){0};
-    edit_quad_full(a->edit_image_quad);
-    a->edit_image_warp = false;
-    a->edit_image_corner = -1;
-    a->edit_image_corner_key = 0;
-    a->edit_image_preset = 0;
-    a->edit_image_crop_aspect = 0.0f;
-    a->edit_image_show_before = false;
-    a->edit_image_redact_drag = 0;
-    a->edit_image_histogram_ready = false;
-    a->edit_image_auto = true;
+    a->viewer_details = true;
+    a->viewer_panel = 1;
+}
+
+void edit_panel_close(cui_ctx *ui, app *a) {
+    (void)ui;
+    edit_release_texture(a);
+    edit_release_src(a);
+    a->edit_image_id = 0;
     a->edit_image_preview_gen = 0;
     a->edit_image_async_gen = 0;
-    edit_history_init(a);
-    a->dlg_edit_image = true;
+    a->edit_image_failed = false;
 }
 
 // Decodes the page once and keeps the corners usable: the crop and straighten
 // views both draw this untouched image so their handles map straight onto the
 // normalized fields. The cleaned preview is a second, smaller texture.
 static bool edit_ensure_src(cui_ctx *ui, app *a) {
-    if (!a->edit_image_src_dirty && (a->edit_image_src_tex || a->edit_image_failed)) return a->edit_image_src_tex != 0;
+    // A request in flight must still be polled after `dirty` clears, even when
+    // the previous texture is still on screen.
+    if (!a->edit_image_src_dirty && !a->edit_image_async_gen &&
+        (a->edit_image_src_tex || a->edit_image_failed))
+        return a->edit_image_src_tex != 0;
     jn_scan_page page;
     memset(&page, 0, sizeof page);
     snprintf(page.path, sizeof page.path, "%s", a->edit_image_path);
@@ -146,7 +165,10 @@ static bool edit_ensure_src(cui_ctx *ui, app *a) {
 // Returns true when the texture changed, so the caller can ask for the frame
 // that shows it.
 static bool edit_ensure_preview(cui_ctx *ui, app *a) {
-    if (!a->edit_image_dirty && (a->edit_image_tex || a->edit_image_failed)) return false;
+    // Same trap as above: keep polling while a request is outstanding.
+    if (!a->edit_image_dirty && !a->edit_image_preview_gen &&
+        (a->edit_image_tex || a->edit_image_failed))
+        return false;
     // Crop, straighten and redact draw the source texture, so the cleaned
     // preview is only worth building once it can be seen. Redact draws the
     // cleaned page, so a box is placed on the page the user will get.
@@ -191,15 +213,6 @@ static bool edit_ensure_preview(cui_ctx *ui, app *a) {
     a->edit_image_tex = cui_image_create(ui, bitmap.width, bitmap.height, bitmap.pixels);
     a->edit_image_w = bitmap.width;
     a->edit_image_h = bitmap.height;
-    a->edit_image_histogram_ready = false;
-    memset(a->edit_image_histogram, 0, sizeof a->edit_image_histogram);
-    const size_t pixels = (size_t)bitmap.width * (size_t)bitmap.height;
-    for (size_t i = 0; i < pixels; i++) {
-        const uint8_t *p = &bitmap.pixels[i * 4];
-        const unsigned l = (unsigned)((p[0] * 77 + p[1] * 150 + p[2] * 29) >> 8);
-        a->edit_image_histogram[l / 4]++;
-    }
-    a->edit_image_histogram_ready = pixels > 0;
     return true;
 }
 
@@ -217,7 +230,7 @@ static void edit_history_init(app *a) {
 static void edit_history_push(app *a) { edit_history_commit(a, true); }
 
 // `commit` false skips the snapshot: a slider drag rewrites the ops every
-// frame, and one drag should cost one undo step. The dialog passes
+// frame, and one drag should cost one undo step. The panel passes
 // `!cui_mouse_down`, so the release records the final value.
 static void edit_history_commit(app *a, bool commit) {
     if (!commit) return;
@@ -297,6 +310,33 @@ static void edit_rotate(app *a, int degrees) {
     edit_history_push(a);
 }
 
+// The preview follows every widget; only Apply writes to the library.
+bool edit_panel_unsaved(const app *a) {
+    return a->edit_image_ops.redact_count != a->edit_image_saved_ops.redact_count ||
+           memcmp(&a->edit_image_ops, &a->edit_image_saved_ops, sizeof a->edit_image_ops) != 0 ||
+           memcmp(a->edit_image_quad, a->edit_image_saved_quad, sizeof a->edit_image_quad) != 0 ||
+           a->edit_image_warp != a->edit_image_saved_warp;
+}
+
+void edit_panel_apply(app *a) {
+    if (a->edit_image_failed || !a->edit_image_id || !edit_panel_unsaved(a)) return;
+    jn_image_ops ops = a->edit_image_ops;
+    if (a->edit_image_warp) edit_quad_apply(&ops, a->edit_image_quad);
+    else edit_quad_zero(&ops);
+    // Replace in place: the original file stays untouched and Revert puts the
+    // document back on it.
+    uint64_t gen = 0;   // required by the API; the done event carries the id
+    jn_status st = jn_apply_image_ops(a->lib, a->edit_image_id, &ops, &gen);
+    (void)gen;
+    if (st.code != JN_OK) {
+        app_notify(a, st.msg, CUI_TONE_DANGER);
+        return;
+    }
+    a->edit_image_saved_ops = a->edit_image_ops;
+    memcpy(a->edit_image_saved_quad, a->edit_image_quad, sizeof a->edit_image_quad);
+    a->edit_image_saved_warp = a->edit_image_warp;
+}
+
 /* --- the straighten view: four corner handles over the untouched page ----- */
 
 static cui_rect edit_page_rect(cui_rect r, int iw, int ih) {
@@ -317,8 +357,6 @@ static int edit_corner_hit(cui_rect r, int iw, int ih, const float *quad, float 
     return best;
 }
 
-// Runs in the paint pass, so the page and its handles sit above the dialog
-// surface instead of under it.
 static void edit_paint_warp(cui_ctx *ui, cui_rect r, void *user) {
     app *a = user;
     cui_rect page = edit_page_rect(r, a->edit_image_src_w, a->edit_image_src_h);
@@ -341,11 +379,12 @@ static void edit_paint_warp(cui_ctx *ui, cui_rect r, void *user) {
     }
 }
 
-// Returns the corner the pointer is over, for the cursor; the dialog passes it
-// to the canvas so the handles light up.
-static void edit_draw_warp(cui_ctx *ui, app *a, float height) {
-    if (!edit_ensure_src(ui, a)) return;
-    cui_canvas_result cr = cui_canvas(ui, "edit-warp", CUI_FILL, CUI_PX(height), edit_paint_warp, a, 0);
+static void edit_draw_warp(cui_ctx *ui, app *a, cui_size height) {
+    if (!edit_ensure_src(ui, a)) {
+        cui_muted(ui, "Preparing the page…");
+        return;
+    }
+    cui_canvas_result cr = cui_canvas(ui, "edit-warp", CUI_FILL, height, edit_paint_warp, a, 0);
     cui_rect page = edit_page_rect(cr.rect, a->edit_image_src_w, a->edit_image_src_h);
     cui_vec2 m = cui_mouse_pos(ui);
     if (cr.hovered && cui_mouse_clicked(ui, CUI_MOUSE_LEFT)) {
@@ -369,8 +408,9 @@ static void edit_draw_warp(cui_ctx *ui, app *a, float height) {
     }
     if (!cui_mouse_down(ui, CUI_MOUSE_LEFT)) a->edit_image_corner = -1;
 
-    // Keyboard straightening (F15): 1..4 pick a corner, arrows nudge it and
-    // Shift makes the step coarse.
+    // Keyboard straightening: 1..4 pick a corner, arrows nudge it and Shift
+    // makes the step coarse. A focused control keeps the keys.
+    if (cui_wants_keyboard(ui)) return;
     if (cui_key_pressed(ui, CUI_KEY_1)) a->edit_image_corner_key = 0;
     if (cui_key_pressed(ui, CUI_KEY_2)) a->edit_image_corner_key = 1;
     if (cui_key_pressed(ui, CUI_KEY_3)) a->edit_image_corner_key = 2;
@@ -388,6 +428,7 @@ static void edit_draw_warp(cui_ctx *ui, app *a, float height) {
         a->edit_image_warp = true;
         a->edit_image_dirty = true;
     }
+    cui_muted(ui, "Drag the four corners, or press 1-4 and use the arrow keys.");
 }
 
 /* --- redact: drag a box over the cleaned page ---------------------------- */
@@ -399,7 +440,8 @@ static void edit_redact_box(const jn_image_ops *ops, int i, float *box) {
     box[3] = ops->redact_y1[i];
 }
 
-static void edit_paint_redact(cui_ctx *ui, cui_rect r, void *user) {    app *a = user;
+static void edit_paint_redact(cui_ctx *ui, cui_rect r, void *user) {
+    app *a = user;
     if (!a->edit_image_tex) return;
     cui_rect page = edit_page_rect(r, a->edit_image_w, a->edit_image_h);
     cui_draw_image(ui, a->edit_image_tex, page, (cui_rect){0, 0, 1, 1}, CUI_CORNERS(0),
@@ -419,12 +461,12 @@ static void edit_paint_redact(cui_ctx *ui, cui_rect r, void *user) {    app *a =
     }
 }
 
-static void edit_draw_redact(cui_ctx *ui, app *a, float height) {
+static void edit_draw_redact(cui_ctx *ui, app *a, cui_size height) {
     if (!a->edit_image_tex) {
         cui_muted(ui, "Preparing preview…");
         return;
     }
-    cui_canvas_result cr = cui_canvas(ui, "edit-redact", CUI_FILL, CUI_PX(height), edit_paint_redact, a, 0);
+    cui_canvas_result cr = cui_canvas(ui, "edit-redact", CUI_FILL, height, edit_paint_redact, a, 0);
     cui_rect page = edit_page_rect(cr.rect, a->edit_image_w, a->edit_image_h);
     if (page.w <= 0 || page.h <= 0) return;
     const cui_vec2 m = cui_mouse_pos(ui);
@@ -455,358 +497,350 @@ static void edit_draw_redact(cui_ctx *ui, app *a, float height) {
             edit_history_push(a);
         }
     }
+    cui_muted(ui, "Drag a box over anything that must not appear in the saved page.");
 }
 
-/* --- histogram: 64 luma buckets of the cleaned preview ------------------- */
-
-static void edit_paint_histogram(cui_ctx *ui, cui_rect r, void *user) {
-    app *a = user;
-    unsigned peak = 0;
-    for (int i = 0; i < 64; i++) peak = a->edit_image_histogram[i] > peak ? a->edit_image_histogram[i] : peak;
-    if (peak == 0 || r.w <= 0) return;
-    cui_draw_rect(ui, r, CUI_CORNERS(4), (cui_color){0, 0, 0, 25});
-    const float bar_w = r.w / 64.0f;
-    for (int i = 0; i < 64; i++) {
-        // Square root keeps the paper spike from flattening every other tone.
-        const float t = sqrtf((float)a->edit_image_histogram[i] / (float)peak);
-        const float h = t * (r.h - 2);
-        cui_draw_rect(ui, (cui_rect){r.x + i * bar_w, r.y + r.h - h, edit_max(1.0f, bar_w - 0.5f), h},
-                      CUI_CORNERS(0), (cui_color){120, 120, 128, 200});
-    }
-}
-
-static void edit_draw_histogram(cui_ctx *ui, app *a) {
-    if (!a->edit_image_histogram_ready) return;
-    cui_canvas(ui, "edit-histogram", CUI_FILL, CUI_PX(54), edit_paint_histogram, a, 0);
-}
-
-void edit_image_dialog_draw(cui_ctx *ui, app *a) {
-    if (!a->dlg_edit_image) {
-        // The header X, Esc and the scrim clear the flag without the footer.
-        if (a->edit_image_tex) edit_release_texture(a);
-        if (a->edit_image_src_tex) edit_release_src(a);
+// The crop handles live on the source texture, so the crop can be drawn while
+// the rest of the panel keeps its place.
+static void edit_draw_crop(cui_ctx *ui, app *a, cui_size height) {
+    if (!edit_ensure_src(ui, a)) {
+        cui_muted(ui, "Preparing the page…");
         return;
     }
-    if (!cui_dialog_begin(ui, T("Edit image"), &a->dlg_edit_image,
-                          &(cui_dialog_opts){.description = T("Saved in place; the original is kept and can be restored."),
-                                             .width = 1080, .resizable = true}))
-        return;
     jn_image_ops *ops = &a->edit_image_ops;
+    if (ops->crop_x1 > ops->crop_x0 && ops->crop_y1 > ops->crop_y0) {
+        a->edit_image_rect = (cui_rect){ops->crop_x0 * a->edit_image_src_w,
+                                        ops->crop_y0 * a->edit_image_src_h,
+                                        (ops->crop_x1 - ops->crop_x0) * a->edit_image_src_w,
+                                        (ops->crop_y1 - ops->crop_y0) * a->edit_image_src_h};
+    }
+    // A preset aspect only constrains the next drag; Free is 0.
+    if (cui_cropper_ex(ui, "edit-crop", a->edit_image_src_tex, a->edit_image_src_w,
+                       a->edit_image_src_h, &a->edit_image_rect,
+                       &(cui_cropper_opts){.width = CUI_FILL, .height = height,
+                                           .aspect = a->edit_image_crop_aspect})) {
+        ops->crop_x0 = a->edit_image_rect.x / (float)a->edit_image_src_w;
+        ops->crop_y0 = a->edit_image_rect.y / (float)a->edit_image_src_h;
+        ops->crop_x1 = (a->edit_image_rect.x + a->edit_image_rect.w) / (float)a->edit_image_src_w;
+        ops->crop_y1 = (a->edit_image_rect.y + a->edit_image_rect.h) / (float)a->edit_image_src_h;
+        a->edit_image_dirty = true;
+    }
+    cui_muted(ui, "Drag the handles; the rest of the image is removed.");
+}
 
-    cui_row(ui, .gap = 14, .width = CUI_FILL) {
-        cui_column(ui, .gap = 8, .width = CUI_FILL) {
-            if (a->edit_image_mode == 2) {
-                edit_draw_warp(ui, a, 340);
-                cui_muted(ui, "Drag the four corners, or press 1-4 and use the arrow keys.");
-            } else if (a->edit_image_mode == 3) {
-                edit_draw_redact(ui, a, 340);
-                cui_muted(ui, "Drag a box over anything that must not appear in the saved page.");
-            } else if (a->edit_image_mode == 1 && edit_ensure_src(ui, a)) {
-                if (ops->crop_x1 > ops->crop_x0 && ops->crop_y1 > ops->crop_y0) {
-                    a->edit_image_rect = (cui_rect){ops->crop_x0 * a->edit_image_src_w,
-                                                    ops->crop_y0 * a->edit_image_src_h,
-                                                    (ops->crop_x1 - ops->crop_x0) * a->edit_image_src_w,
-                                                    (ops->crop_y1 - ops->crop_y0) * a->edit_image_src_h};
-                }
-                // A preset aspect only constrains the next drag; Free is 0.
-                if (cui_cropper_ex(ui, "edit-crop", a->edit_image_src_tex, a->edit_image_src_w,
-                                   a->edit_image_src_h, &a->edit_image_rect,
-                                   &(cui_cropper_opts){.width = CUI_FILL, .height = CUI_PX(340),
-                                                       .aspect = a->edit_image_crop_aspect})) {
-                    ops->crop_x0 = a->edit_image_rect.x / (float)a->edit_image_src_w;
-                    ops->crop_y0 = a->edit_image_rect.y / (float)a->edit_image_src_h;
-                    ops->crop_x1 = (a->edit_image_rect.x + a->edit_image_rect.w) / (float)a->edit_image_src_w;
-                    ops->crop_y1 = (a->edit_image_rect.y + a->edit_image_rect.h) / (float)a->edit_image_src_h;
-                    a->edit_image_dirty = true;
-                }
-                cui_muted(ui, "Drag the handles; the rest of the image is removed.");
-            } else if (a->edit_image_show_before && a->edit_image_src_tex) {
-                // Before/after: the untouched page, same frame as the preview.
-                cui_image(ui, a->edit_image_src_tex, .width = CUI_FILL, .height = CUI_PX(340), .radius = 6);
-                cui_muted(ui, "Original, before the edits.");
-            } else if (a->edit_image_tex) {
-                cui_image(ui, a->edit_image_tex, .width = CUI_FILL, .height = CUI_PX(340), .radius = 6);
-                cui_muted(ui, a->edit_image_warp ? "Preview shows the straightened, cleaned page."
-                                                 : "Preview shows the cleaned page.");
-            } else if (a->edit_image_failed) {
-                cui_alert(ui, T("This image could not be opened"), .tone = CUI_TONE_DANGER, .dismissible = false);
-            } else {
-                cui_muted(ui, "Preparing preview…");
-            }
-            edit_draw_histogram(ui, a);
-        }
-        // The tool column scrolls: it has more controls than fit under the
-        // preview at this window height.
-        cui_scroll(ui, .id = "edit-tools", .width = CUI_PX(290), .height = CUI_PX(430)) {
-        cui_column(ui, .gap = 8, .width = CUI_PX(270)) {
-            cui_label(ui, "Rotation");
-            cui_row(ui, .gap = 6) {
-                if (cui_button(ui, "Left###edit-rot-l", .icon = CUI_ICON_REFRESH_CW, .size = CUI_SIZE_SM))
-                    edit_rotate(a, 270);
-                if (cui_button(ui, "Right###edit-rot-r", .icon = CUI_ICON_REFRESH_CW, .size = CUI_SIZE_SM))
-                    edit_rotate(a, 90);
-                char deg180[8];
-                i18n_number(180, deg180, sizeof deg180);
-                char label180[32];
-                snprintf(label180, sizeof label180, "%s###edit-rot-180", deg180);
-                if (cui_button(ui, label180, .size = CUI_SIZE_SM)) edit_rotate(a, 180);
-            }
-            bool show_before = a->edit_image_show_before;
-            if (cui_switch(ui, T("Show original"), &show_before)) {
-                a->edit_image_show_before = show_before;
-                // The comparison frame is the untouched decode; ask for it the
-                // first time it is needed.
-                if (show_before) {
-                    a->edit_image_src_dirty = true;
-                    edit_ensure_src(ui, a);
-                }
-            }
-            bool auto_mode = a->edit_image_auto;
-            if (cui_switch(ui, T("Auto"), &auto_mode)) {
-                a->edit_image_auto = auto_mode;
-                if (auto_mode) {
-                    // Auto is the neutral recipe: tone tools return to their
-                    // defaults so the preview matches the label.
-                    ops->strength = 0.6f;
-                    ops->enhance_strength = 0.6f;
-                    ops->brightness = 0.0f;
-                    ops->contrast = 0.0f;
-                    ops->gamma = 1.0f;
-                    ops->sharpen = 0.0f;
-                    ops->denoise = 0.0f;
-                    ops->show_through = 0.0f;
-                    ops->auto_white_balance = false;
-                    ops->clear_shadow = true;
-                    ops->enhance = true;
-                }
-                a->edit_image_dirty = true;
-            }
-            bool shadow = ops->clear_shadow != 0;
-            if (cui_switch(ui, T("Clear shadows"), &shadow)) {
-                ops->clear_shadow = shadow;
-                a->edit_image_dirty = true;
-            }
-            if (ops->clear_shadow && !a->edit_image_auto) {
-                // The core reads 0 as "use the default", so the slider stops
-                // just short of it; the switch turns the effect off.
-                float v = ops->strength;
-                if (cui_slider(ui, T("Shadow amount"), &v, 0.05f, 1.0f, .step = 0.05f, .show_value = true, .format = "%.2f") &&
-                    v != ops->strength) {
-                    ops->strength = v;
-                    a->edit_image_dirty = true;
-                }
-            }
-            bool enhance = ops->enhance != 0;
-            if (cui_switch(ui, T("Enhance contrast"), &enhance)) {
-                ops->enhance = enhance;
-                a->edit_image_dirty = true;
-            }
-            if (ops->enhance && !a->edit_image_auto) {
-                float v = ops->enhance_strength;
-                if (cui_slider(ui, T("Enhance amount"), &v, 0.05f, 1.0f, .step = 0.05f, .show_value = true, .format = "%.2f") &&
-                    v != ops->enhance_strength) {
-                    ops->enhance_strength = v;
-                    a->edit_image_dirty = true;
-                }
-            }
-            if (!a->edit_image_auto) {
-                // Slider units are -100..100 so the label reads like a camera's.
-                float v = ops->brightness * 100.0f;
-                if (cui_slider(ui, T("Brightness"), &v, -100.0f, 100.0f, .step = 1.0f, .show_value = true) &&
-                    v != ops->brightness * 100.0f) {
-                    ops->brightness = v / 100.0f;
-                    a->edit_image_dirty = true;
-                }
-            } else {
-                cui_muted(ui, "Auto picks the shadow, contrast and brightness amounts.");
-            }
-            if (!a->edit_image_auto) {
-                float v = ops->contrast * 100.0f;
-                if (cui_slider(ui, T("Contrast"), &v, -100.0f, 100.0f, .step = 1.0f, .show_value = true) &&
-                    v != ops->contrast * 100.0f) {
-                    ops->contrast = v / 100.0f;
-                    a->edit_image_dirty = true;
-                }
-                float g = ops->gamma;
-                if (cui_slider(ui, T("Gamma"), &g, 0.4f, 2.5f, .step = 0.05f, .show_value = true,
-                               .format = "%.2f") &&
-                    g != ops->gamma) {
-                    ops->gamma = g;
-                    a->edit_image_dirty = true;
-                }
-                float sh = ops->sharpen;
-                if (cui_slider(ui, T("Sharpen"), &sh, 0.0f, 1.0f, .step = 0.05f, .show_value = true) &&
-                    sh != ops->sharpen) {
-                    ops->sharpen = sh;
-                    a->edit_image_dirty = true;
-                }
-                float dn = ops->denoise;
-                if (cui_slider(ui, T("Denoise"), &dn, 0.0f, 1.0f, .step = 0.05f, .show_value = true) &&
-                    dn != ops->denoise) {
-                    ops->denoise = dn;
-                    a->edit_image_dirty = true;
-                }
-                float st = ops->show_through;
-                if (cui_slider(ui, T("Show-through"), &st, 0.0f, 1.0f, .step = 0.05f, .show_value = true) &&
-                    st != ops->show_through) {
-                    ops->show_through = st;
-                    a->edit_image_dirty = true;
-                }
-                bool balance = ops->auto_white_balance != 0;
-                if (cui_switch(ui, T("Auto white balance"), &balance)) {
-                    ops->auto_white_balance = balance;
-                    a->edit_image_dirty = true;
-                }
-            }
-            cui_row(ui, .gap = 6) {
-                if (cui_button(ui, "Flip###edit-flip-h", .icon = CUI_ICON_ARROW_LEFT, .size = CUI_SIZE_SM,
-                               .tooltip = T("Mirror left to right"))) {
-                    ops->flip_horizontal = !ops->flip_horizontal;
-                    a->edit_image_dirty = true;
-                }
-                if (cui_button(ui, "Flip###edit-flip-v", .icon = CUI_ICON_ARROW_UP, .size = CUI_SIZE_SM,
-                               .tooltip = T("Mirror top to bottom"))) {
-                    ops->flip_vertical = !ops->flip_vertical;
-                    a->edit_image_dirty = true;
-                }
-            }
-            {
-                const char *modes[5] = {T("Colour"), T("Enhanced"), T("Grey"), T("Black & white"),
-                                        T("Ink saver")};
-                int mode = ops->output_mode;
-                if (cui_select(ui, "Output###edit-mode", modes, 5, &mode, .label = T("Output"))) {
-                    ops->output_mode = mode;
-                    a->edit_image_dirty = true;
-                }
-            }
-            bool autocrop = ops->autocrop != 0;
-            if (cui_switch(ui, T("Auto-crop the border"), &autocrop)) {
-                ops->autocrop = autocrop;
-                a->edit_image_dirty = true;
-            }
-            cui_separator(ui);
-            {
-                // Presets: one click sets the tools a page type needs. The
-                // geometry (corners, crop, flips) is left alone.
-                static const char *const preset_keys[] = {"Document", "Receipt", "Whiteboard",
-                                                          "Book page", "ID card", "Photo"};
-                const char *presets[6];
-                for (int i = 0; i < 6; i++) presets[i] = T(preset_keys[i]);
-                int picked = a->edit_image_preset;
-                if (cui_select(ui, "Preset###edit-preset", presets, 6, &picked, .label = T("Preset"))) {
-                    if (picked >= 0 && picked < 6) {
-                        a->edit_image_preset = picked;
-                        edit_apply_preset(a, picked + 1);   /* JN_PRESET_DOCUMENT is 1 */
-                    }
-                }
-            }
-            bool crop_mode = a->edit_image_mode == 1;
-            if (cui_button(ui, crop_mode ? "Done cropping###edit-crop-toggle" : "Crop…###edit-crop-toggle",
-                           .icon = CUI_ICON_PENCIL, .size = CUI_SIZE_SM,
-                           .variant = crop_mode ? CUI_BUTTON_PRIMARY : CUI_BUTTON_SECONDARY)) {
-                a->edit_image_mode = crop_mode ? 0 : 1;
-                // Crop handles sit on the warped frame, so the source has to
-                // be rebuilt whenever the corners may have moved.
-                if (!crop_mode) a->edit_image_src_dirty = true;
-                a->edit_image_dirty = true;
-            }
-            if (crop_mode) {
-                // Common paper shapes; Free keeps the handles unconstrained.
-                static const char *const shape_keys[] = {"Free", "A4", "Letter", "1:1", "4:3", "ID-1"};
-                const char *shapes[6];
-                for (int i = 0; i < 6; i++) shapes[i] = T(shape_keys[i]);
-                static const float ratios[] = {0.0f, 210.0f / 297.0f, 8.5f / 11.0f, 1.0f, 4.0f / 3.0f, 85.6f / 54.0f};
-                int shape = 0;
-                for (int i = 1; i < 6; i++)
-                    if (fabsf(a->edit_image_crop_aspect - ratios[i]) < 0.001f) shape = i;
-                if (cui_select(ui, "Shape###edit-crop-aspect", shapes, 6, &shape, .label = T("Crop presets")))
-                    a->edit_image_crop_aspect = ratios[shape];
-            }
-            bool warp_mode = a->edit_image_mode == 2;
-            if (cui_button(ui, warp_mode ? "Done straightening###edit-warp-toggle"
-                                         : "Straighten page…###edit-warp-toggle",
-                           .icon = CUI_ICON_IMAGE, .size = CUI_SIZE_SM,
-                           .variant = warp_mode ? CUI_BUTTON_PRIMARY : CUI_BUTTON_SECONDARY)) {
-                a->edit_image_mode = warp_mode ? 0 : 2;
-                if (!warp_mode) a->edit_image_src_dirty = true;
-            }
-            bool redact_mode = a->edit_image_mode == 3;
-            if (cui_button(ui, redact_mode ? "Done redacting###edit-redact-toggle" : "Redact…###edit-redact-toggle",
-                           .icon = CUI_ICON_SQUARE, .size = CUI_SIZE_SM,
-                           .variant = redact_mode ? CUI_BUTTON_PRIMARY : CUI_BUTTON_SECONDARY,
-                           .tooltip = T("Cover private parts of the page with white"))) {
-                a->edit_image_mode = redact_mode ? 0 : 3;
-                a->edit_image_dirty = true;
-            }
-            if (ops->redact_count > 0) {
-                char label[64];
-                snprintf(label, sizeof label, "Clear redactions (%d)###edit-redact-clear", ops->redact_count);
-                if (cui_button(ui, label, .size = CUI_SIZE_SM)) {
-                    ops->redact_count = 0;
-                    a->edit_image_dirty = true;
-                }
-            }
-            if (a->edit_image_warp) {
-                if (cui_button(ui, "Reset corners###edit-warp-reset", .size = CUI_SIZE_SM)) {
-                    edit_quad_full(a->edit_image_quad);
-                    a->edit_image_warp = false;
-                    a->edit_image_dirty = true;
-                }
-            }
-            if (ops->crop_x1 > ops->crop_x0 && ops->crop_y1 > ops->crop_y0) {
-                if (cui_button(ui, "Reset crop###edit-crop-reset", .size = CUI_SIZE_SM)) {
-                    ops->crop_x0 = ops->crop_y0 = ops->crop_x1 = ops->crop_y1 = 0;
-                    a->edit_image_rect = (cui_rect){0};
-                    a->edit_image_dirty = true;
-                }
-            }
-        }
-        }
-    }
+static void edit_paint_preview(cui_ctx *ui, cui_rect r, void *user) {
+    app *a = user;
+    const bool before = a->edit_image_show_before && a->edit_image_src_tex;
+    cui_texture tex = before ? a->edit_image_src_tex : a->edit_image_tex;
+    const int w = before ? a->edit_image_src_w : a->edit_image_w;
+    const int h = before ? a->edit_image_src_h : a->edit_image_h;
+    if (!tex || w <= 0 || h <= 0) return;
+    cui_rect page = edit_page_rect(r, w, h);
+    cui_draw_image(ui, tex, page, (cui_rect){0, 0, 1, 1}, CUI_CORNERS(4),
+                   (cui_color){255, 255, 255, 255});
+}
 
-    cui_dialog_footer_begin(ui);
-    if (cui_button(ui, "Cancel###edit-cancel")) {
-        a->dlg_edit_image = false;
-        edit_release_texture(a);
-        edit_release_src(a);
+// The stage in the page area: the tool being used, else the live result.
+void edit_panel_stage(cui_ctx *ui, app *a, doc_tab *t) {
+    (void)t;
+    if (a->edit_image_mode == 2) {
+        edit_draw_warp(ui, a, CUI_FILL);
+        return;
     }
-    if (cui_button(ui, "Reset###edit-reset", .icon = CUI_ICON_UNDO_2)) edit_reset(a);
-    if (cui_button(ui, "Undo###edit-undo", .icon = CUI_ICON_UNDO_2, .size = CUI_SIZE_SM,
-                   .disabled = a->edit_image_hist_at <= 0,
-                   .tooltip = T("Go back one step"))) {
-        a->edit_image_hist_at--;
-        edit_history_apply(a);
+    if (a->edit_image_mode == 3) {
+        edit_draw_redact(ui, a, CUI_FILL);
+        return;
     }
-    if (cui_button(ui, "Redo###edit-redo", .icon = CUI_ICON_REDO_2, .size = CUI_SIZE_SM,
-                   .disabled = a->edit_image_hist_at + 1 >= a->edit_image_hist_count,
-                   .tooltip = T("Repeat the step"))) {
-        a->edit_image_hist_at++;
-        edit_history_apply(a);
+    if (a->edit_image_mode == 1) {
+        edit_draw_crop(ui, a, CUI_FILL);
+        return;
     }
-    if (cui_button(ui, "Apply###edit-save", .variant = CUI_BUTTON_PRIMARY, .icon = CUI_ICON_SAVE,
-                   .disabled = a->edit_image_failed)) {
-        if (a->edit_image_warp) edit_quad_apply(ops, a->edit_image_quad);
-        else edit_quad_zero(ops);
-        uint64_t gen = 0;
-        // Replace in place: the original file stays untouched and Revert puts
-        // the document back on it.
-        jn_status st = jn_apply_image_ops(a->lib, a->edit_image_id, ops, &gen);
-        if (st.code == JN_OK) {
-            a->edit_save_gen = gen;
-            a->dlg_edit_image = false;
-            edit_release_texture(a);
-            edit_release_src(a);
+    if (a->edit_image_tex || a->edit_image_src_tex) {
+        // Before/after share one frame, so the comparison lines up.
+        cui_canvas(ui, "edit-stage", CUI_FILL, CUI_FILL, edit_paint_preview, a, 0);
+        return;
+    }
+    if (a->edit_image_failed) {
+        cui_alert(ui, T("This image could not be opened"), .tone = CUI_TONE_DANGER, .dismissible = false);
+        return;
+    }
+    cui_skeleton_group(ui) { cui_skeleton(ui, CUI_FILL, 420); }
+    cui_muted(ui, "Preparing preview…");
+}
+
+void edit_panel_draw(cui_ctx *ui, app *a, doc_tab *t) {
+    (void)t;
+    jn_image_ops *ops = &a->edit_image_ops;
+    cui_column(ui, .width = CUI_FILL, .height = CUI_FILL, .pad = 12, .gap = 8,
+               .scroll_y = true, .bg = CUI_COLOR_SURFACE_MUTED, .border = 1,
+               .border_color = CUI_COLOR_BORDER, .radius = 10) {
+        if (!a->edit_image_id) {
+            cui_muted(ui, "Open an image to edit it.");
         } else {
-            app_notify(a, st.msg, CUI_TONE_DANGER);
+        cui_row(ui, .gap = 6) {
+            cui_label(ui, "Edit");
+            cui_spacer(ui);
+            if (cui_button(ui, "Undo###edit-undo", .icon = CUI_ICON_UNDO_2, .size = CUI_SIZE_SM,
+                           .disabled = a->edit_image_hist_at <= 0, .tooltip = T("Go back one step"))) {
+                a->edit_image_hist_at--;
+                edit_history_apply(a);
+            }
+            if (cui_button(ui, "Redo###edit-redo", .icon = CUI_ICON_REDO_2, .size = CUI_SIZE_SM,
+                           .disabled = a->edit_image_hist_at + 1 >= a->edit_image_hist_count,
+                           .tooltip = T("Repeat the step"))) {
+                a->edit_image_hist_at++;
+                edit_history_apply(a);
+            }
+            if (cui_button(ui, "Reset###edit-reset", .icon = CUI_ICON_UNDO_2, .size = CUI_SIZE_SM))
+                edit_reset(a);
+        }
+        // The preview is live; this row is the only thing that writes.
+        cui_row(ui, .gap = 6) {
+            if (cui_button(ui, "Apply###edit-apply", .icon = CUI_ICON_CHECK, .variant = CUI_BUTTON_PRIMARY,
+                           .disabled = a->edit_image_failed || !edit_panel_unsaved(a),
+                           .tooltip = T("Save this edit to the document"))) {
+                edit_panel_apply(a);
+            }
+            if (cui_button(ui, "Discard###edit-discard", .variant = CUI_BUTTON_SECONDARY,
+                           .disabled = !edit_panel_unsaved(a),
+                           .tooltip = T("Drop the unsaved changes"))) {
+                a->edit_image_ops = a->edit_image_saved_ops;
+                memcpy(a->edit_image_quad, a->edit_image_saved_quad, sizeof a->edit_image_quad);
+                a->edit_image_warp = a->edit_image_saved_warp;
+                a->edit_image_dirty = true;
+            }
+            cui_spacer(ui);
+        }
+        cui_label(ui, "Rotation");
+        cui_row(ui, .gap = 6) {
+            if (cui_button(ui, "Left###edit-rot-l", .icon = CUI_ICON_REFRESH_CW, .size = CUI_SIZE_SM))
+                edit_rotate(a, 270);
+            if (cui_button(ui, "Right###edit-rot-r", .icon = CUI_ICON_REFRESH_CW, .size = CUI_SIZE_SM))
+                edit_rotate(a, 90);
+            char deg180[8];
+            i18n_number(180, deg180, sizeof deg180);
+            char label180[32];
+            snprintf(label180, sizeof label180, "%s###edit-rot-180", deg180);
+            if (cui_button(ui, label180, .size = CUI_SIZE_SM)) edit_rotate(a, 180);
+        }
+        bool show_before = a->edit_image_show_before;
+        if (cui_switch(ui, T("Show original"), &show_before)) {
+            a->edit_image_show_before = show_before;
+            // The comparison frame is the untouched decode; ask for it the
+            // first time it is needed.
+            if (show_before && !a->edit_image_src_tex) {
+                a->edit_image_src_dirty = true;
+                edit_ensure_src(ui, a);
+            }
+        }
+        bool auto_mode = a->edit_image_auto;
+        if (cui_switch(ui, T("Auto"), &auto_mode)) {
+            a->edit_image_auto = auto_mode;
+            if (auto_mode) {
+                // Auto is the neutral recipe: tone tools return to their
+                // defaults so the preview matches the label.
+                ops->strength = 0.6f;
+                ops->enhance_strength = 0.6f;
+                ops->brightness = 0.0f;
+                ops->contrast = 0.0f;
+                ops->gamma = 1.0f;
+                ops->sharpen = 0.0f;
+                ops->denoise = 0.0f;
+                ops->show_through = 0.0f;
+                ops->auto_white_balance = false;
+                ops->clear_shadow = true;
+                ops->enhance = true;
+            }
+            a->edit_image_dirty = true;
+        }
+        bool shadow = ops->clear_shadow != 0;
+        if (cui_switch(ui, T("Clear shadows"), &shadow)) {
+            ops->clear_shadow = shadow;
+            a->edit_image_dirty = true;
+        }
+        if (ops->clear_shadow && !a->edit_image_auto) {
+            // The core reads 0 as "use the default", so the slider stops
+            // just short of it; the switch turns the effect off.
+            float v = ops->strength;
+            if (cui_slider(ui, T("Shadow amount"), &v, 0.05f, 1.0f, .step = 0.05f, .show_value = true, .format = "%.2f") &&
+                v != ops->strength) {
+                ops->strength = v;
+                a->edit_image_dirty = true;
+            }
+        }
+        bool enhance = ops->enhance != 0;
+        if (cui_switch(ui, T("Enhance contrast"), &enhance)) {
+            ops->enhance = enhance;
+            a->edit_image_dirty = true;
+        }
+        if (ops->enhance && !a->edit_image_auto) {
+            float v = ops->enhance_strength;
+            if (cui_slider(ui, T("Enhance amount"), &v, 0.05f, 1.0f, .step = 0.05f, .show_value = true, .format = "%.2f") &&
+                v != ops->enhance_strength) {
+                ops->enhance_strength = v;
+                a->edit_image_dirty = true;
+            }
+        }
+        if (!a->edit_image_auto) {
+            // Slider units are -100..100 so the label reads like a camera's.
+            float v = ops->brightness * 100.0f;
+            if (cui_slider(ui, T("Brightness"), &v, -100.0f, 100.0f, .step = 1.0f, .show_value = true) &&
+                v != ops->brightness * 100.0f) {
+                ops->brightness = v / 100.0f;
+                a->edit_image_dirty = true;
+            }
+        } else {
+            cui_muted(ui, "Auto picks the shadow, contrast and brightness amounts.");
+        }
+        if (!a->edit_image_auto) {
+            float v = ops->contrast * 100.0f;
+            if (cui_slider(ui, T("Contrast"), &v, -100.0f, 100.0f, .step = 1.0f, .show_value = true) &&
+                v != ops->contrast * 100.0f) {
+                ops->contrast = v / 100.0f;
+                a->edit_image_dirty = true;
+            }
+            float g = ops->gamma;
+            if (cui_slider(ui, T("Gamma"), &g, 0.4f, 2.5f, .step = 0.05f, .show_value = true,
+                           .format = "%.2f") &&
+                g != ops->gamma) {
+                ops->gamma = g;
+                a->edit_image_dirty = true;
+            }
+            float sh = ops->sharpen;
+            if (cui_slider(ui, T("Sharpen"), &sh, 0.0f, 1.0f, .step = 0.05f, .show_value = true) &&
+                sh != ops->sharpen) {
+                ops->sharpen = sh;
+                a->edit_image_dirty = true;
+            }
+            float dn = ops->denoise;
+            if (cui_slider(ui, T("Denoise"), &dn, 0.0f, 1.0f, .step = 0.05f, .show_value = true) &&
+                dn != ops->denoise) {
+                ops->denoise = dn;
+                a->edit_image_dirty = true;
+            }
+            float st = ops->show_through;
+            if (cui_slider(ui, T("Show-through"), &st, 0.0f, 1.0f, .step = 0.05f, .show_value = true) &&
+                st != ops->show_through) {
+                ops->show_through = st;
+                a->edit_image_dirty = true;
+            }
+            bool balance = ops->auto_white_balance != 0;
+            if (cui_switch(ui, T("Auto white balance"), &balance)) {
+                ops->auto_white_balance = balance;
+                a->edit_image_dirty = true;
+            }
+        }
+        cui_row(ui, .gap = 6) {
+            if (cui_button(ui, "Flip###edit-flip-h", .icon = CUI_ICON_ARROW_LEFT, .size = CUI_SIZE_SM,
+                           .tooltip = T("Mirror left to right"))) {
+                ops->flip_horizontal = !ops->flip_horizontal;
+                a->edit_image_dirty = true;
+            }
+            if (cui_button(ui, "Flip###edit-flip-v", .icon = CUI_ICON_ARROW_UP, .size = CUI_SIZE_SM,
+                           .tooltip = T("Mirror top to bottom"))) {
+                ops->flip_vertical = !ops->flip_vertical;
+                a->edit_image_dirty = true;
+            }
+        }
+        {
+            const char *modes[5] = {T("Colour"), T("Enhanced"), T("Grey"), T("Black & white"),
+                                    T("Ink saver")};
+            int mode = ops->output_mode;
+            if (cui_select(ui, "Output###edit-mode", modes, 5, &mode, .label = T("Output"))) {
+                ops->output_mode = mode;
+                a->edit_image_dirty = true;
+            }
+        }
+        bool autocrop = ops->autocrop != 0;
+        if (cui_switch(ui, T("Auto-crop the border"), &autocrop)) {
+            ops->autocrop = autocrop;
+            a->edit_image_dirty = true;
+        }
+        cui_separator(ui);
+        {
+            // Presets: one click sets the tools a page type needs. The
+            // geometry (corners, crop, flips) is left alone.
+            static const char *const preset_keys[] = {"Document", "Receipt", "Whiteboard",
+                                                      "Book page", "ID card", "Photo"};
+            const char *presets[6];
+            for (int i = 0; i < 6; i++) presets[i] = T(preset_keys[i]);
+            int picked = a->edit_image_preset;
+            if (cui_select(ui, "Preset###edit-preset", presets, 6, &picked, .label = T("Preset"))) {
+                if (picked >= 0 && picked < 6) {
+                    a->edit_image_preset = picked;
+                    edit_apply_preset(a, picked + 1);   /* JN_PRESET_DOCUMENT is 1 */
+                }
+            }
+        }
+        bool crop_mode = a->edit_image_mode == 1;
+        if (cui_button(ui, crop_mode ? "Done cropping###edit-crop-toggle" : "Crop…###edit-crop-toggle",
+                       .icon = CUI_ICON_PENCIL, .size = CUI_SIZE_SM,
+                       .variant = crop_mode ? CUI_BUTTON_PRIMARY : CUI_BUTTON_SECONDARY)) {
+            a->edit_image_mode = crop_mode ? 0 : 1;
+            // Crop handles sit on the warped frame, so the source has to
+            // be rebuilt whenever the corners may have moved.
+            if (!crop_mode) a->edit_image_src_dirty = true;
+            a->edit_image_dirty = true;
+        }
+        if (crop_mode) {
+            // Common paper shapes; Free keeps the handles unconstrained.
+            static const char *const shape_keys[] = {"Free", "A4", "Letter", "1:1", "4:3", "ID-1"};
+            const char *shapes[6];
+            for (int i = 0; i < 6; i++) shapes[i] = T(shape_keys[i]);
+            static const float ratios[] = {0.0f, 210.0f / 297.0f, 8.5f / 11.0f, 1.0f, 4.0f / 3.0f, 85.6f / 54.0f};
+            int shape = 0;
+            for (int i = 1; i < 6; i++)
+                if (fabsf(a->edit_image_crop_aspect - ratios[i]) < 0.001f) shape = i;
+            if (cui_select(ui, "Shape###edit-crop-aspect", shapes, 6, &shape, .label = T("Crop presets")))
+                a->edit_image_crop_aspect = ratios[shape];
+        }
+        bool warp_mode = a->edit_image_mode == 2;
+        if (cui_button(ui, warp_mode ? "Done straightening###edit-warp-toggle"
+                                     : "Straighten page…###edit-warp-toggle",
+                       .icon = CUI_ICON_IMAGE, .size = CUI_SIZE_SM,
+                       .variant = warp_mode ? CUI_BUTTON_PRIMARY : CUI_BUTTON_SECONDARY)) {
+            a->edit_image_mode = warp_mode ? 0 : 2;
+            if (!warp_mode) a->edit_image_src_dirty = true;
+        }
+        bool redact_mode = a->edit_image_mode == 3;
+        if (cui_button(ui, redact_mode ? "Done redacting###edit-redact-toggle" : "Redact…###edit-redact-toggle",
+                       .icon = CUI_ICON_SQUARE, .size = CUI_SIZE_SM,
+                       .variant = redact_mode ? CUI_BUTTON_PRIMARY : CUI_BUTTON_SECONDARY,
+                       .tooltip = T("Cover private parts of the page with white"))) {
+            a->edit_image_mode = redact_mode ? 0 : 3;
+            a->edit_image_dirty = true;
+        }
+        if (ops->redact_count > 0) {
+            char label[64];
+            snprintf(label, sizeof label, "Clear redactions (%d)###edit-redact-clear", ops->redact_count);
+            if (cui_button(ui, label, .size = CUI_SIZE_SM)) {
+                ops->redact_count = 0;
+                a->edit_image_dirty = true;
+            }
+        }
+        if (a->edit_image_warp) {
+            if (cui_button(ui, "Reset corners###edit-warp-reset", .size = CUI_SIZE_SM)) {
+                edit_quad_full(a->edit_image_quad);
+                a->edit_image_warp = false;
+                a->edit_image_dirty = true;
+            }
+        }
+        if (ops->crop_x1 > ops->crop_x0 && ops->crop_y1 > ops->crop_y0) {
+            if (cui_button(ui, "Reset crop###edit-crop-reset", .size = CUI_SIZE_SM)) {
+                ops->crop_x0 = ops->crop_y0 = ops->crop_x1 = ops->crop_y1 = 0;
+                a->edit_image_rect = (cui_rect){0};
+                a->edit_image_dirty = true;
+            }
+        }
+        if (a->edit_image_failed)
+            cui_alert(ui, T("This image could not be opened"), .tone = CUI_TONE_DANGER, .dismissible = false);
+        if (a->edit_image_failed) cui_muted(ui, T("The preview could not be built."));
+        else cui_muted(ui, T("The preview follows every change. Apply saves it; the original is kept."));
         }
     }
-    cui_dialog_footer_end(ui);
-    cui_dialog_end(ui);
-    // The footer can close the dialog this frame; skip the preview then.
-    if (!a->dlg_edit_image) return;
     // The widgets above are what change the ops, so the preview is rebuilt
-    // after them and the next frame shows it. A drag records one undo step,
-    // on release, instead of one per frame.
+    // after them and the next frame shows it. A drag records one undo step on
+    // release instead of one per frame.
     edit_history_commit(a, !cui_mouse_down(ui, CUI_MOUSE_LEFT));
     if (edit_ensure_preview(ui, a)) cui_request_redraw(ui);
     // A request in flight finishes on a worker; keep the frames coming so the
