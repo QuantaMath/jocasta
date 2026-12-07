@@ -9,8 +9,8 @@ Reference machine: i9-13900H, 14C/20T, 15 GiB RAM, Linux, `RelWithDebInfo -O2 -g
 |---|---|---|---|
 | 0 Recon + design | done | G0 approved 2026-12-07 | design.md + baseline |
 | 1 Foundations | done | G1 passing | see below |
-| 2 Auto page | next | — | |
-| 3 Shadow + modes | pending | — | |
+| 2 Auto page | done | G2 passing | see below |
+| 3 Shadow + modes | next | — | |
 | 4 Batch + PDF + CLI | pending | — | |
 | 5 Other tools | pending | — | |
 | 6 Optimization | pending | — | |
@@ -58,7 +58,57 @@ Reference machine: i9-13900H, 14C/20T, 15 GiB RAM, Linux, `RelWithDebInfo -O2 -g
 | ASan + UBSan | same suite green in `build-asan` |
 | Strict warnings | new files compile with `-Wall -Wextra -Werror` |
 
-## Benchmarks after Phase 1
+## Phase 2 — what shipped
+
+- `core/imaging/autopage.*`: four independent quad generators (paper mask,
+  convex hull, page-outline edges, region boxes), each refined by a per-side
+  gradient fit and a corner snap; scoring uses area, shape, edge support,
+  interior contrast, a border penalty and cross-generator consensus.
+  Confidence gates the result: below it the geometry stays at full frame and
+  the page is flagged `needs_review` instead of guessed.
+- Deskew: projection-profile search over ±15°, refuses weak evidence.
+- `quad_is_valid` rejects crossed and degenerate quads; all generators pass
+  through it, so a folded quad can never reach the renderer.
+- Facade `jn_auto_page` + `jn_page_quad`, and `jn_image_ops.deskew_degrees`
+  (appended; older callers unaffected).
+- `tests/synthetic_page.*`: corpus generator with perspective, rotation,
+  lighting gradient, soft shadow, four backgrounds, noise and blur.
+- `tests/test_autopage.cpp`: clean-page accuracy, 20-case corpus, safety set
+  (blank, all white, all black, tiny, full frame), crossed-quad rejection,
+  deskew against known angles, extreme aspect ratio.
+
+## Phase 2 — G2 evidence
+
+| Check | Result |
+|---|---|
+| Corpus detection rate | 17/20 found (85%), 16 accurate; the 3 misses are white page on a white desk, which decline to `needs_review` |
+| Mean corner error | 0.014 (1.4% of the short side) — target < 1.5% |
+| Worst corner error | 0.058 on found cases — target < 12% |
+| Quad IoU on the clean case | > 0.85 (test) |
+| Deskew accuracy | within 1° at 0°, +3°, −6° |
+| Crossed quad rejected | core, facade and detection (test) |
+| Safety set | blank, all-white, all-black, tiny, full-frame all return a valid quad and never crash |
+| Detection budget | 250 ms at 12 MP — target 300 ms |
+
+The white-desk miss rate is recorded as a known limit, not hidden. A tilted
+white sheet on a white desk has almost no luma or saturation boundary; the
+edge generator sometimes wins and sometimes does not. Phase 6 can revisit with
+a stronger line-based generator if the real corpus shows the same gap.
+
+## Benchmarks after Phase 2
+
+12 MP, i9-13900H, budget 16 threads:
+
+| Operation | Phase 1 | Phase 2 | Budget |
+|---|---|---|---|
+| shadow+enhance 12 MP | 389 ms | 390 ms | 1500 ms |
+| shadow+enhance 2000 px | 98 ms | 97 ms | 100 ms |
+| drag tier (480 px) | 17 ms | 18 ms | 30 ms |
+| auto page 12 MP | — | 250 ms | 300 ms |
+| straighten 12 MP | 665 ms | 683 ms | — |
+
+Full suite: 221 cases, 4763 assertions, green. ASan+UBSan green on the new
+cases. `autopage.cpp` compiles with `-Wall -Wextra -Werror`.
 
 12 MP synthetic page, i9-13900H, `-O2`, budget 16 threads:
 

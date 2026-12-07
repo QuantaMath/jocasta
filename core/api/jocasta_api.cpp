@@ -12,6 +12,7 @@
 #include "edit/recipe_store.h"
 #include "i18n/locale.h"
 #include "text/tag_norm.h"
+#include "imaging/autopage.h"
 #include "imaging/detect.h"
 #include "imaging/load.h"
 #include "imaging/process.h"
@@ -473,6 +474,29 @@ jn_status jn_scan_preview(jn_lib* lib, const jn_scan_page* page, int max_side, j
         return make_status(Status::error(Error::internal, std::string("preview failed: ") + e.what()));
     } catch (...) {
         return make_status(Status::error(Error::internal, "preview failed"));
+    }
+}
+
+jn_status jn_auto_page(jn_lib* lib, const char* path, jn_page_quad* out) {
+    if (!lib || !path || !*path || !out)
+        return make_status(Status::error(Error::invalid_argument, "bad auto page request"));
+    try {
+        auto bitmap = jocasta::load_image_rgba(path, lib->lib.config().limits.max_image_megapixels);
+        if (!bitmap) return make_status(bitmap.status());
+        const jocasta::AutoPageResult result = jocasta::detect_page(*bitmap);
+        std::memset(out, 0, sizeof *out);
+        std::copy(result.quad.corners, result.quad.corners + 8, out->corners);
+        out->confidence = result.quad.confidence;
+        out->deskew_degrees = result.deskew_degrees;
+        out->found = result.found ? 1 : 0;
+        out->needs_review = result.needs_review ? 1 : 0;
+        out->filled_frame = result.filled_frame ? 1 : 0;
+        copy_str(out->source, sizeof out->source, result.quad.source);
+        return ok_status();
+    } catch (const std::exception& e) {
+        return make_status(Status::error(Error::internal, std::string("auto page failed: ") + e.what()));
+    } catch (...) {
+        return make_status(Status::error(Error::internal, "auto page failed"));
     }
 }
 

@@ -305,6 +305,7 @@ typedef struct jn_image_ops {
     float quad_x0, quad_y0, quad_x1, quad_y1, quad_x2, quad_y2, quad_x3, quad_y3;
     float enhance_strength;   /* 0..1 for enhance alone; 0 follows `strength` */
     float brightness;         /* -1..1 added to every channel; 0 leaves it alone */
+    float deskew_degrees;     /* residual rotation after the corners, -15..15 */
 } jn_image_ops;
 
 typedef enum jn_page_sizing {
@@ -356,6 +357,24 @@ jn_status jn_scan_to_pdf(jn_lib *lib, const jn_scan_page *pages, int count, cons
 jn_status jn_scan_to_pdf_ex(jn_lib *lib, const jn_scan_page *pages, int count, const jn_pdf_options *options,
                             const char *title, jn_id category_id, const char *const *tags, int tag_count,
                             uint64_t *generation, int pdfs_per_page);
+
+/* Auto page ----------------------------------------------------------------
+ * Finds the paper outline and the residual text angle in one image. BLOCKING
+ * (it decodes the image and scans a downscaled copy on the calling thread);
+ * use jn_auto_page_async from the UI. Fills `out` and returns JN_OK even when
+ * no page is found: `found` is then 0, `needs_review` is 1 and `corners` stays
+ * at the full frame, so a caller can always apply the result safely. */
+typedef struct jn_page_quad {
+    float corners[8];      /* clockwise from the top left, normalized */
+    float confidence;      /* 0..1 */
+    float deskew_degrees;  /* rotation that straightens the text */
+    int found;             /* 1 when confidence passed the threshold */
+    int needs_review;      /* 1 when the page is doubtful: leave geometry alone */
+    int filled_frame;      /* 1 when the page already fills the frame */
+    char source[32];       /* which detector produced it */
+} jn_page_quad;
+
+jn_status jn_auto_page(jn_lib *lib, const char *path, jn_page_quad *out);
 
 /* Finds the separate documents inside one image (several receipts on a flatbed,
  * two sheets photographed together). BLOCKING: it decodes the full image,

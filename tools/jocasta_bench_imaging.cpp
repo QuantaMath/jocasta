@@ -12,6 +12,7 @@
 #include <vector>
 
 #include "edit/recipe_store.h"
+#include "imaging/autopage.h"
 #include "imaging/load.h"
 #include "imaging/process.h"
 #include "imaging/pyramid.h"
@@ -104,6 +105,12 @@ int main(int argc, char** argv) {
     std::printf("straighten 12 MP:             %8.1f ms\n", ms_since(t));
 
     t = Clock::now();
+    const AutoPageResult autopage = detect_page(page);
+    const double detect_ms = ms_since(t);
+    std::printf("auto page 12 MP:              %8.1f ms  (budget 300) found=%d conf=%.2f\n", detect_ms,
+                autopage.found ? 1 : 0, autopage.quad.confidence);
+
+    t = Clock::now();
     auto png = encode_png(warped);
     std::printf("PNG encode 12 MP:             %8.1f ms (%.1f MiB)\n", ms_since(t),
                 png ? static_cast<double>(png->size()) / 1048576.0 : 0.0);
@@ -168,8 +175,8 @@ int main(int argc, char** argv) {
                 static_cast<double>(size) / 1048576.0, st.ok() ? "" : " FAILED");
     std::filesystem::remove(path, ec);
 
-    std::printf("\nbudgets (Phase 1): proxy <= 100 ms, full <= 1500 ms, drag <= 30 ms\n");
-    bool ok = proxy_ms <= 100.0 && full_ms <= 1500.0 && drag_ms <= 30.0;
+    std::printf("\nbudgets (Phase 2): proxy <= 100 ms, full <= 1500 ms, drag <= 30 ms, detect <= 300 ms\n");
+    bool ok = proxy_ms <= 100.0 && full_ms <= 1500.0 && drag_ms <= 30.0 && detect_ms <= 300.0;
     std::printf("result: %s\n", ok ? "PASS" : "MISS");
     return (strict && !ok) ? 1 : 0;
 }
