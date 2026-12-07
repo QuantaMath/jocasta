@@ -1,9 +1,11 @@
 #include "imaging/process.h"
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <vector>
 
+#include "imaging/shadow.h"
 #include "jobs/parallel.h"
 
 namespace jocasta {
@@ -18,12 +20,30 @@ int clamp_byte(int v) {
 // Histogram percentiles over the luma channel. Ignoring the extreme ends keeps
 // a single black speck or white margin from deciding the whole range.
 void luma_range(const Bitmap& bitmap, float low_pct, float high_pct, int* low, int* high) {
-    int hist[256] = {0};
     const size_t count = static_cast<size_t>(bitmap.width) * static_cast<size_t>(bitmap.height);
-    for (size_t i = 0; i < count; i++) {
-        const uint8_t* p = &bitmap.pixels[i * 4];
-        int luma = (p[0] * 77 + p[1] * 150 + p[2] * 29) >> 8;
-        hist[luma]++;
+    std::array<uint32_t, 256> hist{};
+    if (count > 200000) {
+        // Per-strip histograms merged at the end: a single 12 MP sweep costs
+        // tens of milliseconds on one core.
+        const int strips = std::clamp(thread_budget(), 1, 16);
+        const size_t rows = static_cast<size_t>(bitmap.height);
+        const size_t strip_rows = (rows + static_cast<size_t>(strips) - 1) / static_cast<size_t>(strips);
+        std::vector<std::array<uint32_t, 256>> partials(static_cast<size_t>(strips));
+        parallel_for(rows, strip_rows, [&](size_t begin, size_t end) {
+            auto& local = partials[begin / strip_rows];
+            for (size_t y = begin; y < end; y++)
+                for (int x = 0; x < bitmap.width; x++) {
+                    const uint8_t* p = &bitmap.pixels[(y * bitmap.width + x) * 4];
+                    local[static_cast<size_t>((p[0] * 77 + p[1] * 150 + p[2] * 29) >> 8)]++;
+                }
+        });
+        for (const auto& local : partials)
+            for (size_t i = 0; i < hist.size(); i++) hist[i] += local[i];
+    } else {
+        for (size_t i = 0; i < count; i++) {
+            const uint8_t* p = &bitmap.pixels[i * 4];
+            hist[static_cast<size_t>((p[0] * 77 + p[1] * 150 + p[2] * 29) >> 8)]++;
+        }
     }
     int lo_target = static_cast<int>(count * low_pct);
     int hi_target = static_cast<int>(count * high_pct);
@@ -35,81 +55,11 @@ void luma_range(const Bitmap& bitmap, float low_pct, float high_pct, int* low, i
     acc = 0;
     for (int v = 255; v >= 0; v--) {
         acc += hist[v];
-        if (acc >= count - hi_target) { hi = v; break; }
+        if (acc >= static_cast<int>(count) - hi_target) { hi = v; break; }
     }
     if (hi <= lo) { lo = 0; hi = 255; }
     *low = lo;
     *high = hi;
-}
-
-// Divides by a blurred copy of the luma channel. A dark gradient across a
-// photographed page becomes uniform white; glyph edges keep their contrast.
-// The blur radius is proportional to the image, so a preview and the final
-// render see the same relative illumination (F7); the radius floor keeps tiny
-// thumbnails from collapsing to per-pixel noise.
-void flatten_lighting(Bitmap& bitmap, float strength) {
-    const int w = bitmap.width, h = bitmap.height;
-    const int radius = std::clamp(std::min(w, h) / 40, 4, 4096);
-    std::vector<uint8_t> luma(static_cast<size_t>(w) * h);
-    parallel_rows(h, [&](int begin, int end) {
-        for (int y = begin; y < end; y++) {
-            const uint8_t* row = &bitmap.pixels[static_cast<size_t>(y) * w * 4];
-            uint8_t* out = &luma[static_cast<size_t>(y) * w];
-            for (int x = 0; x < w; x++) out[x] = static_cast<uint8_t>((row[x * 4] * 77 + row[x * 4 + 1] * 150 + row[x * 4 + 2] * 29) >> 8);
-        }
-    });
-    // Two running-sum box passes (O(1) per pixel regardless of radius). Clamped
-    // edges: the accumulator starts with the border pixel repeated, which keeps
-    // the estimate from darkening at the frame.
-    const uint32_t span = static_cast<uint32_t>(2 * radius + 1);
-    std::vector<uint32_t> tmp(static_cast<size_t>(w) * h);
-    parallel_rows(h, [&](int begin, int end) {
-    for (int y = begin; y < end; y++) {
-        const uint8_t* row = &luma[static_cast<size_t>(y) * w];
-        uint64_t sum = static_cast<uint64_t>(row[0]) * static_cast<uint64_t>(radius + 1);
-        for (int x = 1; x <= radius && x < w; x++) sum += row[x];
-        if (w <= radius) sum += static_cast<uint64_t>(row[w - 1]) * static_cast<uint64_t>(radius + 1 - w);
-        for (int x = 0; x < w; x++) {
-            tmp[static_cast<size_t>(y) * w + x] = static_cast<uint32_t>(sum / span);
-            const int drop = x - radius;
-            const int add = x + radius + 1;
-            sum -= row[drop < 0 ? 0 : drop];
-            sum += row[add >= w ? w - 1 : add];
-        }
-    }
-    });
-    std::vector<uint8_t> blur(static_cast<size_t>(w) * h);
-    for (int x = 0; x < w; x++) {
-        uint64_t sum = static_cast<uint64_t>(tmp[x]) * static_cast<uint64_t>(radius + 1);
-        for (int y = 1; y <= radius && y < h; y++) sum += tmp[static_cast<size_t>(y) * w + x];
-        if (h <= radius) sum += static_cast<uint64_t>(tmp[static_cast<size_t>(h - 1) * w + x]) *
-                                        static_cast<uint64_t>(radius + 1 - h);
-        for (int y = 0; y < h; y++) {
-            blur[static_cast<size_t>(y) * w + x] = static_cast<uint8_t>(sum / span);
-            const int drop = y - radius;
-            const int add = y + radius + 1;
-            sum -= tmp[static_cast<size_t>(drop < 0 ? 0 : drop) * w + x];
-            sum += tmp[static_cast<size_t>(add >= h ? h - 1 : add) * w + x];
-        }
-    }
-    // Blend toward a flat white using the blurred illumination as the divisor.
-    // The gain is capped so a black desk in the corners cannot turn into grey
-    // paper; the cap is generous enough for a strong phone-photo gradient.
-    constexpr float kMaxGain = 8.0f;
-    parallel_rows(h, [&](int begin, int end) {
-        for (int y = begin; y < end; y++) {
-            for (int x = 0; x < w; x++) {
-                const size_t i = static_cast<size_t>(y) * w + x;
-                uint8_t* p = &bitmap.pixels[i * 4];
-                const float b = static_cast<float>(std::max(1, static_cast<int>(blur[i])));
-                const float ratio = std::min(255.0f / b, kMaxGain);
-                for (int c = 0; c < 3; c++) {
-                    const float flat = std::min(255.0f, p[c] * ratio);
-                    p[c] = static_cast<uint8_t>(clamp_byte(static_cast<int>(p[c] + (flat - p[c]) * strength)));
-                }
-            }
-        }
-    });
 }
 
 void auto_levels(Bitmap& bitmap, float strength) {
@@ -326,6 +276,50 @@ Status rotate_image(Bitmap& bitmap, int degrees) {
     return {};
 }
 
+Status rotate_fine(Bitmap& bitmap, float degrees) {
+    if (bitmap.empty()) return Status::error(Error::invalid_argument, "nothing to rotate");
+    if (!std::isfinite(degrees) || std::abs(degrees) > 45.0f)
+        return Status::error(Error::invalid_argument, "the deskew angle is out of range");
+    if (std::abs(degrees) < 0.01f) return {};
+    const int w = bitmap.width, h = bitmap.height;
+    const double rad = static_cast<double>(degrees) * 3.14159265358979323846 / 180.0;
+    const double cs = std::cos(rad), sn = std::sin(rad);
+    // Bounding box of the rotated source.
+    const int nw = std::max(1, static_cast<int>(std::lround(std::abs(w * cs) + std::abs(h * sn))));
+    const int nh = std::max(1, static_cast<int>(std::lround(std::abs(w * sn) + std::abs(h * cs))));
+    Bitmap out;
+    out.width = nw;
+    out.height = nh;
+    out.stride = nw * 4;
+    out.pixels.resize(static_cast<size_t>(out.stride) * nh);
+    parallel_rows(nh, [&](int begin, int end) {
+        for (int py = begin; py < end; py++) {
+            for (int px = 0; px < nw; px++) {
+                // Inverse rotation about the two centres.
+                const double dx = px + 0.5 - nw / 2.0, dy = py + 0.5 - nh / 2.0;
+                const double sx = cs * dx + sn * dy + w / 2.0;
+                const double sy = -sn * dx + cs * dy + h / 2.0;
+                const double cx = std::clamp(sx - 0.5, 0.0, w - 1.0);
+                const double cy = std::clamp(sy - 0.5, 0.0, h - 1.0);
+                const int ix = static_cast<int>(cx), iy = static_cast<int>(cy);
+                const int ix1 = std::min(ix + 1, w - 1), iy1 = std::min(iy + 1, h - 1);
+                const double fx = cx - ix, fy = cy - iy;
+                uint8_t* p = &out.pixels[(static_cast<size_t>(py) * nw + px) * 4];
+                for (int c = 0; c < 4; c++) {
+                    auto at = [&](int ax, int ay) {
+                        return static_cast<double>(bitmap.pixels[(static_cast<size_t>(ay) * w + ax) * 4 + c]);
+                    };
+                    const double top = at(ix, iy) + (at(ix1, iy) - at(ix, iy)) * fx;
+                    const double bottom = at(ix, iy1) + (at(ix1, iy1) - at(ix, iy1)) * fx;
+                    p[c] = static_cast<uint8_t>(clamp_byte(static_cast<int>(top + (bottom - top) * fy + 0.5)));
+                }
+            }
+        }
+    });
+    bitmap = std::move(out);
+    return {};
+}
+
 Status process_image(Bitmap& bitmap, const ImageOps& ops) {
     if (bitmap.empty()) return Status::error(Error::invalid_argument, "nothing to process");
     // Validate every argument up front so an invalid request leaves the bitmap
@@ -340,6 +334,8 @@ Status process_image(Bitmap& bitmap, const ImageOps& ops) {
     const int rotation = ((ops.rotation % 360) + 360) % 360;
     if (rotation != 0 && rotation != 90 && rotation != 180 && rotation != 270)
         return Status::error(Error::invalid_argument, "rotation must be 0, 90, 180 or 270");
+    if (!std::isfinite(ops.deskew_degrees) || std::abs(ops.deskew_degrees) > 45.0f)
+        return Status::error(Error::invalid_argument, "the deskew angle is out of range");
     // A rect that is set but inverted was meant to crop and would otherwise be
     // skipped silently, saving a full-frame image the caller did not expect.
     if (ops.region_touched() && !ops.has_region())
@@ -356,11 +352,23 @@ Status process_image(Bitmap& bitmap, const ImageOps& ops) {
     if (ops.has_quad()) {
         if (auto st = warp_quad(bitmap, ops.quad); !st) return st;
     }
+    // Residual text angle from auto page: a fine rotation after the corners so
+    // the deskew sees the upright page.
+    if (ops.deskew_degrees != 0.0f) {
+        if (auto st = rotate_fine(bitmap, ops.deskew_degrees); !st) return st;
+    }
     if (ops.has_region()) {
         if (auto st = crop_region(bitmap, ops.region_x0, ops.region_y0, ops.region_x1, ops.region_y1); !st) return st;
     }
     if (ops.autocrop) autocrop_border(bitmap);
-    if (ops.clear_shadow) flatten_lighting(bitmap, std::clamp(ops.strength, 0.0f, 1.0f));
+    if (ops.clear_shadow) {
+        // The new estimate runs at a fixed working size, so preview and final
+        // give the same correction (F7). The old in-place filter stays below
+        // for callers that never set a strength.
+        ShadowOptions shadow;
+        shadow.strength = std::clamp(ops.strength, 0.0f, 1.0f);
+        remove_shadow(bitmap, shadow);
+    }
     if (ops.enhance) {
         const float amount = ops.enhance_strength > 0.0f ? ops.enhance_strength : ops.strength;
         auto_levels(bitmap, std::clamp(amount, 0.0f, 1.0f));
@@ -377,6 +385,7 @@ Status process_image(Bitmap& bitmap, const ImageOps& ops) {
     if (ops.has_crop()) {
         if (auto st = crop_region(bitmap, ops.crop_x0, ops.crop_y0, ops.crop_x1, ops.crop_y1); !st) return st;
     }
+    if (ops.output_mode != OutputMode::color) apply_output_mode(bitmap, ops.output_mode);
     if (bitmap.empty()) return Status::error(Error::invalid_argument, "the crop removed every pixel");
     return {};
 }

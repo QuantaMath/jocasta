@@ -73,6 +73,13 @@ const char* latin_base(uint32_t cp) {
 // guard only bounds a malformed decomposition.
 void fold_codepoint(std::string& out, uint32_t cp, int depth = 0) {
     if (is_combining_mark(cp)) return;
+    // Persian and Arabic spell the same letter with different code points;
+    // folding them together makes search and tags agree on identity.
+    if (cp == 0x064A || cp == 0x0649) cp = 0x06CC;   // Arabic yeh / alef maksura -> Persian yeh
+    if (cp == 0x0643) cp = 0x06A9;                   // Arabic kaf -> Persian keheh
+    if (cp == 0x0640) return;                        // tatweel is visual only
+    if (cp >= 0x0660 && cp <= 0x0669) cp = '0' + (cp - 0x0660);
+    if (cp >= 0x06F0 && cp <= 0x06F9) cp = '0' + (cp - 0x06F0);
     if (cp >= 'A' && cp <= 'Z') { out.push_back(char(cp - 'A' + 'a')); return; }
     if (cp >= 'a' && cp <= 'z') { out.push_back(char(cp)); return; }
     if (cp >= '0' && cp <= '9') { out.push_back(char(cp)); return; }

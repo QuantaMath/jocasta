@@ -355,7 +355,7 @@ bool cui_slider_ex(cui_ctx *ui, const char *label, float *value, float min, floa
     cui__open(ui, col);
     const char *fmt = o->format ? o->format : "%.0f";
     if ((label && cui__display_len(label)) || o->show_value)
-        cui__slider_header(ui, label, o->show_value ? cui__frame_printf(ui, fmt, (double)v) : NULL);
+        cui__slider_header(ui, label, o->show_value ? cui__locale_number(ui, cui__frame_printf(ui, fmt, (double)v)) : NULL);
     int tr = cui__leaf(ui, track_id, CUI_FILL, CUI_PX(22));
     ui->nodes[tr].self_align = CUI_ALIGN_STRETCH;
     cui__mark_interactive(ui, tr, CUI_IF_FOCUSABLE);
@@ -1107,7 +1107,8 @@ void cui_stepper(cui_ctx *ui, const char *const *steps, int count, int current) 
         if (k >= current) {
             char buf[16];
             snprintf(buf, sizeof buf, "%d", k + 1);
-            int t = cui__text_node(ui, buf, -1, CUI_FONT_MEDIUM, cui__fs(ui, ui->theme.text_sm), k == current ? CUI_C(ui, FOREGROUND) : CUI_C(ui, TEXT_MUTED), false);
+            const char *localized = cui__locale_number(ui, buf);
+            int t = cui__text_node(ui, localized, -1, CUI_FONT_MEDIUM, cui__fs(ui, ui->theme.text_sm), k == current ? CUI_C(ui, FOREGROUND) : CUI_C(ui, TEXT_MUTED), false);
             ui->nodes[t].line_height = 1.0f;
         }
         cui__close(ui);

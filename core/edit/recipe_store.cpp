@@ -207,7 +207,7 @@ EditRecipe recipe_from_image_ops(const ImageOps& ops) {
             if (i) body += ',';
             body += number(ops.quad[i]);
         }
-        body += "],\"deskew\":0";
+        body += "],\"deskew\":" + number(ops.deskew_degrees);
         recipe.set(stage("autopage", body));
     }
     if (ops.has_region()) {
@@ -220,6 +220,8 @@ EditRecipe recipe_from_image_ops(const ImageOps& ops) {
     recipe.set(autocrop_stage);
     recipe.set(stage("shadow", "\"strength\":" + number(ops.clear_shadow ? std::clamp(ops.strength, 0.0f, 1.0f) : 0.0f) +
                                     ",\"preserve_color\":true"));
+    if (ops.output_mode != OutputMode::color)
+        recipe.set(stage("mode", std::string("\"name\":\"") + output_mode_name(ops.output_mode) + "\""));
     const float enhance = ops.enhance_strength > 0.0f ? ops.enhance_strength : ops.strength;
     recipe.set(stage("enhance",
                      "\"strength\":" + number(ops.enhance ? std::clamp(enhance, 0.0f, 1.0f) : 0.0f) + ""));
@@ -245,6 +247,25 @@ bool parse_floats(std::string text, float* out, int count) {
 }
 
 }  // namespace
+
+const char* output_mode_name(OutputMode mode) {
+    switch (mode) {
+        case OutputMode::enhanced: return "enhanced";
+        case OutputMode::gray: return "gray";
+        case OutputMode::black_white: return "bw";
+        case OutputMode::ink_saver: return "ink";
+        case OutputMode::color: break;
+    }
+    return "color";
+}
+
+OutputMode output_mode_from_name(std::string_view name) {
+    if (name == "enhanced") return OutputMode::enhanced;
+    if (name == "gray" || name == "grey") return OutputMode::gray;
+    if (name == "bw" || name == "black_white") return OutputMode::black_white;
+    if (name == "ink" || name == "ink_saver") return OutputMode::ink_saver;
+    return OutputMode::color;
+}
 
 float float_field(const EditStage* stage, std::string_view key, float fallback) {
     if (!stage) return fallback;
@@ -274,6 +295,7 @@ ImageOps image_ops_from_recipe(const EditRecipe& recipe) {
             float v[8];
             if (parse_floats(*value, v, 8)) std::copy(v, v + 8, ops.quad);
         }
+        ops.deskew_degrees = std::clamp(float_field(quad, "deskew", 0.0f), -15.0f, 15.0f);
     }
     if (const EditStage* shadow = recipe.find("shadow")) {
         ops.strength = std::clamp(float_field(shadow, "strength", 0.0f), 0.0f, 1.0f);
@@ -286,6 +308,10 @@ ImageOps image_ops_from_recipe(const EditRecipe& recipe) {
     }
     if (const EditStage* brightness = recipe.find("brightness"))
         ops.brightness = std::clamp(float_field(brightness, "value", 0.0f), -1.0f, 1.0f);
+    if (const EditStage* mode = recipe.find("mode")) {
+        auto name = json_field(mode->params_json, "name");
+        if (name) ops.output_mode = output_mode_from_name(*name);
+    }
     if (const EditStage* autocrop = recipe.find("autocrop")) {
         // The stage may carry its flag in `enabled` or in its own `value`.
         auto enabled = json_field(autocrop->params_json, "enabled");

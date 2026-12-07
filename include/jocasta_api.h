@@ -306,7 +306,17 @@ typedef struct jn_image_ops {
     float enhance_strength;   /* 0..1 for enhance alone; 0 follows `strength` */
     float brightness;         /* -1..1 added to every channel; 0 leaves it alone */
     float deskew_degrees;     /* residual rotation after the corners, -15..15 */
+    int output_mode;          /* jn_output_mode: final conversion, 0 leaves colour */
 } jn_image_ops;
+
+/* Final conversion, applied after the crop. */
+typedef enum jn_output_mode {
+    JN_MODE_COLOR = 0,
+    JN_MODE_ENHANCED = 1,
+    JN_MODE_GRAY = 2,
+    JN_MODE_BW = 3,
+    JN_MODE_INK_SAVER = 4
+} jn_output_mode;
 
 typedef enum jn_page_sizing {
     JN_PAGE_FIT = 0,          /* fixed page size, image scaled to fit the margin box */
@@ -565,6 +575,8 @@ jn_status jn_doc_path(jn_lib *lib, jn_id id, char *out, int cap);
 
 /* Viewer -------------------------------------------------------------------- */
 jn_status jn_view_open(jn_lib *lib, jn_id id, jn_view **out);
+/* Opens the untouched original even when the document has an applied edit. */
+jn_status jn_view_open_original(jn_lib *lib, jn_id id, jn_view **out);
 void jn_view_close(jn_view *view);
 jn_status jn_view_info(jn_view *view, int *pages, int *ready, int *failed, char *error, int cap);
 jn_status jn_view_get_page(jn_view *view, int page, float scale, jn_bitmap *out);

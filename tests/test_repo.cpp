@@ -1,5 +1,10 @@
 #include "doctest.h"
 
+#include <sqlite3.h>
+
+#include <atomic>
+#include <thread>
+
 #include "db/repo.h"
 #include "search/query_parser.h"
 #include "test_util.h"
@@ -314,3 +319,104 @@ TEST_CASE("title sort is case-insensitive across the chosen page") {
     CHECK(page->hits[1].title == "Banana");
     CHECK(page->hits[2].title == "cherry");
 }
+
+TEST_CASE("tag identity folds Persian variants and preserves the display name") {
+    TempDir dir;
+    auto repo = make_sqlite_repo();
+    REQUIRE(repo->open(dir.path / "library.db"));
+
+    auto arabic_result = repo->ensure_tag("كتاب");
+    auto persian_result = repo->ensure_tag("کتاب");
+    REQUIRE(arabic_result);
+    REQUIRE(persian_result);
+    CHECK(*arabic_result == *persian_result);
+
+    auto tags = repo->tags();
+    REQUIRE(tags);
+    REQUIRE(tags->size() == 1);
+    CHECK(tags->front().name == "كتاب");   // the first spelling is the display name
+    CHECK_FALSE(tags->front().normalized_name.empty());
+
+    Document d = make_doc(sha('a'), "Persian tag");
+    auto id = repo->insert_document(d, DocText{}, {"کتاب"});
+    REQUIRE(id);
+    auto by_tag = repo->search(parse_query("tag:كتاب"), 0, 10);
+    REQUIRE(by_tag);
+    CHECK(by_tag->total == 1);
+    auto by_persian = repo->search(parse_query("tag:کتاب"), 0, 10);
+    REQUIRE(by_persian);
+    CHECK(by_persian->total == 1);
+}
+
+TEST_CASE("legacy tags are backfilled and duplicate identities merge") {
+    TempDir dir;
+    const std::filesystem::path db_path = dir.path / "library.db";
+    {
+        auto repo = make_sqlite_repo();
+        REQUIRE(repo->open(db_path));
+        Document d = make_doc(sha('a'), "Legacy tag");
+        REQUIRE(repo->insert_document(d, DocText{}, {"کتاب"}));
+    }
+    {
+        sqlite3* db = nullptr;
+        REQUIRE(sqlite3_open(db_path.string().c_str(), &db) == SQLITE_OK);
+        // A pre-migration row has no normalized key. The unique index permits
+        // several NULLs, exactly the state a crash between migration and
+        // backfill leaves behind.
+        REQUIRE(sqlite3_exec(db,
+                             "INSERT INTO tags(name,normalized_name,color) VALUES('كتاب',NULL,0)",
+                             nullptr, nullptr, nullptr) == SQLITE_OK);
+        sqlite3_close(db);
+    }
+    auto repo = make_sqlite_repo();
+    REQUIRE(repo->open(db_path));
+    auto tags = repo->tags();
+    REQUIRE(tags);
+    CHECK(tags->size() == 1);
+    CHECK(tags->front().name == "کتاب");
+    CHECK_FALSE(tags->front().normalized_name.empty());
+
+    auto page = repo->search(parse_query("tag:کتاب"), 0, 10);
+    REQUIRE(page);
+    CHECK(page->total == 1);
+}
+
+TEST_CASE("concurrent tag creation cannot create duplicates") {
+    TempDir dir;
+    const std::filesystem::path db_path = dir.path / "library.db";
+    auto first = make_sqlite_repo();
+    REQUIRE(first->open(db_path));
+    auto second = make_sqlite_repo();
+    REQUIRE(second->open(db_path));
+
+    std::atomic<bool> start{false};
+    std::atomic<bool> ok{true};
+    std::atomic<int64_t> first_id{0}, second_id{0};
+    std::thread a([&] {
+        while (!start.load()) std::this_thread::yield();
+        for (int i = 0; i < 40; i++) {
+            auto result = first->ensure_tag("کتاب");
+            if (!result) ok.store(false);
+            else first_id.store(*result);
+        }
+    });
+    std::thread b([&] {
+        while (!start.load()) std::this_thread::yield();
+        for (int i = 0; i < 40; i++) {
+            auto result = second->ensure_tag("كتاب");
+            if (!result) ok.store(false);
+            else second_id.store(*result);
+        }
+    });
+    start.store(true);
+    a.join();
+    b.join();
+
+    CHECK(ok.load());
+    CHECK(first_id.load() == second_id.load());
+    auto tags = first->tags();
+    REQUIRE(tags);
+    CHECK(tags->size() == 1);
+    CHECK(tags->front().document_count == 0);
+}
+

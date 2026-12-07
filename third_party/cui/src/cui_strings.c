@@ -10,6 +10,8 @@ static const cui_strings cui__english = {
     { "Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun" },
     { "Mo", "Tu", "We", "Th", "Fr", "Sa", "Su" },
     "Today",
+    "Filter",
+    "Total",
 };
 
 void cui_set_strings(cui_ctx *ui, const cui_strings *strings) { ui->strings = strings; }
@@ -27,6 +29,12 @@ const char *cui__weekday_name(cui_ctx *ui, int d) { CUI__STR(weekday, 7, d); }
 const char *cui__weekday_short(cui_ctx *ui, int d) { CUI__STR(weekday_short, 7, d); }
 const char *cui__weekday_min(cui_ctx *ui, int d) { CUI__STR(weekday_min, 7, d); }
 const char *cui__today_text(cui_ctx *ui) { return ui->strings && ui->strings->today ? ui->strings->today : cui__english.today; }
+const char *cui__add_filter_text(cui_ctx *ui) {
+    return ui->strings && ui->strings->add_filter ? ui->strings->add_filter : cui__english.add_filter;
+}
+const char *cui__total_text(cui_ctx *ui) {
+    return ui->strings && ui->strings->total ? ui->strings->total : cui__english.total;
+}
 
 /* a byte count: "512 bytes", "4.2 KB", "18 MB" (powers of 1000) */
 const char *cui__size_text(cui_ctx *ui, double v) {
@@ -58,4 +66,27 @@ int cui__utc_offset(int64_t t64) {
     if (d > 1) d = -1;
     if (d < -1) d = 1;
     return d * 1440 + (lt.tm_hour - gt.tm_hour) * 60 + (lt.tm_min - gt.tm_min);
+}
+
+/* Maps ASCII digits and the decimal point in a formatted number to the
+ * locale's digit table, so widget values read in Persian too. Returns a
+ * frame-allocated string; the input is left untouched. */
+const char *cui__locale_number(cui_ctx *ui, const char *s) {
+    if (!s || !ui->strings || !ui->strings->digit[0]) return s;
+    size_t n = strlen(s);
+    char *o = cui__frame_alloc(ui, n * 2 + 1);
+    size_t w = 0;
+    for (size_t i = 0; i < n; i++) {
+        unsigned char c = (unsigned char)s[i];
+        if (c >= '0' && c <= '9') {
+            const char *d = ui->strings->digit[c - '0'];
+            while (d && *d) o[w++] = *d++;
+        } else if (c == '.' && ui->strings->decimal) {
+            for (const char *d = ui->strings->decimal; *d; d++) o[w++] = *d;
+        } else {
+            o[w++] = (char)c;
+        }
+    }
+    o[w] = 0;
+    return o;
 }

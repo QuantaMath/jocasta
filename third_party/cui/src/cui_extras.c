@@ -129,7 +129,7 @@ bool cui_radio_cards_ex(cui_ctx *ui, const char *id_str, const cui_choice *choic
 /* Tag input                                                                */
 /* ------------------------------------------------------------------------ */
 
-typedef struct { char typing[96]; float hover; } cui__tag_state;
+typedef struct { char typing[96]; float hover; bool was_focused; } cui__tag_state;
 
 /** Count all committed tags even when only the first slots have room to draw. */
 static int cui__tag_split(const char *buf, int *starts, int *lens, int max) {
@@ -194,7 +194,12 @@ bool cui_tag_input_ex(cui_ctx *ui, const char *id_str, char *buf, size_t cap, co
     cui_id id = cui_make_id(ui, id_str);
     cui_id fid = id ^ 0x7A6u;
     cui__tag_state *st = cui_state(ui, id, sizeof *st);
+    if (o->reset_pending) st->typing[0] = 0;
     bool changed = false;
+    /* Leaving the field commits what was typed, so pressing Save or moving to
+     * another field never drops a tag the user can still see. */
+    if (ui->focus != fid && st->was_focused && st->typing[0])
+        changed |= cui__tag_add(buf, cap, st->typing), st->typing[0] = 0;
     int starts[64], lens[64];
     int count = cui__tag_split(buf, starts, lens, 64);
     int n = CUI_MIN(count, 64);
@@ -287,8 +292,25 @@ bool cui_tag_input_ex(cui_ctx *ui, const char *id_str, char *buf, size_t cap, co
         changed |= cui__tag_add(buf, cap, st->typing);
         st->typing[0] = 0;
     }
+    st->was_focused = ui->focus == fid;
+    if (o->pending && o->pending_cap > 0) {
+        int pn = (int)strlen(st->typing);
+        if (pn >= o->pending_cap) pn = o->pending_cap - 1;
+        memcpy(o->pending, st->typing, (size_t)pn);
+        o->pending[pn] = 0;
+    }
     ui->last_id = id;
     return changed;
+}
+
+bool cui_tag_input_accept(cui_ctx *ui, const char *id_str, char *buf, size_t cap, const char *tag) {
+    if (!ui || !id_str || !buf || !tag) return false;
+    cui_id id = cui_make_id(ui, id_str);
+    cui__tag_state *st = cui_state(ui, id, sizeof *st);
+    if (!cui__tag_add(buf, cap, tag)) return false;
+    st->typing[0] = 0;
+    ui->focus = id ^ 0x7A6u;   /* keep typing the next tag */
+    return true;
 }
 
 /* ------------------------------------------------------------------------ */

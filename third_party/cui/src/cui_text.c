@@ -20,7 +20,7 @@
 #ifdef CUI_TEXT_SHAPING
 #include "cui_shape.h"
 #include "cui_bidi.h"
-typedef struct { int font, id, start; float x, y, advance; } cui_shaped_glyph;
+typedef struct { int font, id, start; float x, y, advance; bool rtl; } cui_shaped_glyph;
 typedef struct cui_shaped_line {
     struct cui_shaped_line *next;
     int start, end, font, count;
@@ -431,15 +431,33 @@ static bool cui__iter_next(cui__glyph_iter *it) {
 }
 
 #ifdef CUI_TEXT_SHAPING
-bool cui__text_needs_shaping(cui_ctx *ui, const char *text, int len) {
-    if (ui->text_unshaped) return false;
-    if (ui->text_paragraph) return true;
+/* True when the text holds script or controls the shaper and bidi pass must order. */
+bool cui__text_rtl_script(const char *text, int len) {
     for (int p = 0; p < len;) {
         uint32_t cp;
         p += cui__utf8_decode(text + p, len - p, &cp);
         if ((cp >= 0x590 && cp <= 0x8ff) || (cp >= 0xfb1d && cp <= 0xfdff) ||
             (cp >= 0xfe70 && cp <= 0xfeff) || (cp >= 0x200c && cp <= 0x200f) ||
             (cp >= 0x202a && cp <= 0x202e) || (cp >= 0x2066 && cp <= 0x2069)) return true;
+    }
+    return false;
+}
+
+bool cui__text_needs_shaping(cui_ctx *ui, const char *text, int len) {
+    if (ui->text_unshaped) return false;
+    if (ui->text_paragraph) return true;
+    return cui__text_rtl_script(text, len);
+}
+
+/* Paragraph base from its first strong character: Persian stays right to left
+ * inside an English interface. */
+bool cui__text_rtl_base(cui_ctx *ui, const char *text, int len) {
+    (void)ui;
+    for (int at = 0; at < len;) {
+        uint32_t cp;
+        at += cui__utf8_decode(text + at, len - at, &cp);
+        int dir = cui__bidi_strong_direction(cp);
+        if (dir >= 0) return dir == 1;
     }
     return false;
 }
@@ -475,6 +493,20 @@ static float cui__text_width_raw(cui_ctx *ui, cui_font font, float size, const c
 
 float cui__text_width(cui_ctx *ui, cui_font font, float size, const char *text, int len, bool tabular) {
     return cui__text_width_raw(ui, cui__resolve_font(ui, font), size, text, len, tabular);
+}
+
+/* Width laid out with the paragraph's own base direction, so it matches what a
+ * shaped draw of the same text measured. */
+float cui__text_width_auto(cui_ctx *ui, cui_font font, float size, const char *text, int len) {
+#ifdef CUI_TEXT_SHAPING
+    cui_direction direction = ui->text_direction;
+    ui->text_direction = CUI_DIRECTION_AUTO;
+    float w = cui__text_width(ui, font, size, text, len, false);
+    ui->text_direction = direction;
+    return w;
+#else
+    return cui__text_width(ui, font, size, text, len, false);
+#endif
 }
 
 float cui__font_line_height(cui_ctx *ui, cui_font font, float size) {
@@ -1066,7 +1098,7 @@ static float cui__shape_run(cui_ctx *ui, cui_font font, float size, const char *
                     cui_shape_glyph *g = &input[k];
                     CUI__GROW(ui, glyphs, glyph_count, glyph_cap, 1);
                     glyphs[glyph_count++] = (shaped_glyph){ gf, g->id, g->cluster,
-                        span->width + g->x * em, g->y * em, g->advance * em };
+                        span->width + g->x * em, g->y * em, g->advance * em, rtl };
                     span->width += g->advance * em;
                     span->count++;
                 }
@@ -1120,6 +1152,68 @@ paint:
         }
     }
     return cached->width;
+}
+#endif
+
+/* ---- shaped metrics for editing ---- */
+#ifdef CUI_TEXT_SHAPING
+/* The shaped line for one paragraph line, built or reused from the cache.
+ * Both the paint path and the caret math go through this, so a caret always
+ * lands on the very glyphs that are drawn. */
+static cui_shaped_line *cui__shaped_metrics(cui_ctx *ui, cui_font font, float size, const char *text, int len) {
+    font = cui__resolve_font(ui, font);
+    if (font < 0 || !text) return NULL;
+    /* base -1 = first strong character: the same key the paint path shapes under.
+     * shape_run re-derives its key from the context, so pin AUTO around the call;
+     * during input logic the context still carries the interface direction. */
+    int requested = -1;
+    cui_shaped_paragraph *p = cui__paragraph(ui, text, len, requested);
+    if (!p) return NULL;
+    cui_direction direction = ui->text_direction;
+    ui->text_direction = CUI_DIRECTION_AUTO;
+    cui__shape_run(ui, font, size, text, len, false, false, 0, 0, (cui_color){0}, 1e30f, NULL);
+    ui->text_direction = direction;
+    for (cui_shaped_line *c = p->lines; c; c = c->next)
+        if (c->start == 0 && c->end == len && c->font == font && c->size == size && !c->tabular) return c;
+    return NULL;
+}
+
+/* Visual x of the caret placed before byte `off`. A caret sits on a cluster
+ * boundary, at the edge its run grows from: the left in LTR, the right in RTL. */
+float cui__text_x_at(cui_ctx *ui, cui_font font, float size, const char *text, int len, int off) {
+    if (len <= 0) return 0;
+    if (off < 0) off = 0;
+    if (off > len) off = len;
+    cui_shaped_line *l = cui__shaped_metrics(ui, font, size, text, len);
+    if (!l) return cui__text_width(ui, font, size, text, off, false);
+    int pick = -1;
+    for (int j = 0; j < l->count; j++) {
+        int s = l->glyphs[j].start;
+        if (s <= off && (pick < 0 || s >= l->glyphs[pick].start)) pick = j;
+    }
+    if (pick < 0) return 0;
+    const cui_shaped_glyph *g = &l->glyphs[pick];
+    bool at_end = off >= len;
+    if (g->rtl) return at_end ? g->x : g->x + g->advance;
+    return at_end ? g->x + g->advance : g->x;
+}
+
+/* Offset whose caret edge is nearest x, for clicks inside a shaped line. */
+int cui__text_pos_at(cui_ctx *ui, cui_font font, float size, const char *text, int len, float x) {
+    cui_shaped_line *l = cui__shaped_metrics(ui, font, size, text, len);
+    if (!l || l->count <= 0) return cui__text_hit(ui, font, size, text, len, x);
+    int best = 0;
+    float best_d = 1e30f;
+    for (int j = 0; j < l->count; j++) {
+        const cui_shaped_glyph *g = &l->glyphs[j];
+        float lead = g->rtl ? g->x + g->advance : g->x;
+        float d = fabsf(lead - x);
+        if (d < best_d - 0.01f) { best_d = d; best = g->start; }
+    }
+    const cui_shaped_glyph *last = &l->glyphs[l->count - 1];
+    float tail = last->rtl ? last->x : last->x + last->advance;
+    if (fabsf(tail - x) < best_d) best = len;
+    return CUI_CLAMP(best, 0, len);
 }
 #endif
 

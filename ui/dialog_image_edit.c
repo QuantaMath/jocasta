@@ -1,6 +1,6 @@
 // Image editor: straighten a photographed page, crop, auto-crop, shadow
-// removal, enhance and brightness. The result is imported as a new PNG
-// document; the original stays untouched.
+// removal, enhance, brightness and the output mode. Saving applies the edit in
+// place: the original stays on disk and the document points at the render.
 #include "ui.h"
 
 #include <math.h>
@@ -284,7 +284,7 @@ void edit_image_dialog_draw(cui_ctx *ui, app *a) {
         return;
     }
     if (!cui_dialog_begin(ui, T("Edit image"), &a->dlg_edit_image,
-                          &(cui_dialog_opts){.description = T("Saved as a new image; the original stays as it is."),
+                          &(cui_dialog_opts){.description = T("Saved in place; the original is kept and can be restored."),
                                              .width = 940, .resizable = true}))
         return;
     jn_image_ops *ops = &a->edit_image_ops;
@@ -385,6 +385,14 @@ void edit_image_dialog_draw(cui_ctx *ui, app *a) {
             } else {
                 cui_muted(ui, "Auto picks the shadow, contrast and brightness amounts.");
             }
+            {
+                static const char *const modes[] = {"Colour", "Enhanced", "Grey", "Black & white", "Ink saver"};
+                int mode = ops->output_mode;
+                if (cui_select(ui, "Output###edit-mode", modes, 5, &mode, .label = T("Output"))) {
+                    ops->output_mode = mode;
+                    a->edit_image_dirty = true;
+                }
+            }
             bool autocrop = ops->autocrop != 0;
             if (cui_switch(ui, T("Auto-crop the border"), &autocrop)) {
                 ops->autocrop = autocrop;
@@ -433,12 +441,14 @@ void edit_image_dialog_draw(cui_ctx *ui, app *a) {
         edit_release_src(a);
     }
     if (cui_button(ui, "Reset###edit-reset", .icon = CUI_ICON_UNDO_2)) edit_reset(a);
-    if (cui_button(ui, "Save as new image###edit-save", .variant = CUI_BUTTON_PRIMARY, .icon = CUI_ICON_SAVE,
+    if (cui_button(ui, "Apply###edit-save", .variant = CUI_BUTTON_PRIMARY, .icon = CUI_ICON_SAVE,
                    .disabled = a->edit_image_failed)) {
         if (a->edit_image_warp) edit_quad_apply(ops, a->edit_image_quad);
         else edit_quad_zero(ops);
         uint64_t gen = 0;
-        jn_status st = jn_save_image_edit(a->lib, a->edit_image_id, ops, &gen);
+        // Replace in place: the original file stays untouched and Revert puts
+        // the document back on it.
+        jn_status st = jn_apply_image_ops(a->lib, a->edit_image_id, ops, &gen);
         if (st.code == JN_OK) {
             a->edit_save_gen = gen;
             a->dlg_edit_image = false;

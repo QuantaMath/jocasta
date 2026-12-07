@@ -44,6 +44,10 @@ Result<EditRecipe> recipe_from_json(std::string_view json);
 EditRecipe recipe_from_image_ops(const ImageOps& ops);
 ImageOps image_ops_from_recipe(const EditRecipe& recipe);
 
+// Stable names for the output modes, used by the recipe and the CLI.
+const char* output_mode_name(OutputMode mode);
+OutputMode output_mode_from_name(std::string_view name);
+
 // A minimal JSON reader for the flat objects the recipe uses. Numbers and
 // strings only; returns nullopt on malformed input.
 std::optional<std::string> json_field(std::string_view object, std::string_view key);

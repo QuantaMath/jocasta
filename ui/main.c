@@ -10,7 +10,7 @@
 static void import_via_dialog(app *a) {
     char path[1024];
     if (!cui_app_file_dialog(a->window, &(cui_file_dialog_opts){
-            .kind = CUI_FILE_OPEN, .title = "Import documents"}, path, sizeof path))
+            .kind = CUI_FILE_OPEN, .title = T("Import documents")}, path, sizeof path))
         return;
     const char *paths[] = {path};
     uint64_t batch = 0;
@@ -48,11 +48,6 @@ static void handle_events(app *a) {
                 app_refresh_lists(a);
                 app_trigger_search(a);
                 a->stats_loaded = false;
-                // An image edit save ends with the same event; show its result.
-                if (a->edit_save_gen && ev->generation == a->edit_save_gen) {
-                    a->edit_save_gen = 0;
-                    if (ev->code == 0 && ev->document_id > 0) app_open_doc(a, ev->document_id);
-                }
                 break;
             case JN_EVENT_SEARCH_DONE: {
                 if (ev->generation != a->gen) break;
@@ -110,6 +105,28 @@ static void handle_events(app *a) {
             case JN_EVENT_SCAN_DONE:
                 app_scan_events(a, ev);
                 break;
+            case JN_EVENT_EDIT_DONE: {
+                // An open tab holds the previous version; close it so the next
+                // open resolves the render. The list and stats change too.
+                if (a->edit_save_gen && ev->generation == a->edit_save_gen) a->edit_save_gen = 0;
+                for (int k = 0; k < a->ntab; k++) {
+                    if (a->tabs[k].doc_id == ev->document_id) {
+                        app_close_tab(a, k);
+                        break;
+                    }
+                }
+                app_refresh_lists(a);
+                a->stats_loaded = false;
+                if (ev->code == 0) {
+                    app_notify(a, ev->message, CUI_TONE_SUCCESS);
+                    a->preview_id = ev->document_id;
+                } else if (ev->code == 1) {
+                    app_notify(a, ev->message, CUI_TONE_DANGER);
+                } else if (ev->code == 3) {
+                    app_notify(a, ev->message, CUI_TONE_WARNING);
+                }
+                break;
+            }
             case JN_EVENT_COPY_TEXT_DONE: {
                 doc_tab *tab = NULL;
                 for (int k = 0; k < a->ntab; k++) {
@@ -270,17 +287,24 @@ static void top_bar(cui_ctx *ui, app *a) {
 static void status_bar(cui_ctx *ui, app *a) {
     cui_row(ui, .width = CUI_FILL, .pad_x = 14, .pad_y = 6, .gap = 10, .bg = CUI_COLOR_SURFACE_MUTED) {
         if (a->importing) {
-            char msg[600];
-            snprintf(msg, sizeof msg, "Importing %d/%d · %s", a->imp_cur, a->imp_total, a->imp_msg);
+            char cur[32], total[32], msg[600];
+            i18n_number(a->imp_cur, cur, sizeof cur);
+            i18n_number(a->imp_total, total, sizeof total);
+            snprintf(msg, sizeof msg, "%s %s/%s · %s", T("Importing"), cur, total, a->imp_msg);
             cui_secondary(ui, msg);
         } else if (a->status[0]) {
             cui_secondary(ui, a->status);
         }
         cui_spacer(ui);
         if (a->pending_jobs_hint > 0) cui_badge(ui, "Working", .tone = CUI_TONE_INFO);
-        cui_textf(ui, "%d%s document%s", a->total, a->total_capped ? "+" : "",
-                  a->total == 1 && !a->total_capped ? "" : "s");
-        if (a->ntab > 0) cui_textf(ui, "· %d tab%s", a->ntab, a->ntab == 1 ? "" : "s");
+        char count[32];
+        i18n_number(a->total, count, sizeof count);
+        cui_textf(ui, "%s%s %s", count, a->total_capped ? "+" : "",
+                  T(a->total == 1 && !a->total_capped ? "Document" : "Documents"));
+        if (a->ntab > 0) {
+            i18n_number(a->ntab, count, sizeof count);
+            cui_textf(ui, "· %s %s", count, T(a->ntab == 1 ? "Tab" : "Tabs"));
+        }
         cui_muted(ui, "Ctrl K");
     }
 }
@@ -297,7 +321,9 @@ static void drain_global_drops(cui_ctx *ui, app *a) {
         a->importing = true;
         a->imp_cur = 0;
         a->imp_total = n;
-        snprintf(a->imp_msg, sizeof a->imp_msg, "%d dropped file(s)", n);
+        char count[32];
+        i18n_number(n, count, sizeof count);
+        snprintf(a->imp_msg, sizeof a->imp_msg, "%s %s", count, T("dropped file(s)"));
     }
 }
 
@@ -367,6 +393,8 @@ int main(int argc, char **argv) {
         }
     } else if (demo && strcmp(demo, "print") == 0) {
         // Opens once the first results arrive: JOCASTA_DEMO=print.
+    } else if (demo && strcmp(demo, "edit") == 0) {
+        // Opens once the first results arrive: JOCASTA_DEMO=edit.
     } else if (demo && (strcmp(demo, "search") == 0 || strcmp(demo, "viewer") == 0)) {
         const char *q = getenv("JOCASTA_DEMO_QUERY");
         if (q) {
@@ -381,6 +409,13 @@ int main(int argc, char **argv) {
         handle_events(&state);
         if (demo && strcmp(demo, "viewer") == 0 && state.active_tab < 0 && state.nhits > 0)
             app_open_doc(&state, state.hits[0].id);
+        if (demo && strcmp(demo, "edit") == 0 && !state.dlg_edit && state.nhits > 0) {
+            static bool edit_demo_opened = false;
+            if (!edit_demo_opened) {
+                edit_demo_opened = true;
+                dialog_open_edit(&state, state.hits[0].id);
+            }
+        }
         if (demo && strcmp(demo, "print") == 0 && !state.dlg_print && state.nhits > 0) {
             static bool print_demo_opened = false;
             if (!print_demo_opened) {

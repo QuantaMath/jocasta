@@ -16,6 +16,7 @@
 #include "imaging/load.h"
 #include "imaging/process.h"
 #include "imaging/pyramid.h"
+#include "imaging/shadow.h"
 #include "jobs/parallel.h"
 #include "pdf/build_pdf.h"
 #include "render/thumbs.h"
@@ -99,6 +100,20 @@ int main(int argc, char** argv) {
     std::printf("drag tier (480 px):           %8.1f ms\n", drag_ms);
 
     t = Clock::now();
+    ShadowOptions shadow;
+    shadow.strength = 0.6f;
+    Bitmap shadowed = page;
+    remove_shadow(shadowed, shadow);
+    const double shadow_ms = ms_since(t);
+    std::printf("shadow only 12 MP:            %8.1f ms\n", shadow_ms);
+
+    t = Clock::now();
+    const auto gain = shadow_gain_map(page, shadow);
+    const double gain_ms = ms_since(t);
+    std::printf("shadow gain map 12 MP:        %8.1f ms  (budget 150), %dx%d\n", gain_ms, gain.width,
+                gain.height);
+
+    t = Clock::now();
     Bitmap warped = page;
     const float quad[8] = {0.06f, 0.05f, 0.95f, 0.08f, 0.93f, 0.94f, 0.05f, 0.92f};
     warp_quad(warped, quad);
@@ -175,8 +190,9 @@ int main(int argc, char** argv) {
                 static_cast<double>(size) / 1048576.0, st.ok() ? "" : " FAILED");
     std::filesystem::remove(path, ec);
 
-    std::printf("\nbudgets (Phase 2): proxy <= 100 ms, full <= 1500 ms, drag <= 30 ms, detect <= 300 ms\n");
-    bool ok = proxy_ms <= 100.0 && full_ms <= 1500.0 && drag_ms <= 30.0 && detect_ms <= 300.0;
+    std::printf("\nbudgets (Phase 3): proxy <= 100, full <= 1500, drag <= 30, detect <= 300, gain map <= 150 ms\n");
+    bool ok = proxy_ms <= 100.0 && full_ms <= 1500.0 && drag_ms <= 30.0 && detect_ms <= 300.0 &&
+              gain_ms <= 150.0;
     std::printf("result: %s\n", ok ? "PASS" : "MISS");
     return (strict && !ok) ? 1 : 0;
 }

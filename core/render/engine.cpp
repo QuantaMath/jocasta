@@ -4,6 +4,7 @@
 #include <cmath>
 
 #include "ingest/mime_sniff.h"
+#include "jobs/parallel.h"
 #include "render/image_engine.h"
 #include "render/pdf_engine.h"
 
@@ -29,7 +30,8 @@ Bitmap resize_rgba(const Bitmap& src, int width, int height) {
 
     const double sx = static_cast<double>(src.width) / width;
     const double sy = static_cast<double>(src.height) / height;
-    for (int y = 0; y < height; y++) {
+    parallel_rows(height, [&](int row_begin, int row_end) {
+    for (int y = row_begin; y < row_end; y++) {
         double fy = (y + 0.5) * sy - 0.5;
         int y0 = static_cast<int>(std::floor(fy));
         double ty = fy - y0;
@@ -56,6 +58,7 @@ Bitmap resize_rgba(const Bitmap& src, int width, int height) {
             }
         }
     }
+    });
     return out;
 }
 

@@ -93,16 +93,6 @@ void largest_quad(const std::vector<Pt>& hull, Pt out[4], float* out_area) {
     *out_area = best;
 }
 
-// Distance from `p` to the segment a-b, used to measure edge support.
-float point_segment_distance(const Pt& p, const Pt& a, const Pt& b) {
-    const float dx = b.x - a.x, dy = b.y - a.y;
-    const float len2 = dx * dx + dy * dy;
-    if (len2 < 1e-9f) return std::hypot(p.x - a.x, p.y - a.y);
-    float t = ((p.x - a.x) * dx + (p.y - a.y) * dy) / len2;
-    t = std::clamp(t, 0.0f, 1.0f);
-    return std::hypot(p.x - (a.x + t * dx), p.y - (a.y + t * dy));
-}
-
 // Luma of the working copy, plus its Sobel gradient magnitude. Both are used
 // by every generator and by the scorer.
 struct Gradient {

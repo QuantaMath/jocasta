@@ -771,7 +771,7 @@ void cui_progress_ex(cui_ctx *ui, float value, const cui_progress_opts *o) {
         if (o->label) cui__label_text(ui, o->label, CUI_FONT_MEDIUM, cui__fs(ui, ui->theme.text_body), CUI_C(ui, FOREGROUND));
         cui_spacer(ui);
         if (o->show_value && !o->indeterminate) {
-            int t = cui__text_node(ui, cui__frame_printf(ui, "%d%%", (int)(value * 100 + 0.5f)), -1, CUI_FONT_BODY,
+            int t = cui__text_node(ui, cui__locale_number(ui, cui__frame_printf(ui, "%d%%", (int)(value * 100 + 0.5f))), -1, CUI_FONT_BODY,
                                    cui__fs(ui, ui->theme.text_body), CUI_C(ui, TEXT_SECONDARY), false);
             ui->nodes[t].flags |= CUI_NF_TABULAR;
             ui->nodes[t].line_height = 1.3f;

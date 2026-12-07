@@ -165,8 +165,9 @@ public:
     void start_rules(bool dry_run, const std::vector<int64_t>& document_ids);
     std::shared_ptr<RulePreview> rules_preview();
 
-    // Viewer sessions.
-    std::shared_ptr<ViewHandle> open_view(int64_t document_id);
+    // Viewer sessions. `show_original` opens the untouched file even when the
+    // document has an edit, for the viewer's before/after toggle.
+    std::shared_ptr<ViewHandle> open_view(int64_t document_id, bool show_original = false);
     void close_view(const std::shared_ptr<ViewHandle>& view);
     std::shared_ptr<const Bitmap> get_page(const std::shared_ptr<ViewHandle>& view, int page, float scale,
                                            bool* pending, bool* failed, std::string* error);

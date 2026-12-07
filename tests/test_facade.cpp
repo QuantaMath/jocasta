@@ -488,3 +488,74 @@ TEST_CASE("C facade: a failed library switch keeps the current library usable") 
     CHECK(jn_get_doc(lib, 1, &doc).code == JN_ERR_NOT_FOUND);
     jn_close(lib);
 }
+
+TEST_CASE("C facade: locale, tag identity and the shared category assignment") {
+    TempDir dir;
+    const std::string root = jocasta::path_to_utf8(dir.path / "library");
+    jn_lib* lib = nullptr;
+    REQUIRE(jn_open(root.c_str(), &lib).code == JN_OK);
+
+    std::string path = data_path("sample.pdf").string();
+    const char* paths[] = {path.c_str()};
+    uint64_t batch = 0;
+    REQUIRE(jn_import_paths(lib, paths, 1, 0, &batch).code == JN_OK);
+    bool done = false;
+    for (int i = 0; i < 600 && !done; i++) {
+        jn_event events[32];
+        int count = 0;
+        if (jn_poll_events(lib, events, 32, &count).code != JN_OK) break;
+        for (int k = 0; k < count; k++)
+            if (events[k].type == JN_EVENT_INGEST_DONE) done = true;
+        if (!done) std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    }
+    REQUIRE(done);
+    for (int i = 0; i < 600 && jn_pending_jobs(lib) > 0; i++)
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+
+    uint64_t gen = 0;
+    REQUIRE(jn_search(lib, "", 0, 10, &gen).code == JN_OK);
+    jn_result_page* page = nullptr;
+    for (int i = 0; i < 600 && !page; i++) {
+        if (jn_search_page(lib, gen, &page).code == JN_OK) break;
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    }
+    REQUIRE(page);
+    REQUIRE(jn_result_count(page) >= 1);
+    const jn_id document_id = jn_result_hit(page, 0)->id;
+    jn_result_free(page);
+
+    CHECK(std::string(jn_locale(lib)) == "en");
+    CHECK(jn_locale_rtl(lib) == 0);
+    REQUIRE(jn_set_locale(lib, "fa").code == JN_OK);
+    CHECK(std::string(jn_locale(lib)) == "fa");
+    CHECK(jn_locale_rtl(lib) == 1);
+    REQUIRE(jn_set_calendar(lib, "jalali").code == JN_OK);
+    CHECK(std::string(jn_calendar(lib)) == "jalali");
+
+    char text[128] = {0};
+    REQUIRE(jn_format_date(lib, "2024-03-20", 0, text, sizeof text).code == JN_OK);
+    CHECK(std::string(text) == "۱۴۰۳-۰۱-۰۱");
+    REQUIRE(jn_format_number(lib, 1234, text, sizeof text).code == JN_OK);
+    CHECK(std::string(text) == "۱٬۲۳۴");
+
+    char normalized[128] = {0};
+    REQUIRE(jn_normalize_tag("كتاب", normalized, sizeof normalized).code == JN_OK);
+    char persian[128] = {0};
+    REQUIRE(jn_normalize_tag("کتاب", persian, sizeof persian).code == JN_OK);
+    CHECK(std::string(normalized) == std::string(persian));
+
+    jn_id category = 0;
+    REQUIRE(jn_create_category(lib, "Archive", 0, &category).code == JN_OK);
+    REQUIRE(jn_assign_category(lib, document_id, category).code == JN_OK);
+    jn_doc doc{};
+    REQUIRE(jn_get_doc(lib, document_id, &doc).code == JN_OK);
+    CHECK(doc.category_id == category);
+    CHECK(jn_assign_category(lib, 999999, category).code == JN_ERR_NOT_FOUND);
+    CHECK(jn_assign_category(lib, document_id, 999999).code == JN_ERR_NOT_FOUND);
+
+    jn_close(lib);
+    REQUIRE(jn_open(root.c_str(), &lib).code == JN_OK);
+    CHECK(std::string(jn_locale(lib)) == "fa");
+    CHECK(std::string(jn_calendar(lib)) == "jalali");
+    jn_close(lib);
+}

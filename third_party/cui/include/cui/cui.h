@@ -190,6 +190,9 @@ typedef struct cui_ctx_desc {
 CUI_API cui_ctx *cui_create(const cui_ctx_desc *desc);
 CUI_API void cui_destroy(cui_ctx *ui);
 CUI_API void cui_set_renderer(cui_ctx *ui, const cui_renderer_iface *renderer);
+/* Change the root direction at runtime; language switches need this because
+ * the context direction is otherwise fixed at creation. */
+CUI_API void cui_set_direction(cui_ctx *ui, cui_direction direction);
 
 /* Size of the drawable area in logical points, and the scale to pixels
  * (2.0 on a typical retina display). */
@@ -462,6 +465,10 @@ typedef struct cui_strings {
     const char *weekday_short[7];   /* "Mon" ... */
     const char *weekday_min[7];     /* "Mo" ... */
     const char *today;              /* "Today" */
+    const char *add_filter;         /* "Filter", the filter bar's add button */
+    const char *total;              /* "Total", the donut's centre caption */
+    const char *digit[10];          /* "۰".."۹": localized glyphs for ASCII digits, "." uses decimal */
+    const char *decimal;            /* the locale's decimal mark, "." by default */
 } cui_strings;
 CUI_API void cui_set_strings(cui_ctx *ui, const cui_strings *strings);
 CUI_API const cui_strings *cui_get_strings(cui_ctx *ui);   /* what was set, or NULL */
@@ -1315,9 +1322,15 @@ typedef struct cui_tag_opts {
     const char *placeholder;
     int max_tags;              /* most tags the field holds; once reached it takes no more typing. 0 means no limit */
     cui_size width;
+    char *pending;             /* receives the text typed but not yet committed */
+    int pending_cap;           /* bytes available at pending */
+    bool reset_pending;        /* drop leftover text before drawing */
 } cui_tag_opts;
 /* max_tags applies to every tag, including a batch separated by commas. */
 CUI_API bool cui_tag_input_ex(cui_ctx *ui, const char *id, char *buf, size_t cap, const cui_tag_opts *opts);
+/* Commit `tag` into buf and clear the pending text, as if Enter was pressed.
+ * Returns true when buf changed. */
+CUI_API bool cui_tag_input_accept(cui_ctx *ui, const char *id, char *buf, size_t cap, const char *tag);
 
 /* One time code input: `length` boxes; code must hold length + 1 bytes.
  * Returns true when all boxes are filled, including when a paste replaces

@@ -74,6 +74,8 @@ typedef struct doc_tab {
     int64_t m_size;
     char m_added[32];
     jn_id m_cat;
+    int m_revision;        /* 0 = showing the original */
+    bool show_original;    /* viewer override for an edited document */
 } doc_tab;
 
 typedef struct thumb_entry {

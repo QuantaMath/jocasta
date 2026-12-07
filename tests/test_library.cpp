@@ -783,8 +783,7 @@ TEST_CASE("a superseded render does not poison the replacement view") {
     lib.close_view(second);
 }
 
-TEST_CASE("page text extraction runs on a worker and reports completion") {
-    TempDir dir;
+TEST_CASE("page text extraction runs on a worker and reports completion") {    TempDir dir;
     Library lib;
     LibraryConfig config;
     config.workers = 2;
@@ -825,4 +824,61 @@ TEST_CASE("page text extraction runs on a worker and reports completion") {
 
     lib.close_view(view);
     CHECK(lib.request_page_text(view, 0) == 0);
+}
+
+TEST_CASE("assign_category is the validating shared category operation") {
+    TempDir dir;
+    Library lib;
+    LibraryConfig config;
+    config.workers = 2;
+    REQUIRE(lib.open(dir.path / "library", config));
+    REQUIRE(lib.import_paths({data_path("notes.txt").string()}) > 0);
+    REQUIRE(wait_event(lib, EventType::ingest_done));
+    drain_jobs(lib);
+
+    uint64_t gen = lib.search("", 0, 20);
+    std::shared_ptr<SearchPage> page;
+    for (int i = 0; i < 500 && !lib.search_result(gen, page); i++)
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    REQUIRE(page);
+    REQUIRE_FALSE(page->hits.empty());
+    const int64_t document_id = page->hits[0].id;
+
+    int64_t category_id = 0;
+    REQUIRE(lib.create_category("Archive", std::nullopt, &category_id));
+    REQUIRE(lib.assign_category(document_id, category_id));
+    auto assigned = lib.document(document_id);
+    REQUIRE(assigned);
+    REQUIRE(assigned->category_id.has_value());
+    CHECK(*assigned->category_id == category_id);
+
+    // Idempotent: assigning the same category is a successful no-op.
+    CHECK(lib.assign_category(document_id, category_id));
+    CHECK(lib.assign_category(document_id, std::nullopt));
+    auto cleared = lib.document(document_id);
+    REQUIRE(cleared);
+    CHECK_FALSE(cleared->category_id.has_value());
+
+    CHECK(lib.assign_category(999999, category_id).code == Error::not_found);
+    CHECK(lib.assign_category(document_id, 999999).code == Error::not_found);
+}
+
+TEST_CASE("locale and calendar persist with the library") {
+    TempDir dir;
+    const std::filesystem::path root = dir.path / "library";
+    {
+        Library lib;
+        REQUIRE(lib.open(root));
+        CHECK(lib.locale_config().locale == Locale::english);
+        CHECK(lib.locale_config().calendar == Calendar::gregorian);
+        REQUIRE(lib.set_locale(Locale::persian));
+        REQUIRE(lib.set_calendar(Calendar::jalali));
+        CHECK(lib.locale_config().locale == Locale::persian);
+        CHECK(lib.locale_config().calendar == Calendar::jalali);
+    }
+    Library reopened;
+    REQUIRE(reopened.open(root));
+    CHECK(reopened.locale_config().locale == Locale::persian);
+    CHECK(reopened.locale_config().calendar == Calendar::jalali);
+    CHECK(reopened.locale_service().date("2024-03-20") == "۱۴۰۳-۰۱-۰۱");
 }

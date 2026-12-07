@@ -121,7 +121,7 @@ static void paint_page(cui_ctx *ui, cui_rect r, void *user) {
         float pulse = 0.5f + 0.5f * sinf((float)cui_time(ui) * 3.0f);
         cui_draw_rect(ui, (cui_rect){r.x + 20, r.y + 20, r.w - 40, r.h - 40}, CUI_CORNERS(8),
                       (cui_color){200, 200, 200, (uint8_t)(40 + 30 * pulse)});
-        const char *msg = "Rendering page…";
+        const char *msg = T("Rendering page…");
         float tw = 110;
         cui_draw_text(ui, CUI_FONT_BODY, 13, (cui_vec2){r.x + r.w / 2 - tw / 2, r.y + r.h / 2},
                       CUI_COLOR_TEXT_MUTED, msg, (int)strlen(msg));
@@ -225,7 +225,7 @@ void viewer_zoom_center(doc_tab *tab, float factor) {
 void viewer_canvas_single(cui_ctx *ui, app *a, doc_tab *t) {
     if (!t->ready || t->failed) {
         if (t->failed) {
-            cui_alert(ui, "This document could not be opened", .tone = CUI_TONE_DANGER,
+            cui_alert(ui, T("This document could not be opened"), .tone = CUI_TONE_DANGER,
                       .description = t->error, .dismissible = false);
         } else {
             cui_skeleton_group(ui) { cui_skeleton(ui, CUI_FILL, 420); }

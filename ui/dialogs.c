@@ -7,7 +7,7 @@ void categories_options(app *a, const char *const **items, int *count, jn_id **i
     static jn_id ids_buf[JN_MAX_CATS + 2];
     int n = 0;
     if (include_none) {
-        snprintf(labels[0], sizeof labels[0], "%s", none_label ? none_label : "Uncategorized");
+        snprintf(labels[0], sizeof labels[0], "%s", none_label ? none_label : T("Uncategorized"));
         ptrs[0] = labels[0];
         ids_buf[0] = 0;
         n = 1;
@@ -43,10 +43,24 @@ static void split_csv(const char *csv, const char **out, int *count) {
     *count = n;
 }
 
+/* A tag typed but not committed with a comma or Enter still belongs to the
+ * document; append it before the field is serialized. The autocomplete keeps
+ * the text because the footer runs in a different CUI id scope. */
+static void commit_pending_tag(app *a, char *buf, size_t cap) {
+    const char *tag = a->tag_auto.pending;
+    if (!tag[0]) return;
+    size_t len = strlen(buf);
+    while (len > 0 && (buf[len - 1] == ' ' || buf[len - 1] == ',')) len--;
+    if (len + strlen(tag) + 3 >= cap) return;
+    if (len) { buf[len++] = ','; buf[len++] = ' '; }
+    snprintf(buf + len, cap - len, "%s", tag);
+    a->tag_auto.pending[0] = 0;
+}
+
 void dialog_open_edit(app *a, jn_id id) {
     jn_doc doc;
     if (jn_get_doc(a->lib, id, &doc).code != JN_OK) {
-        app_notify(a, "Could not load this document", CUI_TONE_DANGER);
+        app_notify(a, T("Could not load this document"), CUI_TONE_DANGER);
         return;
     }
     a->edit_id = id;
@@ -56,12 +70,16 @@ void dialog_open_edit(app *a, jn_id id) {
     snprintf(a->e_tags, sizeof a->e_tags, "%s", doc.tags);
     a->e_cat = doc.category_id;
     snprintf(a->e_category, sizeof a->e_category, "%s", doc.category_name);
+    a->tag_auto.pending[0] = 0;
+    a->tag_auto.reset = true;
     a->dlg_edit = true;
 }
 
 void dialog_open_bulk(app *a) {
     a->bulk_tags[0] = '\0';
     a->bulk_cat = 0;
+    memset(&a->tag_auto, 0, sizeof a->tag_auto);
+    a->tag_auto.reset = true;
     a->dlg_bulk = true;
 }
 
@@ -83,21 +101,20 @@ void dialog_show_audit(app *a) {
 
 static void edit_dialog(cui_ctx *ui, app *a) {
     if (!a->dlg_edit) return;
-    if (!cui_dialog_begin(ui, "Edit document", &a->dlg_edit, &(cui_dialog_opts){.description = "Metadata only; the stored file is immutable.", .width = 560})) return;
+    if (!cui_dialog_begin(ui, T("Edit document"), &a->dlg_edit, &(cui_dialog_opts){.description = T("Metadata only; the stored file is immutable."), .width = 560})) return;
     cui_column(ui, .gap = 10) {
-        cui_input(ui, "e-title", a->e_title, sizeof a->e_title, .label = "Title");
-        cui_input(ui, "e-date", a->e_date, sizeof a->e_date, .label = "Document date",
+        cui_input(ui, "e-title", a->e_title, sizeof a->e_title, .label = T("Title"));
+        cui_input(ui, "e-date", a->e_date, sizeof a->e_date, .label = T("Document date"),
                   .placeholder = "YYYY-MM-DD");
         const char *const *items = NULL;
         int count = 0;
         jn_id *ids = NULL;
-        categories_options(a, &items, &count, &ids, 1, "Uncategorized");
+        categories_options(a, &items, &count, &ids, 1, T("Uncategorized"));
         int cat_index = index_of_id(ids, count, a->e_cat);
-        if (cui_select(ui, "e-cat", items, count, &cat_index, .label = "Category"))
+        if (cui_select(ui, "e-cat", items, count, &cat_index, .label = T("Category")))
             a->e_cat = ids[cat_index];
-        cui_input(ui, "e-tags", a->e_tags, sizeof a->e_tags, .label = "Tags",
-                  .hint = "Separate tags with commas");
-        cui_textarea(ui, "e-notes", a->e_notes, sizeof a->e_notes, .label = "Notes", .height = 120);
+        tag_autocomplete_draw(ui, a, "e", &a->tag_auto, a->e_tags, sizeof a->e_tags, "Tags");
+        cui_textarea(ui, "e-notes", a->e_notes, sizeof a->e_notes, .label = T("Notes"), .height = 120);
     }
     cui_dialog_footer_begin(ui);
     if (cui_button(ui, "Cancel###edit-cancel")) a->dlg_edit = false;
@@ -115,16 +132,17 @@ static void edit_dialog(cui_ctx *ui, app *a) {
         if (st.code == JN_OK) {
             const char *tags[32];
             int n = 0;
+            commit_pending_tag(a, a->e_tags, sizeof a->e_tags);
             split_csv(a->e_tags, tags, &n);
             st = jn_set_tags(a->lib, a->edit_id, tags, n);
         }
-        if (st.code == JN_OK) st = jn_set_category(a->lib, a->edit_id, a->e_cat);
+        if (st.code == JN_OK) st = jn_assign_category(a->lib, a->edit_id, a->e_cat);
         if (st.code == JN_OK) {
             if (have_before && before.category_id != a->e_cat)
                 app_push_undo(a, 3, a->edit_id, before.category_id, before.tags);
             else if (have_before)
                 app_push_undo(a, 2, a->edit_id, before.category_id, before.tags);
-            app_notify(a, "Document updated", CUI_TONE_SUCCESS);
+            app_notify(a, T("Document updated"), CUI_TONE_SUCCESS);
             a->dlg_edit = false;
             app_refresh_lists(a);
             app_refresh_preview(a, a->edit_id);
@@ -140,25 +158,26 @@ static void edit_dialog(cui_ctx *ui, app *a) {
 static void bulk_dialog(cui_ctx *ui, app *a) {
     if (!a->dlg_bulk) return;
     int count = app_selected_count(a);
-    if (!cui_dialog_begin(ui, "Edit selection", &a->dlg_bulk,
-                          &(cui_dialog_opts){.description = "Apply tags and a category to the selected documents.",
+    if (!cui_dialog_begin(ui, T("Edit selection"), &a->dlg_bulk,
+                          &(cui_dialog_opts){.description = T("Apply tags and a category to the selected documents."),
                                              .width = 480})) return;
     cui_column(ui, .gap = 10) {
-        cui_textf(ui, "%d document(s) selected", count);
-        cui_input(ui, "b-tags", a->bulk_tags, sizeof a->bulk_tags, .label = "Replace tags with",
-                  .hint = "Leave empty to keep current tags");
+        cui_textf(ui, "%d %s", count, T("document(s) selected"));
+        tag_autocomplete_draw(ui, a, "b", &a->tag_auto, a->bulk_tags, sizeof a->bulk_tags,
+                              "Replace tags with");
         const char *const *items = NULL;
         int n = 0;
         jn_id *ids = NULL;
-        categories_options(a, &items, &n, &ids, 1, "No change");
+        categories_options(a, &items, &n, &ids, 1, T("No change"));
         int idx = index_of_id(ids, n, a->bulk_cat);
-        if (cui_select(ui, "b-cat", items, n, &idx, .label = "Category"))
+        if (cui_select(ui, "b-cat", items, n, &idx, .label = T("Category")))
             a->bulk_cat = ids[idx];
     }
     cui_dialog_footer_begin(ui);
     if (cui_button(ui, "Cancel###bulk-cancel")) a->dlg_bulk = false;
     if (cui_button(ui, "Apply###bulk-apply", .variant = CUI_BUTTON_PRIMARY)) {
         int failures = 0;
+        commit_pending_tag(a, a->bulk_tags, sizeof a->bulk_tags);
         for (int i = 0; i < a->nhits; i++) {
             if (!a->selected[i]) continue;
             jn_id id = a->hits[i].id;
@@ -169,11 +188,11 @@ static void bulk_dialog(cui_ctx *ui, app *a) {
                 if (jn_set_tags(a->lib, id, tags, tn).code != JN_OK) failures++;
             }
             if (a->bulk_cat != 0) {
-                if (jn_set_category(a->lib, id, a->bulk_cat).code != JN_OK) failures++;
+                if (jn_assign_category(a->lib, id, a->bulk_cat).code != JN_OK) failures++;
             }
         }
-        if (failures) app_notify(a, "Some documents could not be updated", CUI_TONE_WARNING);
-        else app_notify(a, "Selection updated", CUI_TONE_SUCCESS);
+        if (failures) app_notify(a, T("Some documents could not be updated"), CUI_TONE_WARNING);
+        else app_notify(a, T("Selection updated"), CUI_TONE_SUCCESS);
         a->dlg_bulk = false;
         app_refresh_lists(a);
         app_trigger_search(a);
@@ -184,15 +203,15 @@ static void bulk_dialog(cui_ctx *ui, app *a) {
 
 static void newcat_dialog(cui_ctx *ui, app *a) {
     if (!a->dlg_newcat) return;
-    if (!cui_dialog_begin(ui, "New category", &a->dlg_newcat, &(cui_dialog_opts){.width = 420})) return;
+    if (!cui_dialog_begin(ui, T("New category"), &a->dlg_newcat, &(cui_dialog_opts){.width = 420})) return;
     cui_column(ui, .gap = 10) {
-        cui_input(ui, "nc-name", a->newcat_name, sizeof a->newcat_name, .label = "Name", .autofocus = true);
+        cui_input(ui, "nc-name", a->newcat_name, sizeof a->newcat_name, .label = T("Name"), .autofocus = true);
         const char *const *items = NULL;
         int count = 0;
         jn_id *ids = NULL;
-        categories_options(a, &items, &count, &ids, 1, "Top level");
+        categories_options(a, &items, &count, &ids, 1, T("Top level"));
         int idx = index_of_id(ids, count, a->newcat_parent);
-        if (cui_select(ui, "nc-parent", items, count, &idx, .label = "Parent"))
+        if (cui_select(ui, "nc-parent", items, count, &idx, .label = T("Parent")))
             a->newcat_parent = ids[idx];
     }
     cui_dialog_footer_begin(ui);
@@ -201,7 +220,7 @@ static void newcat_dialog(cui_ctx *ui, app *a) {
         jn_id id = 0;
         jn_status st = jn_create_category(a->lib, a->newcat_name, a->newcat_parent, &id);
         if (st.code == JN_OK) {
-            app_notify(a, "Category created", CUI_TONE_SUCCESS);
+            app_notify(a, T("Category created"), CUI_TONE_SUCCESS);
             a->dlg_newcat = false;
             a->newcat_name[0] = '\0';
             app_refresh_lists(a);
@@ -215,20 +234,20 @@ static void newcat_dialog(cui_ctx *ui, app *a) {
 
 static void settings_dialog(cui_ctx *ui, app *a) {
     if (!a->dlg_settings) return;
-    if (!cui_dialog_begin(ui, "Settings", &a->dlg_settings,
-                          &(cui_dialog_opts){.description = "Stored in config.json in the library.", .width = 620})) return;
+    if (!cui_dialog_begin(ui, T("Settings"), &a->dlg_settings,
+                          &(cui_dialog_opts){.description = T("Stored in config.json in the library."), .width = 620})) return;
     char buf[32];
     cui_column(ui, .gap = 10) {
         cui_label(ui, "Library folder");
         cui_row(ui, .gap = 8, .width = CUI_FILL) {
             char shown[1200];
             snprintf(shown, sizeof shown, "%s###lib-path", a->lib_root);
-            cui_input(ui, "s-libroot", a->lib_root, sizeof a->lib_root, .hint = "Folder that holds library.db");
+            cui_input(ui, "s-libroot", a->lib_root, sizeof a->lib_root, .hint = T("Folder that holds library.db"));
             (void)shown;
             if (cui_button(ui, "Browse###lib-browse", .icon = CUI_ICON_FOLDER_OPEN, .size = CUI_SIZE_SM)) {
                 char picked[1024];
                 if (cui_app_file_dialog(a->window, &(cui_file_dialog_opts){
-                        .kind = CUI_FILE_FOLDER, .title = "Choose a library folder"}, picked, sizeof picked))
+                        .kind = CUI_FILE_FOLDER, .title = T("Choose a library folder")}, picked, sizeof picked))
                     snprintf(a->lib_root, sizeof a->lib_root, "%s", picked);
             }
             if (cui_button(ui, "Open###lib-open", .size = CUI_SIZE_SM, .variant = CUI_BUTTON_PRIMARY,
@@ -244,11 +263,11 @@ static void settings_dialog(cui_ctx *ui, app *a) {
         cui_label(ui, "Documents folder");
         cui_row(ui, .gap = 8, .width = CUI_FILL) {
             cui_input(ui, "s-filesdir", a->set_files_dir, sizeof a->set_files_dir,
-                      .hint = "Empty keeps files inside the library folder");
+                      .hint = T("Empty keeps files inside the library folder"));
             if (cui_button(ui, "Browse###files-browse", .icon = CUI_ICON_FOLDER_OPEN, .size = CUI_SIZE_SM)) {
                 char picked[1024];
                 if (cui_app_file_dialog(a->window, &(cui_file_dialog_opts){
-                        .kind = CUI_FILE_FOLDER, .title = "Choose a folder for stored documents"}, picked, sizeof picked))
+                        .kind = CUI_FILE_FOLDER, .title = T("Choose a folder for stored documents")}, picked, sizeof picked))
                     snprintf(a->set_files_dir, sizeof a->set_files_dir, "%s", picked);
             }
             if (cui_button(ui, "Use default###files-default", .size = CUI_SIZE_SM, .disabled = !a->set_files_dir[0]))
@@ -257,23 +276,48 @@ static void settings_dialog(cui_ctx *ui, app *a) {
         cui_muted(ui, "Applies to the next start. Existing documents stay where they are.");
 
         cui_separator(ui);
+        cui_label(ui, "Appearance");
+        /* Language and calendar share a row; six numeric fields share two rows.
+           The dialog then fits the smallest window without scrolling. */
+        cui_row(ui, .gap = 8, .width = CUI_FILL) {
+            /* Two options each; buttons with a selected state read clearly in
+               both directions and need no popup. */
+            cui_label(ui, "Language");
+            if (cui_button(ui, "English###locale-en", .size = CUI_SIZE_SM,
+                           .variant = a->set_locale ? CUI_BUTTON_OUTLINE : CUI_BUTTON_PRIMARY))
+                a->set_locale = 0;
+            if (cui_button(ui, "Persian###locale-fa", .size = CUI_SIZE_SM,
+                           .variant = a->set_locale ? CUI_BUTTON_PRIMARY : CUI_BUTTON_OUTLINE))
+                a->set_locale = 1;
+            cui_label(ui, "Calendar");
+            if (cui_button(ui, "Gregorian###cal-greg", .size = CUI_SIZE_SM,
+                           .variant = a->set_calendar ? CUI_BUTTON_OUTLINE : CUI_BUTTON_PRIMARY))
+                a->set_calendar = 0;
+            if (cui_button(ui, "Jalali###cal-jalali", .size = CUI_SIZE_SM,
+                           .variant = a->set_calendar ? CUI_BUTTON_PRIMARY : CUI_BUTTON_OUTLINE))
+                a->set_calendar = 1;
+        }
         bool move = a->set_move;
-        if (cui_switch(ui, "Move files on import (instead of copy)", &move)) a->set_move = move;
-        snprintf(buf, sizeof buf, "%d", a->set_thumb);
-        if (cui_input(ui, "s-thumb", buf, sizeof buf, .label = "Thumbnail size (px)") & CUI_CHANGED)
-            a->set_thumb = atoi(buf);
-        snprintf(buf, sizeof buf, "%d", a->set_cache);
-        if (cui_input(ui, "s-cache", buf, sizeof buf, .label = "Page cache (MB)") & CUI_CHANGED)
-            a->set_cache = atoi(buf);
-        snprintf(buf, sizeof buf, "%d", a->set_trash);
-        if (cui_input(ui, "s-trash", buf, sizeof buf, .label = "Trash retention (days)") & CUI_CHANGED)
-            a->set_trash = atoi(buf);
-        snprintf(buf, sizeof buf, "%d", a->set_maxmb);
-        if (cui_input(ui, "s-max", buf, sizeof buf, .label = "Maximum import size (MB)") & CUI_CHANGED)
-            a->set_maxmb = atoi(buf);
-        snprintf(buf, sizeof buf, "%d", a->set_workers);
-        if (cui_input(ui, "s-workers", buf, sizeof buf, .label = "Worker threads (0 = automatic)") & CUI_CHANGED)
-            a->set_workers = atoi(buf);
+        if (cui_switch(ui, T("Move files on import (instead of copy)"), &move)) a->set_move = move;
+        cui_row(ui, .gap = 8, .width = CUI_FILL) {
+            snprintf(buf, sizeof buf, "%d", a->set_thumb);
+            if (cui_input(ui, "s-thumb", buf, sizeof buf, .label = T("Thumbnail size (px)")) & CUI_CHANGED)
+                a->set_thumb = atoi(buf);
+            snprintf(buf, sizeof buf, "%d", a->set_cache);
+            if (cui_input(ui, "s-cache", buf, sizeof buf, .label = T("Page cache (MB)")) & CUI_CHANGED)
+                a->set_cache = atoi(buf);
+            snprintf(buf, sizeof buf, "%d", a->set_trash);
+            if (cui_input(ui, "s-trash", buf, sizeof buf, .label = T("Trash retention (days)")) & CUI_CHANGED)
+                a->set_trash = atoi(buf);
+        }
+        cui_row(ui, .gap = 8, .width = CUI_FILL) {
+            snprintf(buf, sizeof buf, "%d", a->set_maxmb);
+            if (cui_input(ui, "s-max", buf, sizeof buf, .label = T("Maximum import size (MB)")) & CUI_CHANGED)
+                a->set_maxmb = atoi(buf);
+            snprintf(buf, sizeof buf, "%d", a->set_workers);
+            if (cui_input(ui, "s-workers", buf, sizeof buf, .label = T("Worker threads (0 = automatic)")) & CUI_CHANGED)
+                a->set_workers = atoi(buf);
+        }
         cui_muted(ui, "Changes to the worker count apply after restarting Jocasta.");
     }
     cui_dialog_footer_begin(ui);
@@ -288,8 +332,11 @@ static void settings_dialog(cui_ctx *ui, app *a) {
         cfg.workers = a->set_workers;
         snprintf(cfg.files_dir, sizeof cfg.files_dir, "%s", a->set_files_dir);
         jn_status st = jn_save_config(a->lib, &cfg);
+        if (st.code == JN_OK) st = jn_set_locale(a->lib, a->set_locale ? "fa" : "en");
+        if (st.code == JN_OK) st = jn_set_calendar(a->lib, a->set_calendar ? "jalali" : "gregorian");
         if (st.code == JN_OK) {
-            app_notify(a, "Settings saved", CUI_TONE_SUCCESS);
+            i18n_reload(a);
+            app_notify(a, T("Settings saved"), CUI_TONE_SUCCESS);
             a->dlg_settings = false;
         } else {
             app_status(a, st.msg);
@@ -301,7 +348,7 @@ static void settings_dialog(cui_ctx *ui, app *a) {
 
 static void help_dialog(cui_ctx *ui, app *a) {
     if (!a->dlg_help) return;
-    if (!cui_dialog_begin(ui, "Keyboard shortcuts", &a->dlg_help, &(cui_dialog_opts){.width = 520})) return;
+    if (!cui_dialog_begin(ui, T("Keyboard shortcuts"), &a->dlg_help, &(cui_dialog_opts){.width = 520})) return;
     static const char *const keys[] = {
         "Ctrl K", "Command palette", "Ctrl O", "Import files", "Ctrl F", "Focus search",
         "Ctrl ,", "Settings", "Ctrl P", "Print the selection or document",
@@ -326,8 +373,8 @@ static void help_dialog(cui_ctx *ui, app *a) {
 
 static void rules_dialog(cui_ctx *ui, app *a) {
     if (!a->dlg_rules) return;
-    if (!cui_dialog_begin(ui, "Classification rules", &a->dlg_rules,
-                          &(cui_dialog_opts){.description = "Rules run in priority order. A dry run previews changes before applying.",
+    if (!cui_dialog_begin(ui, T("Classification rules"), &a->dlg_rules,
+                          &(cui_dialog_opts){.description = T("Rules run in priority order. A dry run previews changes before applying."),
                                              .width = 780})) return;
     app_load_rules(a);
     cui_row(ui, .gap = 16, .width = CUI_FILL) {
@@ -348,7 +395,7 @@ static void rules_dialog(cui_ctx *ui, app *a) {
                 if (cui_button(ui, "New", .icon = CUI_ICON_PLUS, .size = CUI_SIZE_SM)) {
                     memset(&a->rule_edit, 0, sizeof a->rule_edit);
                     a->rule_edit.priority = 100;
-                    snprintf(a->rule_edit.name, sizeof a->rule_edit.name, "New rule");
+                    snprintf(a->rule_edit.name, sizeof a->rule_edit.name, "%s", T("New rule"));
                     snprintf(a->rule_edit.match_field, sizeof a->rule_edit.match_field, "filename");
                     snprintf(a->rule_edit.match_type, sizeof a->rule_edit.match_type, "contains");
                     a->rule_edit.enabled = 1;
@@ -384,29 +431,29 @@ static void rules_dialog(cui_ctx *ui, app *a) {
             if (!a->rule_edit_new) {
                 cui_muted(ui, "Select a rule to edit or create a new one.");
             } else {
-                cui_input(ui, "r-name", a->rule_name, sizeof a->rule_name, .label = "Name");
-                static const char *const fields[] = {"Filename", "Extracted text", "MIME type", "Source folder"};
-                static const char *const types[] = {"Contains", "Regex", "Extension", "Equals"};
+                cui_input(ui, "r-name", a->rule_name, sizeof a->rule_name, .label = T("Name"));
+                const char *const fields[] = {T("Filename"), T("Extracted text"), T("MIME type"), T("Source folder")};
+                const char *const types[] = {T("Contains"), T("Regex"), T("Extension"), T("Equals")};
                 cui_row(ui, .gap = 8) {
-                    if (cui_select(ui, "r-field", fields, 4, &a->rule_field, .label = "Match field"))
+                    if (cui_select(ui, "r-field", fields, 4, &a->rule_field, .label = T("Match field")))
                         a->rule_edit_new = true;
-                    if (cui_select(ui, "r-type", types, 4, &a->rule_type, .label = "Match type"))
+                    if (cui_select(ui, "r-type", types, 4, &a->rule_type, .label = T("Match type")))
                         a->rule_edit_new = true;
                 }
-                cui_input(ui, "r-pattern", a->rule_pattern, sizeof a->rule_pattern, .label = "Pattern");
-                cui_input(ui, "r-priority", a->rule_priority, sizeof a->rule_priority, .label = "Priority");
+                cui_input(ui, "r-pattern", a->rule_pattern, sizeof a->rule_pattern, .label = T("Pattern"));
+                cui_input(ui, "r-priority", a->rule_priority, sizeof a->rule_priority, .label = T("Priority"));
                 const char *const *items = NULL;
                 int count = 0;
                 jn_id *ids = NULL;
-                categories_options(a, &items, &count, &ids, 1, "No category");
+                categories_options(a, &items, &count, &ids, 1, T("No category"));
                 int idx = index_of_id(ids, count, a->rule_category);
-                if (cui_select(ui, "r-cat", items, count, &idx, .label = "Set category"))
+                if (cui_select(ui, "r-cat", items, count, &idx, .label = T("Set category")))
                     a->rule_category = ids[idx];
                 static char tag_labels[JN_MAX_TAGS + 1][300];
                 static const char *tag_ptrs[JN_MAX_TAGS + 1];
                 static jn_id tag_ids[JN_MAX_TAGS + 1];
                 int tn = 0;
-                snprintf(tag_labels[0], sizeof tag_labels[0], "No tag");
+                snprintf(tag_labels[0], sizeof tag_labels[0], "%s", T("No tag"));
                 tag_ptrs[0] = tag_labels[0];
                 tag_ids[0] = 0;
                 tn = 1;
@@ -417,10 +464,10 @@ static void rules_dialog(cui_ctx *ui, app *a) {
                     tn++;
                 }
                 int tidx = index_of_id(tag_ids, tn, a->rule_tag);
-                if (cui_select(ui, "r-tag", tag_ptrs, tn, &tidx, .label = "Add tag"))
+                if (cui_select(ui, "r-tag", tag_ptrs, tn, &tidx, .label = T("Add tag")))
                     a->rule_tag = tag_ids[tidx];
                 bool enabled = a->rule_enabled;
-                if (cui_checkbox(ui, "Enabled", &enabled)) a->rule_enabled = enabled;
+                if (cui_checkbox(ui, T("Enabled"), &enabled)) a->rule_enabled = enabled;
                 cui_row(ui, .gap = 8) {
                     if (cui_button(ui, "Save rule", .variant = CUI_BUTTON_PRIMARY)) {
                         jn_rule rule;
@@ -439,7 +486,7 @@ static void rules_dialog(cui_ctx *ui, app *a) {
                         jn_id rid = 0;
                         jn_status st = jn_save_rule(a->lib, &rule, &rid);
                         if (st.code == JN_OK) {
-                            app_notify(a, "Rule saved", CUI_TONE_SUCCESS);
+                            app_notify(a, T("Rule saved"), CUI_TONE_SUCCESS);
                             app_load_rules(a);
                             a->rule_edit_new = false;
                         } else app_status(a, st.msg);
@@ -448,12 +495,12 @@ static void rules_dialog(cui_ctx *ui, app *a) {
                         jn_run_rules(a->lib, 1);
                         a->rule_preview_ready = false;
                         a->rule_apply = false;
-                        app_status(a, "Dry run started");
+                        app_status(a, T("Dry run started"));
                     }
                     if (cui_button(ui, "Apply###rules-apply", .variant = CUI_BUTTON_OUTLINE, .disabled = !a->rule_preview_ready)) {
                         jn_run_rules(a->lib, 0);
                         a->rule_apply = true;
-                        app_status(a, "Applying rules…");
+                        app_status(a, T("Applying rules…"));
                     }
                 }
             }
@@ -461,11 +508,11 @@ static void rules_dialog(cui_ctx *ui, app *a) {
                 cui_label(ui, "Dry-run preview");
                 cui_muted(ui, "Scanned documents; rows below would change.");
                 int first = 0, last = 0;
-                static const cui_grid_column cols[] = {
-                    {"Document", 260, CUI_TEXT_LEFT, false, false, 0, false},
-                    {"Category", 130, CUI_TEXT_LEFT, false, false, 0, false},
-                    {"Tags", 160, CUI_TEXT_LEFT, false, false, 0, false},
-                    {"Rules", 180, CUI_TEXT_LEFT, false, false, 0, false},
+                const cui_grid_column cols[] = {
+                    {T("Document"), 260, CUI_TEXT_LEFT, false, false, 0, false},
+                    {T("Category"), 130, CUI_TEXT_LEFT, false, false, 0, false},
+                    {T("Tags"), 160, CUI_TEXT_LEFT, false, false, 0, false},
+                    {T("Rules"), 180, CUI_TEXT_LEFT, false, false, 0, false},
                 };
                 int rows = a->rule_preview.row_count;
                 if (cui_data_grid_begin(ui, "preview", cols, 4, rows, &first, &last, .striped = true)) {
@@ -489,8 +536,8 @@ static void rules_dialog(cui_ctx *ui, app *a) {
 
 static void integrity_dialog(cui_ctx *ui, app *a) {
     if (!a->dlg_integrity) return;
-    if (!cui_dialog_begin(ui, "Library integrity", &a->dlg_integrity,
-                          &(cui_dialog_opts){.description = "Checks stored originals against the database.",
+    if (!cui_dialog_begin(ui, T("Library integrity"), &a->dlg_integrity,
+                          &(cui_dialog_opts){.description = T("Checks stored originals against the database."),
                                              .width = 720})) return;
     jn_status st = jn_get_integrity(a->lib, &a->integrity);
     if (st.code == JN_OK) a->integrity_loaded = true;
@@ -500,28 +547,28 @@ static void integrity_dialog(cui_ctx *ui, app *a) {
         char buf[32];
         snprintf(buf, sizeof buf, "%lld", (long long)a->integrity.scanned);
         cui_row(ui, .gap = 20) {
-            cui_metric(ui, "Scanned", buf);
+            cui_metric(ui, T("Scanned"), buf);
             snprintf(buf, sizeof buf, "%lld", (long long)a->integrity.missing);
-            cui_metric(ui, "Missing", buf);
+            cui_metric(ui, T("Missing"), buf);
             snprintf(buf, sizeof buf, "%lld", (long long)a->integrity.orphans);
-            cui_metric(ui, "Orphans", buf);
+            cui_metric(ui, T("Orphans"), buf);
             snprintf(buf, sizeof buf, "%lld", (long long)a->integrity.size_mismatches);
-            cui_metric(ui, "Size", buf);
+            cui_metric(ui, T("Size"), buf);
             snprintf(buf, sizeof buf, "%lld", (long long)a->integrity.hash_mismatches);
-            cui_metric(ui, "Hash", buf);
+            cui_metric(ui, T("Hash"), buf);
         }
         if (a->integrity.issue_count == 0)
-            cui_alert(ui, "No problems found", .tone = CUI_TONE_SUCCESS, .dismissible = false);
+            cui_alert(ui, T("No problems found"), .tone = CUI_TONE_SUCCESS, .dismissible = false);
         else {
-            static const cui_grid_column cols[] = {
-                {"Issue", 130, CUI_TEXT_LEFT, false, false, 0, false},
-                {"Path", 360, CUI_TEXT_LEFT, false, false, 0, false},
-                {"Detail", 220, CUI_TEXT_LEFT, false, false, 0, false},
+            const cui_grid_column cols[] = {
+                {T("Issue"), 130, CUI_TEXT_LEFT, false, false, 0, false},
+                {T("Path"), 360, CUI_TEXT_LEFT, false, false, 0, false},
+                {T("Detail"), 220, CUI_TEXT_LEFT, false, false, 0, false},
             };
             int first = 0, last = 0;
             if (cui_data_grid_begin(ui, "integrity", cols, 3, a->integrity.issue_count, &first, &last,
                                     .striped = true)) {
-                static const char *const kinds[] = {"Missing", "Orphan", "Size", "Hash"};
+                const char *const kinds[] = {T("Missing"), T("Orphan"), T("Size"), T("Hash")};
                 for (int r = first; r < last; r++) {
                     cui_data_grid_row(ui, r);
                     int k = a->integrity.issues[r].kind;
@@ -549,12 +596,12 @@ static void integrity_dialog(cui_ctx *ui, app *a) {
 
 static void audit_dialog(cui_ctx *ui, app *a) {
     if (!a->dlg_audit) return;
-    if (!cui_dialog_begin(ui, "Audit log", &a->dlg_audit, &(cui_dialog_opts){.width = 720})) return;
-    static const cui_grid_column cols[] = {
-        {"Time", 160, CUI_TEXT_LEFT, false, false, 0, false},
-        {"Action", 120, CUI_TEXT_LEFT, false, false, 0, false},
-        {"Document", 90, CUI_TEXT_LEFT, false, false, 0, false},
-        {"Detail", 320, CUI_TEXT_LEFT, false, false, 0, false},
+    if (!cui_dialog_begin(ui, T("Audit log"), &a->dlg_audit, &(cui_dialog_opts){.width = 720})) return;
+    const cui_grid_column cols[] = {
+        {T("Time"), 160, CUI_TEXT_LEFT, false, false, 0, false},
+        {T("Action"), 120, CUI_TEXT_LEFT, false, false, 0, false},
+        {T("Document"), 90, CUI_TEXT_LEFT, false, false, 0, false},
+        {T("Detail"), 320, CUI_TEXT_LEFT, false, false, 0, false},
     };
     int first = 0, last = 0;
     if (cui_data_grid_begin(ui, "audit", cols, 4, a->naudit, &first, &last, .striped = true)) {
@@ -590,19 +637,19 @@ void dialogs_draw(cui_ctx *ui, app *a) {
 }
 
 void commands_draw(cui_ctx *ui, app *a) {
-    static const cui_command cmds[] = {
-        {"Import files", CUI_ICON_UPLOAD, "Library", "Ctrl O"},
-        {"Focus search", CUI_ICON_SEARCH, "Library", "Ctrl F"},
-        {"Create PDF from images…", CUI_ICON_IMAGE, "Library", "Ctrl Shift P"},
-        {"Create PDF from selected images", CUI_ICON_IMAGE, "Library", ""},
-        {"Print…", CUI_ICON_PRINTER, "Library", "Ctrl P"},
-        {"New category", CUI_ICON_PLUS, "Organization", ""},
-        {"Run classification (dry run)", CUI_ICON_PLAY, "Organization", ""},
-        {"Check library integrity", CUI_ICON_SHIELD, "Maintenance", ""},
-        {"Open storage dashboard", CUI_ICON_DATABASE, "Maintenance", ""},
-        {"Toggle theme", CUI_ICON_MOON, "Appearance", ""},
-        {"Settings", CUI_ICON_SETTINGS, "Appearance", "Ctrl ,"},
-        {"Keyboard shortcuts", CUI_ICON_KEYBOARD, "Help", "F1"},
+    const cui_command cmds[] = {
+        {T("Import files"), CUI_ICON_UPLOAD, T("Library"), "Ctrl O"},
+        {T("Focus search"), CUI_ICON_SEARCH, T("Library"), "Ctrl F"},
+        {T("Create PDF from images…"), CUI_ICON_IMAGE, T("Library"), "Ctrl Shift P"},
+        {T("Create PDF from selected images"), CUI_ICON_IMAGE, T("Library"), ""},
+        {T("Print…"), CUI_ICON_PRINTER, T("Library"), "Ctrl P"},
+        {T("New category"), CUI_ICON_PLUS, T("Organization"), ""},
+        {T("Run classification (dry run)"), CUI_ICON_PLAY, T("Organization"), ""},
+        {T("Check library integrity"), CUI_ICON_SHIELD, T("Maintenance"), ""},
+        {T("Open storage dashboard"), CUI_ICON_DATABASE, T("Maintenance"), ""},
+        {T("Toggle theme"), CUI_ICON_MOON, T("Appearance"), ""},
+        {T("Settings"), CUI_ICON_SETTINGS, T("Appearance"), "Ctrl ,"},
+        {T("Keyboard shortcuts"), CUI_ICON_KEYBOARD, T("Help"), "F1"},
     };
     int chosen = cui_command_palette(ui, &a->palette_open, cmds, (int)(sizeof cmds / sizeof cmds[0]));
     if (chosen < 0) return;
@@ -610,7 +657,7 @@ void commands_draw(cui_ctx *ui, app *a) {
         case 0: {
             char path[1024];
             if (cui_app_file_dialog(a->window, &(cui_file_dialog_opts){
-                    .kind = CUI_FILE_OPEN, .title = "Import documents"}, path, sizeof path)) {
+                    .kind = CUI_FILE_OPEN, .title = T("Import documents")}, path, sizeof path)) {
                 const char *paths[] = {path};
                 uint64_t batch = 0;
                 if (jn_import_paths(a->lib, paths, 1, 0, &batch).code == JN_OK) {
@@ -630,7 +677,7 @@ void commands_draw(cui_ctx *ui, app *a) {
             for (int i = 0; i < a->nhits; i++)
                 if (a->selected[i]) ids[n++] = a->hits[i].id;
             if (n) dialog_open_scan_docs(a, ids, n);
-            else app_notify(a, "Select one or more images first", CUI_TONE_WARNING);
+            else app_notify(a, T("Select one or more images first"), CUI_TONE_WARNING);
             break;
         }
         case 4: dialog_open_print(a); break;

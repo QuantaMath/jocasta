@@ -291,6 +291,12 @@ void cui_set_renderer(cui_ctx *ui, const cui_renderer_iface *r) {
     ui->dirty_x0 = 0; ui->dirty_y0 = 0; ui->dirty_x1 = ui->atlas_w; ui->dirty_y1 = ui->atlas_h;
 }
 
+void cui_set_direction(cui_ctx *ui, cui_direction direction) {
+    if (!ui) return;
+    ui->direction = direction;
+    ui->text_direction = 0;
+}
+
 void cui_set_platform(cui_ctx *ui, const cui_platform_iface *p) {
     if (p) ui->platform = *p; else memset(&ui->platform, 0, sizeof ui->platform);
 }

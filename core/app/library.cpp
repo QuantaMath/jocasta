@@ -843,7 +843,7 @@ std::shared_ptr<RulePreview> Library::rules_preview() {
     return rules_preview_;
 }
 
-std::shared_ptr<ViewHandle> Library::open_view(int64_t document_id) {
+std::shared_ptr<ViewHandle> Library::open_view(int64_t document_id, bool show_original) {
     if (!repo_ || !store_ || !jobs_) return {};
     auto doc = repo_->get_document(document_id);
     if (!doc) return {};
@@ -853,7 +853,7 @@ std::shared_ptr<ViewHandle> Library::open_view(int64_t document_id) {
     view->mime = doc->mime;
     // The current version: the derived render when one exists, else the
     // original. Every surface goes through current_path so they cannot drift.
-    view->path = current_path(document_id);
+    view->path = show_original ? fs::path{} : current_path(document_id);
     if (view->path.empty()) view->path = store_->absolute(doc->rel_path);
     const RenderLimits limits = config_snapshot().limits;
     jobs_->post("viewopen:" + std::to_string(document_id), [this, view, limits](std::stop_token stop) {

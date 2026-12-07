@@ -97,6 +97,7 @@ add_library(jocasta_core STATIC
     core/imaging/load.cpp
     core/imaging/detect.cpp
     core/imaging/autopage.cpp
+    core/imaging/shadow.cpp
     core/imaging/pyramid.cpp
     core/edit/recipe_store.cpp
     core/jobs/parallel.cpp
@@ -214,6 +215,7 @@ if(JOCASTA_BUILD_TESTS)
         tests/test_imaging.cpp
         tests/test_edit.cpp
         tests/test_autopage.cpp
+        tests/test_shadow.cpp
         tests/synthetic_page.cpp
         tests/test_text_edit.cpp
         tests/test_view_prefs.cpp

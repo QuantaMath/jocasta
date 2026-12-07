@@ -165,7 +165,19 @@ typedef struct cui_text_layout_line { int start, end; float width; } cui_text_la
 bool cui__text_needs_shaping(cui_ctx *ui, const char *text, int len);
 void cui__text_intrinsics(cui_ctx *ui, cui_font font, float size, const char *text, int len,
                            bool tabular, float *preferred, float *minimum);
+/* True when the text holds a right-to-left script or bidi controls. */
+bool cui__text_rtl_script(const char *text, int len);
+/* Paragraph base from the first strong character: Persian stays right to left
+ * inside an English interface. */
+bool cui__text_rtl_base(cui_ctx *ui, const char *text, int len);
+/* Caret position (visual x) for a byte offset, and the offset nearest x, both
+ * following the shaped, bidied glyph order the paint path uses. */
+float cui__text_x_at(cui_ctx *ui, cui_font font, float size, const char *text, int len, int off);
+int cui__text_pos_at(cui_ctx *ui, cui_font font, float size, const char *text, int len, float x);
+
 #endif
+/* Width measured with the paragraph's own base direction, matching a shaped draw. */
+float cui__text_width_auto(cui_ctx *ui, cui_font font, float size, const char *text, int len);
 /* Glyph metrics for layout, in points. */
 float cui__font_line_height(cui_ctx *ui, cui_font font, float size);
 float cui__font_ascent(cui_ctx *ui, cui_font font, float size);
@@ -741,6 +753,9 @@ const char *cui__weekday_name(cui_ctx *ui, int d);    /* d 0..6, Monday first */
 const char *cui__weekday_short(cui_ctx *ui, int d);   /* "Mon" */
 const char *cui__weekday_min(cui_ctx *ui, int d);     /* "Mo" */
 const char *cui__today_text(cui_ctx *ui);
+const char *cui__add_filter_text(cui_ctx *ui);
+const char *cui__total_text(cui_ctx *ui);
+const char *cui__locale_number(cui_ctx *ui, const char *s);
 const char *cui__size_text(cui_ctx *ui, double bytes);   /* "4.2 KB" */
 const char *cui__mmss(cui_ctx *ui, float seconds);        /* a play time, "3:07"; negative reads as 0 */
 int cui__utc_offset(int64_t t);                           /* minutes east of UTC of the local zone at t */

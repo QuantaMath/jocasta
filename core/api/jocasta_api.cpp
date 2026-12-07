@@ -326,6 +326,16 @@ Status validate_ops(const jn_image_ops& in) {
     return validate_rect(crop, "crop");
 }
 
+jocasta::OutputMode to_output_mode(int mode) {
+    switch (mode) {
+        case JN_MODE_ENHANCED: return jocasta::OutputMode::enhanced;
+        case JN_MODE_GRAY: return jocasta::OutputMode::gray;
+        case JN_MODE_BW: return jocasta::OutputMode::black_white;
+        case JN_MODE_INK_SAVER: return jocasta::OutputMode::ink_saver;
+        default: return jocasta::OutputMode::color;
+    }
+}
+
 jocasta::ImageOps to_image_ops(const jn_image_ops& in) {
     jocasta::ImageOps ops;
     ops.rotation = in.rotation;
@@ -353,6 +363,10 @@ jocasta::ImageOps to_image_ops(const jn_image_ops& in) {
     ops.quad[7] = in.quad_y3;
     ops.enhance_strength = in.enhance_strength;
     ops.brightness = in.brightness;
+    ops.output_mode = to_output_mode(in.output_mode);
+    // Auto page measures the sign of the text angle; the ops field is the
+    // clockwise correction a caller applies.
+    if (std::isfinite(in.deskew_degrees)) ops.deskew_degrees = std::clamp(in.deskew_degrees, -15.0f, 15.0f);
     return ops;
 }
 
@@ -1228,6 +1242,17 @@ jn_status jn_doc_path(jn_lib* lib, jn_id id, char* out, int cap) {
 jn_status jn_view_open(jn_lib* lib, jn_id id, jn_view** out) {
     if (!lib || !out) return make_status(Status::error(Error::invalid_argument, "bad view request"));
     auto handle = lib->lib.open_view(id);
+    if (!handle) return make_status(Status::error(Error::unsupported, "this file type has no viewer"));
+    auto view = std::make_unique<jn_view>();
+    view->owner = lib;
+    view->handle = std::move(handle);
+    *out = view.release();
+    return ok_status();
+}
+
+jn_status jn_view_open_original(jn_lib* lib, jn_id id, jn_view** out) {
+    if (!lib || !out) return make_status(Status::error(Error::invalid_argument, "bad view request"));
+    auto handle = lib->lib.open_view(id, true);
     if (!handle) return make_status(Status::error(Error::unsupported, "this file type has no viewer"));
     auto view = std::make_unique<jn_view>();
     view->owner = lib;

@@ -123,12 +123,14 @@ void dialog_open_scan_docs(app *a, const jn_id *ids, int count) {
     }
     if (a->scan_count == 0) {
         a->dlg_scan = false;
-        app_notify(a, "Select one or more images first", CUI_TONE_WARNING);
+        app_notify(a, T("Select one or more images first"), CUI_TONE_WARNING);
         return;
     }
     if (skipped) {
-        char msg[128];
-        snprintf(msg, sizeof msg, "Added %d image(s); %d skipped", a->scan_count, skipped);
+        char msg[128], added[32], dropped[32];
+        snprintf(msg, sizeof msg, T("Added %s image(s); %s skipped"),
+                 i18n_number(a->scan_count, added, sizeof added),
+                 i18n_number(skipped, dropped, sizeof dropped));
         app_notify(a, msg, CUI_TONE_NEUTRAL);
     }
 }
@@ -144,7 +146,7 @@ static void scan_refresh_order(app *a) {
 
 static bool scan_add_path(app *a, const char *path) {
     if (a->scan_count >= JN_MAX_SCAN) {
-        app_notify(a, "That is the most pages one PDF can hold", CUI_TONE_WARNING);
+        app_notify(a, T("That is the most pages one PDF can hold"), CUI_TONE_WARNING);
         return false;
     }
     snprintf(a->scan_paths[a->scan_count], sizeof a->scan_paths[0], "%s", path);
@@ -163,7 +165,7 @@ static bool scan_add_path(app *a, const char *path) {
 static void scan_add_files(app *a) {
     char path[1024];
     if (!cui_app_file_dialog(a->window, &(cui_file_dialog_opts){
-            .kind = CUI_FILE_OPEN, .title = "Add an image"}, path, sizeof path))
+            .kind = CUI_FILE_OPEN, .title = T("Add an image")}, path, sizeof path))
         return;
     if (scan_add_path(a, path)) scan_release_texture(a);
 }
@@ -171,11 +173,11 @@ static void scan_add_files(app *a) {
 static void scan_add_folder(app *a) {
     char path[1024];
     if (!cui_app_file_dialog(a->window, &(cui_file_dialog_opts){
-            .kind = CUI_FILE_FOLDER, .title = "Add every image in a folder"}, path, sizeof path))
+            .kind = CUI_FILE_FOLDER, .title = T("Add every image in a folder")}, path, sizeof path))
         return;
     DIR *dir = opendir(path);
     if (!dir) {
-        app_status(a, "Could not open that folder");
+        app_status(a, T("Could not open that folder"));
         return;
     }
     int added = 0;
@@ -201,11 +203,12 @@ static void scan_add_folder(app *a) {
     closedir(dir);
     if (added) {
         scan_release_texture(a);
-        char msg[96];
-        snprintf(msg, sizeof msg, "Added %d image(s)", added);
+        char msg[96], count[32];
+        snprintf(msg, sizeof msg, T("Added %s image(s)"),
+                 i18n_number(added, count, sizeof count));
         app_notify(a, msg, CUI_TONE_SUCCESS);
     } else {
-        app_notify(a, "No images in that folder", CUI_TONE_WARNING);
+        app_notify(a, T("No images in that folder"), CUI_TONE_WARNING);
     }
 }
 
@@ -223,7 +226,7 @@ static jn_scan_page scan_page(const app *a, int index) {
 static void scan_split(app *a) {
     if (a->scan_active >= a->scan_count) return;
     if (a->scan_count >= JN_MAX_SCAN) {
-        app_notify(a, "That is the most pages one PDF can hold", CUI_TONE_WARNING);
+        app_notify(a, T("That is the most pages one PDF can hold"), CUI_TONE_WARNING);
         return;
     }
     jn_scan_page page = scan_page(a, a->scan_active);
@@ -238,13 +241,13 @@ static void scan_split(app *a) {
         return;
     }
     if (count < 2) {
-        app_notify(a, "No separate sheets found in this image", CUI_TONE_WARNING);
+        app_notify(a, T("No separate sheets found in this image"), CUI_TONE_WARNING);
         return;
     }
     const int index = a->scan_active;
     const int extra = count - 1;
     if (a->scan_count + extra > JN_MAX_SCAN) {
-        app_notify(a, "Not enough room left for every piece", CUI_TONE_WARNING);
+        app_notify(a, T("Not enough room left for every piece"), CUI_TONE_WARNING);
         return;
     }
     for (int pos = a->scan_count - 1; pos > index; pos--) {
@@ -255,8 +258,10 @@ static void scan_split(app *a) {
     }
     for (int i = 1; i <= extra; i++) {
         const int dst = index + i;
+        char piece[32];
         snprintf(a->scan_paths[dst], sizeof a->scan_paths[0], "%s", a->scan_paths[index]);
-        snprintf(a->scan_names[dst], sizeof a->scan_names[0], "%.240s (%d)", a->scan_names[index], i + 1);
+        snprintf(a->scan_names[dst], sizeof a->scan_names[0], "%.240s (%s)", a->scan_names[index],
+                 i18n_number(i + 1, piece, sizeof piece));
         a->scan_ops[dst] = a->scan_ops[index];
     }
     a->scan_count += extra;
@@ -284,8 +289,9 @@ static void scan_split(app *a) {
     }
     for (int pos = 0; pos < JN_MAX_SCAN; pos++) a->scan_order[pos] = pos < n ? order[pos] : pos;
     scan_release_texture(a);
-    char msg[96];
-    snprintf(msg, sizeof msg, "Split into %d pages", count);
+    char msg[96], count_buf[32];
+    snprintf(msg, sizeof msg, T("Split into %s pages"),
+             i18n_number(count, count_buf, sizeof count_buf));
     app_notify(a, msg, CUI_TONE_SUCCESS);
 }
 
@@ -348,7 +354,8 @@ static void images_step(cui_ctx *ui, app *a) {
         cui_muted(ui, "Drag rows to reorder the pages");
     }
     if (a->scan_count == 0) {
-        cui_empty_state(ui, "No images yet", .description = "Add photos or scans of the pages you want in the PDF.",
+        cui_empty_state(ui, "No images yet",
+                        .description = T("Add photos or scans of the pages you want in the PDF."),
                         .icon = CUI_ICON_IMAGE);
         return;
     }
@@ -360,11 +367,11 @@ static void images_step(cui_ctx *ui, app *a) {
         cui_reorder_item_begin(ui, pos);
         cui_row(ui, .gap = 10, .width = CUI_FILL) {
             char badge[16];
-            snprintf(badge, sizeof badge, "%d", pos + 1);
+            i18n_number(pos + 1, badge, sizeof badge);
             cui_badge(ui, badge, .tone = CUI_TONE_NEUTRAL, .size = CUI_SIZE_SM);
             cui_text(ui, a->scan_names[index][0] ? a->scan_names[index] : a->scan_paths[index]);
             cui_spacer(ui);
-            if (cui_icon_button(ui, CUI_ICON_X, .size = CUI_SIZE_SM, .tooltip = "Remove this page")) {
+            if (cui_icon_button(ui, CUI_ICON_X, .size = CUI_SIZE_SM, .tooltip = T("Remove this page"))) {
                 for (int i = pos; i < JN_MAX_SCAN - 1; i++) a->scan_order[i] = a->scan_order[i + 1];
                 // Drop the page and shift the indices above it down by one.
                 for (int i = index; i < a->scan_count - 1; i++) {
@@ -394,8 +401,10 @@ static void page_list(cui_ctx *ui, app *a) {
         for (int pos = 0; pos < a->scan_count; pos++) {
             int index = a->scan_order[pos];
             if (index < 0 || index >= a->scan_count) continue;
-            char label[64];
-            snprintf(label, sizeof label, "Page %d###scan-page-%d", pos + 1, index);
+            char label[96], page_num[32], page_text[48];
+            snprintf(page_text, sizeof page_text, T("Page %s"),
+                     i18n_number(pos + 1, page_num, sizeof page_num));
+            snprintf(label, sizeof label, "%s###scan-page-%d", page_text, index);
             if (cui_nav_item(ui, label, .selected = index == a->scan_active)) {
                 if (a->scan_active != index) {
                     a->scan_active = index;
@@ -481,27 +490,31 @@ static void process_step(cui_ctx *ui, app *a) {
                     scan_rotate(a, -90);
                 if (cui_button(ui, "Right###scan-rot-r", .icon = CUI_ICON_REFRESH_CW, .size = CUI_SIZE_SM))
                     scan_rotate(a, 90);
-                if (cui_button(ui, "180###scan-rot-180", .size = CUI_SIZE_SM)) scan_rotate(a, 180);
+                char deg180[8];
+                i18n_number(180, deg180, sizeof deg180);
+                char label180[32];
+                snprintf(label180, sizeof label180, "%s###scan-rot-180", deg180);
+                if (cui_button(ui, label180, .size = CUI_SIZE_SM)) scan_rotate(a, 180);
             }
             jn_image_ops *ops = &a->scan_ops[a->scan_active];
             bool autocrop = ops->autocrop != 0;
-            if (cui_switch(ui, "Auto-crop the border", &autocrop)) {
+            if (cui_switch(ui, T("Auto-crop the border"), &autocrop)) {
                 ops->autocrop = autocrop;
                 scan_release_texture(a);
             }
             bool shadow = ops->clear_shadow != 0;
-            if (cui_switch(ui, "Clear shadows", &shadow)) {
+            if (cui_switch(ui, T("Clear shadows"), &shadow)) {
                 ops->clear_shadow = shadow;
                 scan_release_texture(a);
             }
             bool enhance = ops->enhance != 0;
-            if (cui_switch(ui, "Enhance contrast", &enhance)) {
+            if (cui_switch(ui, T("Enhance contrast"), &enhance)) {
                 ops->enhance = enhance;
                 scan_release_texture(a);
             }
             float strength = ops->strength;
             // The cached preview keys on this value, so it rebuilds next frame.
-            if (cui_slider(ui, "Strength", &strength, 0.0f, 1.0f, .step = 0.05f, .show_value = true))
+            if (cui_slider(ui, T("Strength"), &strength, 0.0f, 1.0f, .step = 0.05f, .show_value = true))
                 ops->strength = strength;
             cui_separator(ui);
             bool crop_mode = a->scan_crop_mode;
@@ -540,7 +553,7 @@ static void process_step(cui_ctx *ui, app *a) {
                     scan_release_texture(a);
                 }
             }
-            cui_slider(ui, "Edge sensitivity", &a->scan_sensitivity, 0.0f, 1.0f, .step = 0.05f,
+            cui_slider(ui, T("Edge sensitivity"), &a->scan_sensitivity, 0.0f, 1.0f, .step = 0.05f,
                        .show_value = true, .format = "%.2f");
         }
     }
@@ -558,17 +571,18 @@ static void pdf_step(cui_ctx *ui, app *a) {
         }
         cui_column(ui, .gap = 10, .width = CUI_PX(240)) {
             int size = a->scan_page_size;
-            if (cui_select(ui, "scan-size", kScanPageLabels, 3, &size, .label = "Page size"))
+            const char *size_labels[3] = {T(kScanPageLabels[0]), T(kScanPageLabels[1]), T(kScanPageLabels[2])};
+            if (cui_select(ui, "scan-size", size_labels, 3, &size, .label = T("Page size")))
                 a->scan_page_size = size;
             if (a->scan_page_size != 2)
-                cui_slider(ui, "Margin (mm)", &a->scan_margin, 0.0f, 40.0f, .step = 1.0f, .show_value = true);
+                cui_slider(ui, T("Margin (mm)"), &a->scan_margin, 0.0f, 40.0f, .step = 1.0f, .show_value = true);
             cui_muted(ui, a->scan_page_size == 2
                               ? "Every page takes its image's aspect ratio."
                               : "Each image is scaled to fit inside the margins.");
             cui_separator(ui);
             cui_muted(ui, "Images are embedded losslessly; the text stays sharp at any zoom.");
             cui_separator(ui);
-            cui_switch(ui, "One PDF per page", &a->scan_pdf_per_page);
+            cui_switch(ui, T("One PDF per page"), &a->scan_pdf_per_page);
             cui_muted(ui, a->scan_pdf_per_page
                               ? "Every page becomes its own document in the library."
                               : "All pages become one PDF document.");
@@ -578,20 +592,21 @@ static void pdf_step(cui_ctx *ui, app *a) {
 
 static void organize_step(cui_ctx *ui, app *a) {
     cui_column(ui, .gap = 10, .width = CUI_FILL) {
-        cui_input(ui, "scan-title", a->scan_title, sizeof a->scan_title, .label = "Title",
-                  .placeholder = "Scanned document", .autofocus = true);
+        cui_input(ui, "scan-title", a->scan_title, sizeof a->scan_title, .label = T("Title"),
+                  .placeholder = T("Scanned document"), .autofocus = true);
         const char *const *items = NULL;
         int count = 0;
         jn_id *ids = NULL;
-        categories_options(a, &items, &count, &ids, 1, "Uncategorized");
+        categories_options(a, &items, &count, &ids, 1, T("Uncategorized"));
         int cat_index = index_of_id(ids, count, a->scan_category);
-        if (cui_select(ui, "scan-cat", items, count, &cat_index, .label = "Category"))
+        if (cui_select(ui, "scan-cat", items, count, &cat_index, .label = T("Category")))
             a->scan_category = ids[cat_index];
-        cui_input(ui, "scan-tags", a->scan_tags, sizeof a->scan_tags, .label = "Tags",
-                  .hint = "Separate tags with commas");
+        cui_input(ui, "scan-tags", a->scan_tags, sizeof a->scan_tags, .label = T("Tags"),
+                  .hint = T("Separate tags with commas"));
         cui_separator(ui);
-        cui_textf(ui, "%d page(s), %s", a->scan_count,
-                  a->scan_page_size == 0 ? "A4" : (a->scan_page_size == 1 ? "Letter" : "image sized"));
+        char page_count[32];
+        cui_textf(ui, T("%s page(s), %s"), i18n_number(a->scan_count, page_count, sizeof page_count),
+                  a->scan_page_size == 0 ? T("A4") : (a->scan_page_size == 1 ? T("Letter") : T("image sized")));
         if (a->scan_progress_total > 0) {
             float value = (float)a->scan_progress_cur / (float)a->scan_progress_total;
             cui_progress(ui, value, .label = a->scan_progress_msg, .show_value = true);
@@ -601,11 +616,12 @@ static void organize_step(cui_ctx *ui, app *a) {
 
 void scan_dialog_draw(cui_ctx *ui, app *a) {
     if (!a->dlg_scan) return;
-    if (!cui_dialog_begin(ui, "Create a PDF from images", &a->dlg_scan,
-                          &(cui_dialog_opts){.description = "Select, clean up and file the pages.",
+    if (!cui_dialog_begin(ui, T("Create a PDF from images"), &a->dlg_scan,
+                          &(cui_dialog_opts){.description = T("Select, clean up and file the pages."),
                                              .width = 920, .resizable = true}))
         return;
-    cui_stepper(ui, kScanSteps, 4, a->scan_step);
+    const char *steps[4] = {T(kScanSteps[0]), T(kScanSteps[1]), T(kScanSteps[2]), T(kScanSteps[3])};
+    cui_stepper(ui, steps, 4, a->scan_step);
     cui_separator(ui);
     if (a->scan_running) {
         float value = a->scan_progress_total > 0
@@ -646,7 +662,7 @@ void scan_dialog_draw(cui_ctx *ui, app *a) {
             a->scan_running = true;
             a->scan_progress_cur = 0;
             a->scan_progress_total = a->scan_count + 1;
-            snprintf(a->scan_progress_msg, sizeof a->scan_progress_msg, "Preparing");
+            snprintf(a->scan_progress_msg, sizeof a->scan_progress_msg, "%s", T("Preparing"));
             jn_scan_page pages[JN_MAX_SCAN];
             for (int pos = 0; pos < a->scan_count; pos++) pages[pos] = scan_page(a, a->scan_order[pos]);
             jn_pdf_options options = {0};
@@ -696,7 +712,7 @@ void app_scan_events(app *a, const jn_event *ev) {
         a->scan_running = false;
         a->dlg_scan = false;
         scan_release_texture(a);
-        app_notify(a, ev->message[0] ? ev->message : "PDF created", CUI_TONE_SUCCESS);
+        app_notify(a, ev->message[0] ? ev->message : T("PDF created"), CUI_TONE_SUCCESS);
         app_refresh_lists(a);
         app_trigger_search(a);
         if (ev->document_id) app_refresh_preview(a, ev->document_id);
@@ -707,7 +723,7 @@ void app_scan_events(app *a, const jn_event *ev) {
         // Every page was already in the library; no documents were imported.
         a->dlg_scan = false;
         scan_release_texture(a);
-        app_notify(a, ev->message[0] ? ev->message : "Those pages already exist in the library",
+        app_notify(a, ev->message[0] ? ev->message : T("Those pages already exist in the library"),
                    CUI_TONE_WARNING);
         app_refresh_lists(a);
         return;
@@ -719,7 +735,7 @@ void app_scan_events(app *a, const jn_event *ev) {
         app_refresh_lists(a);
         app_trigger_search(a);
     }
-    app_notify(a, ev->message[0] ? ev->message : (ev->code == 2 ? "Cancelled" : "Could not create the PDF"),
+    app_notify(a, ev->message[0] ? ev->message : (ev->code == 2 ? T("Cancelled") : T("Could not create the PDF")),
                ev->code == 2 ? CUI_TONE_NEUTRAL : CUI_TONE_DANGER);
     app_status(a, ev->message);
 }

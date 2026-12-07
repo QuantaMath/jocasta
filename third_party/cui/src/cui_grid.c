@@ -682,20 +682,24 @@ bool cui_filter_bar(cui_ctx *ui, const char *id_str, const cui_filter_field *fie
     /* A field with no values would open an empty list, so it is not offered. */
     for (int k = 0; k < count; k++)
         if (f_has_values(&fields[k]) && !selected[k] && !(st->active & (1u << k))) avail++;
-    if (avail > 0 && cui_menu_begin(ui, "Filter##add", &mo)) {
-        for (int k = 0; k < count; k++) {
-            if (!f_has_values(&fields[k]) || selected[k] || (st->active & (1u << k))) continue;
-            cui_menu_item_opts io;
-            memset(&io, 0, sizeof io);
-            io.icon = fields[k].icon;
-            cui_push_id_int(ui, k);
-            if (cui_menu_item_ex(ui, fields[k].name, &io)) {
-                st->active |= 1u << k;
-                added = k;
+    if (avail > 0) {
+        char add_label[64];
+        snprintf(add_label, sizeof add_label, "%s##add", cui__add_filter_text(ui));
+        if (cui_menu_begin(ui, add_label, &mo)) {
+            for (int k = 0; k < count; k++) {
+                if (!f_has_values(&fields[k]) || selected[k] || (st->active & (1u << k))) continue;
+                cui_menu_item_opts io;
+                memset(&io, 0, sizeof io);
+                io.icon = fields[k].icon;
+                cui_push_id_int(ui, k);
+                if (cui_menu_item_ex(ui, fields[k].name, &io)) {
+                    st->active |= 1u << k;
+                    added = k;
+                }
+                cui_pop_id(ui);
             }
-            cui_pop_id(ui);
+            cui_menu_end(ui);
         }
-        cui_menu_end(ui);
     }
     if (added >= 0) {
         /* Leave the add menu's ID scope before resolving the chip's popup. */

@@ -1,10 +1,10 @@
 #include "ui.h"
 
 static const char *fmt_i64(int64_t v) {
-    static char bufs[4][32];
+    static char bufs[4][64];
     static int slot = 0;
     slot = (slot + 1) % 4;
-    snprintf(bufs[slot], sizeof bufs[slot], "%lld", (long long)v);
+    i18n_number(v, bufs[slot], sizeof bufs[slot]);
     return bufs[slot];
 }
 
@@ -23,7 +23,7 @@ static void facet_chart(cui_ctx *ui, app *a, int which, const char *title) {
         if (n == 0) {
             cui_muted(ui, "No data yet.");
         } else {
-            cui_series series = {"Documents", values, n, CUI_COLOR_ACCENT};
+            cui_series series = {T("Documents"), values, n, CUI_COLOR_ACCENT};
             if (which == 1)
                 cui_donut_chart(ui, "cat-donut", values, labels, n, .height = 220);
             else
@@ -59,10 +59,10 @@ void storage_draw(cui_ctx *ui, app *a) {
             if (cui_button(ui, "Backup", .icon = CUI_ICON_SAVE, .size = CUI_SIZE_SM)) {
                 char path[1024];
                 if (cui_app_file_dialog(a->window, &(cui_file_dialog_opts){
-                        .kind = CUI_FILE_SAVE, .title = "Save a library backup",
+                        .kind = CUI_FILE_SAVE, .title = T("Save a library backup"),
                         .default_name = "jocasta-backup.db"}, path, sizeof path)) {
                     jn_status st = jn_start_backup(a->lib, path);
-                    if (st.code == JN_OK) app_status(a, "Backup started");
+                    if (st.code == JN_OK) app_status(a, T("Backup started"));
                     else app_status(a, st.msg);
                 }
             }
@@ -71,19 +71,19 @@ void storage_draw(cui_ctx *ui, app *a) {
         cui_row(ui, .gap = 12, .wrap = true) {
             char buf[64];
             cui_card(ui, .width = CUI_PX(180), .gap = 6) {
-                cui_metric(ui, "Documents", fmt_i64(a->stats.total_documents));
+                cui_metric(ui, T("Documents"), fmt_i64(a->stats.total_documents));
             }
             cui_card(ui, .width = CUI_PX(180), .gap = 6) {
-                cui_metric(ui, "Stored size", format_size(a->stats.total_bytes, buf, sizeof buf));
+                cui_metric(ui, T("Stored size"), format_size(a->stats.total_bytes, buf, sizeof buf));
             }
             cui_card(ui, .width = CUI_PX(180), .gap = 6) {
-                cui_metric(ui, "Trash", format_size(a->stats.trashed_bytes, buf, sizeof buf));
+                cui_metric(ui, T("Trash"), format_size(a->stats.trashed_bytes, buf, sizeof buf));
             }
             cui_card(ui, .width = CUI_PX(180), .gap = 6) {
-                cui_metric(ui, "Duplicates avoided", fmt_i64(a->stats.duplicates_avoided));
+                cui_metric(ui, T("Duplicates avoided"), fmt_i64(a->stats.duplicates_avoided));
             }
             cui_card(ui, .width = CUI_PX(180), .gap = 6) {
-                cui_metric(ui, "Free disk", format_size((int64_t)jn_free_disk_bytes(a->lib), buf, sizeof buf));
+                cui_metric(ui, T("Free disk"), format_size((int64_t)jn_free_disk_bytes(a->lib), buf, sizeof buf));
             }
         }
 
@@ -108,7 +108,9 @@ void storage_draw(cui_ctx *ui, app *a) {
                         cui_row(ui, .gap = 8) {
                             cui_badge(ui, name, .tone = CUI_TONE_NEUTRAL);
                             cui_spacer(ui);
-                            cui_textf(ui, "%lld", (long long)a->stats.facets[2][i].count);
+                            char count[32];
+                            i18n_number(a->stats.facets[2][i].count, count, sizeof count);
+                            cui_textf(ui, "%s", count);
                         }
                     }
                 }
@@ -121,7 +123,7 @@ void storage_draw(cui_ctx *ui, app *a) {
                 purge_open = true;
             if (cui_button(ui, "Rebuild search index", .icon = CUI_ICON_REFRESH_CW)) {
                 jn_reindex(a->lib);
-                app_status(a, "Search index rebuild queued");
+                app_status(a, T("Search index rebuild queued"));
             }
             if (cui_button(ui, "Audit log", .icon = CUI_ICON_HISTORY)) dialog_show_audit(a);
             if (a->stats.pending_jobs > 0)
@@ -129,11 +131,15 @@ void storage_draw(cui_ctx *ui, app *a) {
         }
 
         if (a->integrity_loaded) {
-            char buf[256];
-            snprintf(buf, sizeof buf, "%lld missing · %lld orphans · %lld size · %lld hash",
-                     (long long)a->integrity.missing, (long long)a->integrity.orphans,
-                     (long long)a->integrity.size_mismatches, (long long)a->integrity.hash_mismatches);
-            cui_alert(ui, "Last integrity check", .description = buf,
+            char missing[32], orphans[32], size_bad[32], hash_bad[32], buf[256];
+            i18n_number(a->integrity.missing, missing, sizeof missing);
+            i18n_number(a->integrity.orphans, orphans, sizeof orphans);
+            i18n_number(a->integrity.size_mismatches, size_bad, sizeof size_bad);
+            i18n_number(a->integrity.hash_mismatches, hash_bad, sizeof hash_bad);
+            snprintf(buf, sizeof buf, "%s %s · %s %s · %s %s · %s %s",
+                     missing, T("missing"), orphans, T("orphans"),
+                     size_bad, T("size"), hash_bad, T("hash"));
+            cui_alert(ui, T("Last integrity check"), .description = buf,
                       .tone = (a->integrity.missing || a->integrity.orphans || a->integrity.hash_mismatches)
                                   ? CUI_TONE_WARNING
                                   : CUI_TONE_SUCCESS,
@@ -143,12 +149,12 @@ void storage_draw(cui_ctx *ui, app *a) {
 
     if (purge_open) {
         cui_dialog(ui, "Purge everything in trash?", &purge_open,
-                   .description = "The trashed files and their rows are deleted permanently.") {
+                   .description = T("The trashed files and their rows are deleted permanently.")) {
             cui_dialog_footer(ui) {
                 if (cui_button(ui, "Cancel###purge-cancel")) purge_open = false;
                 if (cui_button(ui, "Purge", .variant = CUI_BUTTON_DANGER)) {
                     jn_status st = jn_purge_trash(a->lib);
-                    if (st.code == JN_OK) app_notify(a, "Trash purged", CUI_TONE_SUCCESS);
+                    if (st.code == JN_OK) app_notify(a, T("Trash purged"), CUI_TONE_SUCCESS);
                     else app_status(a, st.msg);
                     purge_open = false;
                     app_reload_storage(a);

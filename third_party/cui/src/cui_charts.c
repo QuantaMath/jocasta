@@ -30,6 +30,9 @@ void cui__nice_range(float lo, float hi, int target_ticks, float *out_lo, float 
     *out_step = step;
 }
 
+/* Axis ticks and tooltips are built from printf formats, so localized digits
+ * are applied once here rather than at every call site. */
+
 const char *cui__fmt_value(cui_ctx *ui, const char *fmt, float v) {
     if (fmt) {
         char *s = cui__frame_printf(ui, fmt, (double)v);
@@ -57,16 +60,16 @@ const char *cui__fmt_value(cui_ctx *ui, const char *fmt, float v) {
             size_t n = strlen(s);
             if (n >= 2 && s[n - 2] == '0' && (s[n - 1] == 'k' || s[n - 1] == 'K' || s[n - 1] == 'M' || s[n - 1] == 'B')) s[n - 1] = 0;
         }
-        return s;
+        return cui__locale_number(ui, s);
     }
     float a = fabsf(v);
-    if (a >= 1e9f) return cui__frame_printf(ui, "%.1fB", (double)(v / 1e9f));
-    if (a >= 1e6f) return cui__frame_printf(ui, "%.1fM", (double)(v / 1e6f));
-    if (a >= 1e4f) return cui__frame_printf(ui, "%.0fk", (double)(v / 1e3f));
-    if (a >= 1e3f) return cui__frame_printf(ui, "%.1fk", (double)(v / 1e3f));
-    if (a != floorf(a) && a < 10) return cui__frame_printf(ui, "%.2f", (double)v);
-    if (a != floorf(a)) return cui__frame_printf(ui, "%.1f", (double)v);
-    return cui__frame_printf(ui, "%.0f", (double)v);
+    if (a >= 1e9f) return cui__locale_number(ui, cui__frame_printf(ui, "%.1fB", (double)(v / 1e9f)));
+    if (a >= 1e6f) return cui__locale_number(ui, cui__frame_printf(ui, "%.1fM", (double)(v / 1e6f)));
+    if (a >= 1e4f) return cui__locale_number(ui, cui__frame_printf(ui, "%.0fk", (double)(v / 1e3f)));
+    if (a >= 1e3f) return cui__locale_number(ui, cui__frame_printf(ui, "%.1fk", (double)(v / 1e3f)));
+    if (a != floorf(a) && a < 10) return cui__locale_number(ui, cui__frame_printf(ui, "%.2f", (double)v));
+    if (a != floorf(a)) return cui__locale_number(ui, cui__frame_printf(ui, "%.1f", (double)v));
+    return cui__locale_number(ui, cui__frame_printf(ui, "%.0f", (double)v));
 }
 
 /* What the plot's left and right edges stand for in annotation x. A chart that sets x_min and
@@ -587,10 +590,10 @@ static void cui__paint_donut(cui_ctx *ui, cui_node *n, void *data) {
     float vw = cui__text_width(ui, CUI_FONT_DISPLAY, vs, val, -1, true);
     float vh = cui__font_line_height(ui, CUI_FONT_DISPLAY, vs);
     cui__draw_text_line(ui, CUI_FONT_DISPLAY, vs, c.x - vw * 0.5f, c.y - vh * 0.62f, CUI_C(ui, FOREGROUND), val, -1, true);
-    const char *sub = "Total";
+    const char *sub = cui__total_text(ui);
     if (show >= 0) {
         if (p->labels && p->labels[show]) sub = p->labels[show];
-        else sub = cui__frame_printf(ui, "%.0f%%", (double)(p->values[show] / total * 100));
+        else sub = cui__locale_number(ui, cui__frame_printf(ui, "%.0f%%", (double)(p->values[show] / total * 100)));
     }
     float sw2 = cui__text_width(ui, CUI_FONT_BODY, ui->theme.text_sm, sub, -1, true);
     cui__draw_text_line(ui, CUI_FONT_BODY, ui->theme.text_sm, c.x - sw2 * 0.5f, c.y + vh * 0.42f, CUI_C(ui, TEXT_SECONDARY), sub, -1, true);
@@ -651,7 +654,7 @@ void cui_donut_chart_ex(cui_ctx *ui, const char *id_str, const float *values, co
             float ml = 0, mv = 0;
             for (int k = 0; k < count; k++) {
                 ml = CUI_MAX(ml, cui__text_width(ui, CUI_FONT_BODY, fs, labels[k] ? labels[k] : "", -1, false));
-                const char *v = cui__frame_printf(ui, "%.0f%%", total > 0 ? (double)(values[k] / total * 100) : 0.0);
+                const char *v = cui__locale_number(ui, cui__frame_printf(ui, "%.0f%%", total > 0 ? (double)(values[k] / total * 100) : 0.0));
                 mv = CUI_MAX(mv, cui__text_width(ui, CUI_FONT_MEDIUM, fs, v, -1, true));
             }
             /* wide enough that the share bars under the names can show a difference */
@@ -710,7 +713,7 @@ void cui_donut_chart_ex(cui_ctx *ui, const char *id_str, const float *values, co
             ui->nodes[t].flags |= CUI_NF_KEEP_W;   /* a legend never truncates its names */
             int gapn = cui__leaf(ui, 0, CUI_GROW(1), CUI_PX(1));
             ui->nodes[gapn].min_w = 16;
-            int v = cui__text_node(ui, cui__frame_printf(ui, "%.0f%%", total > 0 ? (double)(values[k] / total * 100) : 0.0), -1,
+            int v = cui__text_node(ui, cui__locale_number(ui, cui__frame_printf(ui, "%.0f%%", total > 0 ? (double)(values[k] / total * 100) : 0.0)), -1,
                                    CUI_FONT_MEDIUM, fs, CUI_C(ui, FOREGROUND), false);
             ui->nodes[v].line_height = 1.3f;
             ui->nodes[v].flags |= CUI_NF_TABULAR;

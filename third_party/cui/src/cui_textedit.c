@@ -20,6 +20,7 @@ typedef struct {
     float line_h;
     int line_count;
     cui_text_layout_line *lines;
+    bool rtl_script;   /* shaped and bidied: Persian, Hebrew, or bidi controls */
 } cui__edit_paint;
 
 static int cui__edit_mask(char *out, int cap, int len_cp) {
@@ -47,6 +48,10 @@ static float cui__x_at(cui_ctx *ui, const cui__edit_paint *p, const char *line, 
         int n = cui__edit_mask(mask, cap, cps);
         return cui__text_width(ui, p->font, p->size, mask, n, false);
     }
+#ifdef CUI_TEXT_SHAPING
+    /* Persian and mixed text: the caret follows the shaped, bidied glyphs */
+    if (p->rtl_script) return cui__text_x_at(ui, p->font, p->size, line, line_len, off);
+#endif
     (void)line_len;
     return cui__text_width(ui, p->font, p->size, line, off, false);
 }
@@ -54,7 +59,12 @@ static float cui__x_at(cui_ctx *ui, const cui__edit_paint *p, const char *line, 
 /** Text offset nearest to x in one line. A masked line is masked once and searched by
  * bullet count, since its width grows with every bullet. */
 static int cui__edit_hit(cui_ctx *ui, const cui__edit_paint *p, const char *line, int line_len, float x) {
-    if (!p->password) return cui__text_hit(ui, p->font, p->size, line, line_len, x);
+    if (!p->password) {
+#ifdef CUI_TEXT_SHAPING
+        if (p->rtl_script) return cui__text_pos_at(ui, p->font, p->size, line, line_len, x);
+#endif
+        return cui__text_hit(ui, p->font, p->size, line, line_len, x);
+    }
     int cps = cui__cp_count(line, line_len), cap = cps * 3 + 4;
     char *mask = cui__frame_alloc(ui, (size_t)cap);
     cui__edit_mask(mask, cap, cps);
@@ -83,6 +93,24 @@ static const char *cui__edit_shown(cui_ctx *ui, const cui__edit_paint *p, const 
     return mask;
 }
 
+/** Right-align gap of a shaped right-to-left line that fits its field.
+ * Paint, hit-testing and the IME rect all place the line with this, so a click
+ * lands on the glyph it points at. Measured on what is painted, so a password
+ * mask (bullets) is placed like the bullets it draws. */
+static float cui__edit_gap(cui_ctx *ui, const cui__edit_paint *p, const char *line, int line_len, float width) {
+#ifdef CUI_TEXT_SHAPING
+    if (!p->rtl_script || width <= 0) return 0;
+    int shown_len;
+    const char *shown = cui__edit_shown(ui, p, line, line_len, &shown_len);
+    if (!cui__text_rtl_base(ui, shown, shown_len)) return 0;
+    float w = cui__text_width_auto(ui, p->font, p->size, shown, shown_len);
+    return w < width ? width - w : 0;
+#else
+    (void)ui; (void)p; (void)line; (void)line_len; (void)width;
+    return 0;
+#endif
+}
+
 /** Paint the text, masked or not, with its selection, caret and placeholder. */
 static void cui__paint_edit(cui_ctx *ui, cui_node *n, void *data) {
     bool unshaped = ui->text_unshaped;
@@ -107,15 +135,24 @@ static void cui__paint_edit(cui_ctx *ui, cui_node *n, void *data) {
 #endif
         ui->text_unshaped = true;
     }
-    ui->text_unshaped = true;   /* the text being edited: caret positions follow the glyphs one by one */
+    /* Persian and mixed text is shaped and bidied, like a label: the caret math
+     * above uses the same shaped line, so both agree on where each byte sits.
+     * AUTO keeps shaping keyed to the text's own base, not the interface's. */
+    ui->text_unshaped = !p->rtl_script;
+#ifdef CUI_TEXT_SHAPING
+    cui_direction letter_dir = ui->text_direction;
+    ui->text_direction = p->rtl_script ? CUI_DIRECTION_AUTO : letter_dir;
+#endif
     if (!p->multiline) {
         float y = r.y + (r.h - fh) * 0.5f;
-        float x = r.x - p->scroll_x;
+        /* a right-to-left paragraph starts at the field's right edge */
+        float x = r.x - p->scroll_x + cui__edit_gap(ui, p, p->buf, p->len, r.w);
         int shown_len;
         const char *shown = cui__edit_shown(ui, p, p->buf, p->len, &shown_len);
         if (p->focused && s1 > s0) {
             float a = cui__x_at(ui, p, p->buf, p->len, s0), b = cui__x_at(ui, p, p->buf, p->len, s1);
-            cui_rect sr = { x + a, r.y + (r.h - fh) * 0.5f - 1, b - a, fh + 2 };
+            float lo = CUI_MIN(a, b), hi = CUI_MAX(a, b);
+            cui_rect sr = { x + lo, r.y + (r.h - fh) * 0.5f - 1, hi - lo, fh + 2 };
             cui_draw_rect(ui, sr, CUI_CORNERS(3), p->selection);
         }
         cui__draw_text_line(ui, p->font, p->size, x, y, p->text, shown, shown_len, false);
@@ -124,11 +161,11 @@ static void cui__paint_edit(cui_ctx *ui, cui_node *n, void *data) {
             float a = blink > 0.35f ? 1.0f : 0.0f;
             if (p->caret_phase < 0.5) a = 1;
             float cx = x + cui__x_at(ui, p, p->buf, p->len, p->cursor);
-            if (p->cursor == 0) cx -= 1.0f;   /* stand clear of the first glyph or the placeholder */
+            if (p->cursor == 0 && !p->rtl_script) cx -= 1.0f;   /* stand clear of the first glyph or the placeholder */
             cui_rect cr = { roundf(cx * ui->scale) / ui->scale - 0.5f, r.y + (r.h - fh) * 0.5f, 1.5f, fh };
-            /* At offset 0 the bar sits left of the text clip (that is where "stand clear of
-             * the first glyph" puts it), so draw it against the field's clip instead. */
-            bool outside = cr.x < r.x;
+            /* At either end the bar can sit outside the text clip, so draw it
+             * against the field's clip instead. */
+            bool outside = cr.x < r.x || cr.x + cr.w > r.x + r.w;
             if (outside) cui_pop_clip(ui);
             cui_draw_rect(ui, cr, CUI_CORNERS(0.75f), cui_alpha(p->caret, a));
             if (outside) cui_push_clip(ui, r);
@@ -142,26 +179,28 @@ static void cui__paint_edit(cui_ctx *ui, cui_node *n, void *data) {
             float ty = ly + (p->line_h - fh) * 0.5f;
             const char *line = p->buf + L->start;
             int ll = L->end - L->start;
+            /* right-to-left lines begin at the right edge */
+            float lx = r.x + cui__edit_gap(ui, p, line, ll, r.w);
             if (p->focused && s1 > s0) {
                 int a0 = CUI_MAX(s0, L->start), a1 = CUI_MIN(s1, L->end);
                 bool extends = s1 > L->end && k < p->line_count - 1;
                 if (a1 > a0 || (extends && a0 <= L->end && s0 <= L->end)) {
                     float xa = cui__x_at(ui, p, line, ll, a0 - L->start);
                     float xb = cui__x_at(ui, p, line, ll, CUI_MAX(a1, a0) - L->start) + (extends ? 4 : 0);
-                    cui_rect sr = { r.x + xa, ly, xb - xa, p->line_h };
+                    cui_rect sr = { lx + CUI_MIN(xa, xb), ly, fabsf(xb - xa), p->line_h };
                     cui_draw_rect(ui, sr, CUI_CORNERS(2), p->selection);
                 }
             }
             int shown_len;
             const char *shown = cui__edit_shown(ui, p, line, ll, &shown_len);
-            cui__draw_text_line(ui, p->font, p->size, r.x, ty, p->text, shown, shown_len, false);
+            cui__draw_text_line(ui, p->font, p->size, lx, ty, p->text, shown, shown_len, false);
             if (p->focused && s0 == s1) {
                 bool here = p->cursor >= L->start && (p->cursor < L->end || (p->cursor == L->end && (k == p->line_count - 1 || p->lines[k + 1].start > L->end)));
                 if (k + 1 < p->line_count && p->cursor == p->lines[k + 1].start && p->cursor == L->end) here = false;
                 if (here) {
                     float blink = 0.5f + 0.5f * cosf((float)p->caret_phase * 2.0f * CUI_PI / 1.06f);
                     float a = (blink > 0.35f || p->caret_phase < 0.5) ? 1.0f : 0.0f;
-                    float cx = r.x + cui__x_at(ui, p, line, ll, p->cursor - L->start);
+                    float cx = lx + cui__x_at(ui, p, line, ll, p->cursor - L->start);
                     cui_rect cr = { roundf(cx * ui->scale) / ui->scale - 0.5f, ty, 1.5f, fh };
                     cui_draw_rect(ui, cr, CUI_CORNERS(0.75f), cui_alpha(p->caret, a));
                 }
@@ -169,6 +208,9 @@ static void cui__paint_edit(cui_ctx *ui, cui_node *n, void *data) {
         }
     }
     cui_pop_clip(ui);
+#ifdef CUI_TEXT_SHAPING
+    ui->text_direction = letter_dir;
+#endif
     ui->text_unshaped = unshaped;
 }
 
@@ -390,14 +432,17 @@ static void cui__edit_pointer(cui__edit_frame *c, cui_interact r) {
     if (!(r.active && (ui->mdown[0] || ui->mpressed[0]) && c->area.w > 0)) return;
     int pos;
     if (!c->multiline) {
-        float x = ui->mx - c->area.x + e->scroll_x;
+        /* the line sits right-aligned when it is short and right to left */
+        float gap = cui__edit_gap(ui, &c->measure, buf, len, c->area.w);
+        float x = ui->mx - c->area.x - gap + e->scroll_x;
         pos = cui__edit_hit(ui, &c->measure, buf, len, x);
     } else {
         float y = ui->my - c->area.y + e->scroll_y;
         int ln = (int)floorf(y / c->line_h);
         ln = CUI_CLAMP(ln, 0, c->nlines - 1);
         cui_text_layout_line *L = &c->lines[ln];
-        pos = L->start + cui__edit_hit(ui, &c->measure, buf + L->start, L->end - L->start, ui->mx - c->area.x);
+        float gap = cui__edit_gap(ui, &c->measure, buf + L->start, L->end - L->start, c->area.w);
+        pos = L->start + cui__edit_hit(ui, &c->measure, buf + L->start, L->end - L->start, ui->mx - c->area.x - gap);
         if (pos > L->end) pos = L->end;
         if (ln < c->nlines - 1 && pos == L->end && L->end == c->lines[ln + 1].start && pos > L->start) pos = cui__utf8_prev(buf, pos);
     }
@@ -553,7 +598,10 @@ static void cui__edit_follow_caret(cui__edit_frame *c, const cui__edit_result *r
     int len = c->len = (int)strlen(c->buf);
     if (!c->multiline) {
         float cx = cui__x_at(ui, &c->measure, c->buf, len, e->cursor);
-        float full = cui__x_at(ui, &c->measure, c->buf, len, len);
+        /* the far caret edge, whichever way the paragraph runs: for a
+         * right-to-left line offset len is the leftmost caret, not the width */
+        float full = CUI_MAX(cui__x_at(ui, &c->measure, c->buf, len, 0),
+                             cui__x_at(ui, &c->measure, c->buf, len, len));
         if (area.w > 0) {
             if (cx - e->scroll_x > area.w - 2) e->scroll_x = cx - area.w + 2;
             if (cx - e->scroll_x < 0) e->scroll_x = cx;
@@ -572,11 +620,14 @@ static void cui__edit_follow_caret(cui__edit_frame *c, const cui__edit_result *r
     }
     if (ui->platform.set_text_input_rect) {
         cui_rect cr = area;
-        if (!c->multiline) cr.x = area.x + cui__x_at(ui, &c->measure, c->buf, len, e->cursor) - e->scroll_x;
-        else if (c->nlines > 0) {   /* the caret's line, so the candidate list opens under it, not under the whole area */
+        if (!c->multiline) {
+            float gap = cui__edit_gap(ui, &c->measure, c->buf, len, area.w);
+            cr.x = area.x + gap + cui__x_at(ui, &c->measure, c->buf, len, e->cursor) - e->scroll_x;
+        } else if (c->nlines > 0) {   /* the caret's line, so the candidate list opens under it, not under the whole area */
             int ln = cui__line_of(c->lines, c->nlines, e->cursor);
             const cui_text_layout_line *L = &c->lines[ln];
-            cr.x = area.x + cui__x_at(ui, &c->measure, c->buf + L->start, L->end - L->start, e->cursor - L->start);
+            float gap = cui__edit_gap(ui, &c->measure, c->buf + L->start, L->end - L->start, area.w);
+            cr.x = area.x + gap + cui__x_at(ui, &c->measure, c->buf + L->start, L->end - L->start, e->cursor - L->start);
             cr.y = area.y + (float)ln * c->line_h - e->scroll_y;
             cr.h = c->line_h;
         }
@@ -611,6 +662,9 @@ static cui__edit_result cui__edit_logic(cui_ctx *ui, cui_id id, cui_edit_state *
     c.multiline = multiline; c.password = password; c.read_only = read_only;
     c.area = area; c.font = font; c.size = size; c.line_h = line_h;
     c.measure.font = font; c.measure.size = size; c.measure.password = password;
+#ifdef CUI_TEXT_SHAPING
+    c.measure.rtl_script = cui__text_rtl_script(buf, len);
+#endif
     if (multiline) c.nlines = cui__edit_lines(ui, font, size, buf, len, area.w, password, &c.lines);
 
     cui__edit_pointer(&c, r);
@@ -796,6 +850,9 @@ int cui__text_field(cui_ctx *ui, cui_id id, char *buf, size_t cap, const cui_inp
     p->caret = cui__emphasis(ui);
     p->selection = ui->accent == CUI_ACCENT_NEUTRAL ? cui_alpha(cui_oklch(0.6f, 0.13f, 250, 1), 0.28f) : cui_alpha(CUI_C(ui, ACCENT), 0.26f);
     p->line_h = line_h;
+#ifdef CUI_TEXT_SHAPING
+    p->rtl_script = cui__text_rtl_script(p->buf, len);
+#endif
     if (multiline) {
         cui_rect a = area;
         p->line_count = cui__edit_lines(ui, font, size, p->buf, len, a.w > 0 ? a.w : 200, password, &p->lines);

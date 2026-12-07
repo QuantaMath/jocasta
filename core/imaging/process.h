@@ -3,6 +3,7 @@
 // math, no MuPDF.
 #pragma once
 
+#include "imaging/shadow.h"
 #include "render/engine.h"
 
 namespace jocasta {
@@ -24,6 +25,11 @@ struct ImageOps {
     float region_x0 = 0.0f, region_y0 = 0.0f, region_x1 = 0.0f, region_y1 = 0.0f;
     // Normalized crop inside the region; an empty rect means none.
     float crop_x0 = 0.0f, crop_y0 = 0.0f, crop_x1 = 0.0f, crop_y1 = 0.0f;
+    // Residual rotation after the corners, in degrees clockwise, -15..15. Used
+    // by auto page to finish straightening text the corners cannot see.
+    float deskew_degrees = 0.0f;
+    // Final conversion, applied after the crop. `color` leaves the page alone.
+    OutputMode output_mode = OutputMode::color;
 
     bool has_region() const { return region_x1 > region_x0 && region_y1 > region_y0; }
     bool has_crop() const { return crop_x1 > crop_x0 && crop_y1 > crop_y0; }
@@ -43,8 +49,8 @@ struct ImageOps {
 };
 
 // Applies the enabled steps in a fixed order: rotate, quad, region, autocrop,
-// clear_shadow, enhance, brightness, crop. Returns an error only when the
-// result would be empty.
+// clear_shadow, enhance, brightness, crop, output mode. Returns an error only
+// when the result would be empty.
 Status process_image(Bitmap& bitmap, const ImageOps& ops);
 
 // Warps the quadrilateral (four normalized corners, clockwise from the top
@@ -63,5 +69,10 @@ Status crop_region(Bitmap& bitmap, float x0, float y0, float x1, float y1);
 
 // Rotates in place by a multiple of 90 degrees clockwise.
 Status rotate_image(Bitmap& bitmap, int degrees);
+
+// Rotates by an arbitrary small angle (clockwise, degrees) and grows the
+// canvas by the rotated bounding box; uncovered corners take the nearest
+// border colour. Used for deskew.
+Status rotate_fine(Bitmap& bitmap, float degrees);
 
 }  // namespace jocasta

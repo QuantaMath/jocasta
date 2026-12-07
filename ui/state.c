@@ -22,10 +22,21 @@ static void copy(char *dst, size_t cap, const char *src) {
 
 const char *format_size(int64_t bytes, char *buf, size_t cap) {
     double v = (double)bytes;
-    if (v < 1024) snprintf(buf, cap, "%lld B", (long long)bytes);
-    else if (v < 1024.0 * 1024.0) snprintf(buf, cap, "%.1f KB", v / 1024.0);
-    else if (v < 1024.0 * 1024.0 * 1024.0) snprintf(buf, cap, "%.1f MB", v / (1024.0 * 1024.0));
-    else snprintf(buf, cap, "%.2f GB", v / (1024.0 * 1024.0 * 1024.0));
+    /* The unit is not localized; only the digits change shape with the locale. */
+    char num[48];
+    if (v < 1024) {
+        i18n_number(bytes, num, sizeof num);
+        snprintf(buf, cap, "%s B", num);
+    } else if (v < 1024.0 * 1024.0) {
+        snprintf(num, sizeof num, "%.1f", v / 1024.0);
+        snprintf(buf, cap, "%s KB", i18n_decimal(num, num, sizeof num));
+    } else if (v < 1024.0 * 1024.0 * 1024.0) {
+        snprintf(num, sizeof num, "%.1f", v / (1024.0 * 1024.0));
+        snprintf(buf, cap, "%s MB", i18n_decimal(num, num, sizeof num));
+    } else {
+        snprintf(num, sizeof num, "%.2f", v / (1024.0 * 1024.0 * 1024.0));
+        snprintf(buf, cap, "%s GB", i18n_decimal(num, num, sizeof num));
+    }
     return buf;
 }
 
@@ -34,8 +45,7 @@ const char *format_date(const char *iso, char *buf, size_t cap) {
         snprintf(buf, cap, "—");
         return buf;
     }
-    snprintf(buf, cap, "%.10s", iso);
-    return buf;
+    return i18n_date(iso, buf, cap);
 }
 
 const char *file_kind(const char *mime) {
@@ -603,7 +613,7 @@ void app_undo(app *a) {
         st = jn_set_tags(a->lib, a->undo.doc, tags, count);
         if (st.code == JN_OK) app_notify(a, "Tags restored", CUI_TONE_SUCCESS);
     } else if (a->undo.kind == 3) {
-        st = jn_set_category(a->lib, a->undo.doc, a->undo.prev_cat);
+        st = jn_assign_category(a->lib, a->undo.doc, a->undo.prev_cat);
         if (st.code == JN_OK) app_notify(a, "Category restored", CUI_TONE_SUCCESS);
     }
     if (st.code != JN_OK) app_notify(a, st.msg, CUI_TONE_DANGER);
@@ -625,6 +635,8 @@ void app_open_settings(app *a) {
         snprintf(a->set_files_dir, sizeof a->set_files_dir, "%s", c.files_dir);
     }
     snprintf(a->lib_root, sizeof a->lib_root, "%s", jn_library_root(a->lib));
+    a->set_locale = strcmp(jn_locale(a->lib), "fa") == 0 ? 1 : 0;
+    a->set_calendar = strcmp(jn_calendar(a->lib), "jalali") == 0 ? 1 : 0;
     a->dlg_settings = true;
 }
 
@@ -647,8 +659,9 @@ void app_switch_library(app *a, const char *root) {
         return;
     }
     char msg[1200];
-    snprintf(msg, sizeof msg, "Library switched to %s", root);
+    snprintf(msg, sizeof msg, "%s %s", T("Library switched to"), root);
     app_notify(a, msg, CUI_TONE_SUCCESS);
+    i18n_reload(a);
     app_refresh_lists(a);
     app_load_rules(a);
     app_trigger_search(a);
@@ -883,6 +896,7 @@ void app_init(app *a, jn_lib *lib, cui_app *window) {
     a->ctx_row = -1;
     a->ctx_index = -1;
     a->page_jump[0] = '\0';
+    i18n_init(a);
     snprintf(a->status, sizeof a->status, "Library ready");
     app_load_view_prefs(a);
     app_refresh_lists(a);
