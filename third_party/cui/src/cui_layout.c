@@ -53,7 +53,8 @@ static cui_id cui__auto_id(cui_ctx *ui) {
     int c = ui->auto_counter[d < CUI_ID_STACK ? d : CUI_ID_STACK - 1]++;
     cui_id seed = d ? ui->id_stack[d - 1] : 0x51ED270Bu;
     int cur = cui__current(ui);
-    uint32_t key[2] = { (uint32_t)c, cur >= 0 ? ui->nodes[cur].id : 0 };
+    // Node index keeps anonymous siblings (e.g. side-by-side scroll areas) from colliding.
+    uint32_t key[3] = { (uint32_t)c, cur >= 0 ? ui->nodes[cur].id : 0, (uint32_t)ui->node_count };
     return cui__hash(key, sizeof key, seed);
 }
 

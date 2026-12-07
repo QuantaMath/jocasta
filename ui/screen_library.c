@@ -155,8 +155,8 @@ static void paint_title(cui_ctx *ui, cui_rect rect, void *user) {
 
 static void sidebar_draw(cui_ctx *ui, app *a) {
     a->ncat_rects = 0;
-    cui_column(ui, .width = CUI_PX(226), .height = CUI_FILL, .bg = CUI_COLOR_SURFACE_MUTED,
-               .pad = 10, .gap = 2, .scroll_y = true) {
+    cui_column(ui, .id = "library-sidebar", .width = CUI_PX(226), .height = CUI_FILL,
+               .bg = CUI_COLOR_SURFACE_MUTED, .pad = 10, .gap = 2, .scroll_y = true) {
         cui_nav_section(ui, "Library");
         if (cui_nav_item(ui, "All documents", .icon = CUI_ICON_LAYERS,
                          .selected = a->screen == 0 && a->view_mode == 0 && !a->cat_filter && !a->tag_filter)) {
@@ -271,8 +271,8 @@ static bool has_thumbnail(const char *mime) {
 }
 
 static void preview_draw(cui_ctx *ui, app *a) {
-    cui_column(ui, .width = CUI_PX(336), .height = CUI_FILL, .pad = 16, .gap = 12, .scroll_y = true,
-               .bg = CUI_COLOR_SURFACE) {
+    cui_column(ui, .id = "library-preview", .width = CUI_PX(336), .height = CUI_FILL,
+               .pad = 16, .gap = 12, .scroll_y = true, .bg = CUI_COLOR_SURFACE) {
         if (!a->has_preview || !a->preview_id) {
             cui_spacer(ui);
             cui_empty_state(ui, "Nothing selected", .icon = CUI_ICON_EYE,
