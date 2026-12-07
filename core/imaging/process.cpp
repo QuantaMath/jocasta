@@ -320,7 +320,7 @@ Status rotate_fine(Bitmap& bitmap, float degrees) {
     return {};
 }
 
-Status process_image(Bitmap& bitmap, const ImageOps& ops) {
+Status process_image(Bitmap& bitmap, const ImageOps& ops, std::stop_token stop) {
     if (bitmap.empty()) return Status::error(Error::invalid_argument, "nothing to process");
     // Validate every argument up front so an invalid request leaves the bitmap
     // untouched (F11). Rotation and the quad were validated later before, which
@@ -345,6 +345,7 @@ Status process_image(Bitmap& bitmap, const ImageOps& ops) {
     if (ops.has_quad()) {
         if (auto st = validate_quad(bitmap, ops.quad); !st) return st;
     }
+    if (stop.stop_requested()) return Status::error(Error::cancelled, "the edit was cancelled");
     if (auto st = rotate_image(bitmap, ops.rotation); !st) return st;
     // Fixed order: rotate, quad, region, autocrop, clear_shadow, enhance,
     // brightness, crop. The quad straightens a photographed page first, so
@@ -367,7 +368,8 @@ Status process_image(Bitmap& bitmap, const ImageOps& ops) {
         // for callers that never set a strength.
         ShadowOptions shadow;
         shadow.strength = std::clamp(ops.strength, 0.0f, 1.0f);
-        remove_shadow(bitmap, shadow);
+        remove_shadow(bitmap, shadow, stop);
+        if (stop.stop_requested()) return Status::error(Error::cancelled, "the edit was cancelled");
     }
     if (ops.enhance) {
         const float amount = ops.enhance_strength > 0.0f ? ops.enhance_strength : ops.strength;
@@ -385,6 +387,7 @@ Status process_image(Bitmap& bitmap, const ImageOps& ops) {
     if (ops.has_crop()) {
         if (auto st = crop_region(bitmap, ops.crop_x0, ops.crop_y0, ops.crop_x1, ops.crop_y1); !st) return st;
     }
+    if (stop.stop_requested()) return Status::error(Error::cancelled, "the edit was cancelled");
     if (ops.output_mode != OutputMode::color) apply_output_mode(bitmap, ops.output_mode);
     if (bitmap.empty()) return Status::error(Error::invalid_argument, "the crop removed every pixel");
     return {};

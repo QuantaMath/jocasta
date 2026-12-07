@@ -8,11 +8,16 @@
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
+#include <fstream>
+#include <iterator>
+#include <sstream>
 #include <string>
 #include <thread>
 #include <vector>
 
 #include "app/library.h"
+#include "edit/recipe_store.h"
+#include "imaging/autopage.h"
 #include "imaging/detect.h"
 #include "imaging/load.h"
 #include "imaging/process.h"
@@ -61,7 +66,11 @@ int usage() {
                  "       jocasta-cli <library> makepdf --images a.jpg,b.png [--rotate 90] [--autocrop]\n"
                  "                              [--enhance] [--shadow] [--strength F] [--page a4|letter|image]\n"
                  "                              [--split] [--sensitivity F] [--per-page]\n"
-                 "                              [--margin MM] [--category ID] [--tags a,b] [--title TEXT]\n");
+                 "                              [--auto-page] [--mode color|enhanced|gray|bw|ink]\n"
+                 "                              [--corners FILE] [--apply-to-library] [--report FILE]\n"
+                 "                              [--margin MM] [--category ID] [--tags a,b] [--title TEXT]\n"
+                 "       --apply-to-library applies the same recipe to library images before the PDF.\n"
+                 "       --report writes a JSON summary: per page, the applied stages and the confidence.\n");
     return 2;
 }
 
@@ -239,6 +248,102 @@ std::vector<std::string> collect(const std::string& path) {
     return out;
 }
 
+std::string json_escape(const std::string& text) {
+    std::string out;
+    out.reserve(text.size());
+    for (char c : text) {
+        if (c == '"' || c == '\\') out += '\\', out += c;
+        else if (static_cast<unsigned char>(c) < 0x20) {
+            char buf[8];
+            std::snprintf(buf, sizeof buf, "\\u%04x", static_cast<unsigned>(c));
+            out += buf;
+        } else out += c;
+    }
+    return out;
+}
+
+// Auto page on one file. Kept here so the CLI uses the same detector as the UI.
+Status detect_page_quad(const std::string& path, AutoPageResult* out) {
+    auto bitmap = load_image_rgba(path, 100);
+    if (!bitmap) return bitmap.status();
+    *out = detect_page(*bitmap);
+    return {};
+}
+
+struct CornerEntry {
+    std::string path;
+    float corners[8] = {0, 0, 0, 0, 0, 0, 0, 0};
+    float deskew = 0.0f;
+    bool has_corners = false;
+};
+
+// Reads the optional corners file. The format is deliberately tiny: a flat
+// object per page, so a report from an earlier run can be edited and fed back.
+Result<std::vector<CornerEntry>> read_corners(const std::string& path) {
+    std::ifstream in(path);
+    if (!in) return Status::error(Error::io, "cannot open the corners file");
+    std::string text((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+    std::vector<CornerEntry> entries;
+    size_t pos = 0;
+    while ((pos = text.find('{', pos)) != std::string::npos) {
+        const size_t end = text.find('}', pos);
+        if (end == std::string::npos) break;
+        const std::string body = text.substr(pos + 1, end - pos - 1);
+        pos = end + 1;
+        CornerEntry entry;
+        if (auto value = json_field(body, "path")) entry.path = *value;
+        if (entry.path.empty()) continue;
+        if (auto value = json_field(body, "corners")) {
+            // The recipe reader is not exposed; the corners are plain numbers
+            // between brackets and commas.
+            std::string text = *value;
+            for (char& c : text)
+                if (c == '[' || c == ']' || c == ',') c = ' ';
+            std::istringstream in(text);
+            float v[8];
+            bool ok = true;
+            for (int i = 0; i < 8 && ok; i++) ok = static_cast<bool>(in >> v[i]);
+            if (ok) {
+                std::copy(v, v + 8, entry.corners);
+                entry.has_corners = true;
+            }
+        }
+        if (auto value = json_field(body, "deskew")) {
+            try {
+                entry.deskew = std::stof(*value);
+            } catch (...) {
+            }
+        }
+        entries.push_back(std::move(entry));
+    }
+    if (entries.empty()) return Status::error(Error::invalid_argument, "the corners file lists no pages");
+    return entries;
+}
+
+// Applies the same recipe to the library document that holds these bytes. The
+// match is by content hash, so the caller may pass a copy of the file.
+void apply_recipe_to_library(Library& lib, const std::string& path, const ImageOps& ops) {
+    const int64_t id = lib.document_for_file(path);
+    if (id <= 0) {
+        std::fprintf(stderr, "%s: not in the library, skipped for --apply-to-library\n", path.c_str());
+        return;
+    }
+    uint64_t gen = lib.apply_edit(id, recipe_from_image_ops(ops));
+    if (!gen) return;
+    Event ev;
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(120);
+    while (std::chrono::steady_clock::now() < deadline) {
+        while (lib.events().pop(ev)) {
+            if (ev.type == EventType::edit_done && ev.generation == gen) {
+                if (ev.code != 0) std::fprintf(stderr, "%s: edit failed: %s\n", path.c_str(), ev.message.c_str());
+                return;
+            }
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+    std::fprintf(stderr, "%s: edit timed out\n", path.c_str());
+}
+
 std::vector<std::string> split_list(const std::string& text) {
     std::vector<std::string> out;
     size_t pos = 0;
@@ -264,9 +369,13 @@ int makepdf_command(Library& lib, int argc, char** argv) {
     // simple and order independent.
     int rotation = 0;
     bool autocrop = false, enhance = false, shadow = false, split = false, per_page = false;
+    bool auto_page = false, apply_to_library = false;
     float strength = 0.6f, sensitivity = 0.5f;
     std::string page = "a4";
     std::string tags;
+    std::string mode_name = "color";
+    std::string corners_path;
+    std::string report_path;
     for (int i = 3; i < argc; i++) {
         std::string arg = argv[i];
         auto next = [&](const char* name) -> std::string {
@@ -300,6 +409,11 @@ int makepdf_command(Library& lib, int argc, char** argv) {
         else if (arg == "--shadow") shadow = true;
         else if (arg == "--split") split = true;
         else if (arg == "--per-page") per_page = true;
+        else if (arg == "--auto-page") auto_page = true;
+        else if (arg == "--apply-to-library") apply_to_library = true;
+        else if (arg == "--mode") mode_name = next("--mode");
+        else if (arg == "--corners") corners_path = next("--corners");
+        else if (arg == "--report") report_path = next("--report");
         else if (arg == "--sensitivity") {
             const char* text = next_number("--sensitivity");
             if (!text || !parse_float("--sensitivity", text, 0.0f, 1.0f, sensitivity)) return 2;
@@ -344,6 +458,49 @@ int makepdf_command(Library& lib, int argc, char** argv) {
         std::fprintf(stderr, "--page takes a4, letter or image\n");
         return 2;
     }
+    OutputMode mode = OutputMode::color;
+    if (mode_name == "color" || mode_name == "colour") mode = OutputMode::color;
+    else if (mode_name == "enhanced") mode = OutputMode::enhanced;
+    else if (mode_name == "gray" || mode_name == "grey") mode = OutputMode::gray;
+    else if (mode_name == "bw" || mode_name == "black_white") mode = OutputMode::black_white;
+    else if (mode_name == "ink" || mode_name == "ink_saver") mode = OutputMode::ink_saver;
+    else {
+        std::fprintf(stderr, "--mode takes color, enhanced, gray, bw or ink\n");
+        return 2;
+    }
+
+    // Optional corners file: {"pages":[{"path":"a.jpg","corners":[...8],"deskew":-0.4}, ...]}.
+    // Lets a caller reuse the quads auto page reported instead of re-detecting.
+    std::vector<CornerEntry> corners;
+    if (!corners_path.empty()) {
+        auto parsed = read_corners(corners_path);
+        if (!parsed) {
+            std::fprintf(stderr, "cannot read %s: %s\n", corners_path.c_str(), parsed.status().message.c_str());
+            return 1;
+        }
+        corners = std::move(*parsed);
+    }
+    auto corner_for = [&](const std::string& path) -> const CornerEntry* {
+        for (const auto& entry : corners)
+            if (entry.path == path) return &entry;
+        return nullptr;
+    };
+
+    // The report lists what was applied per page so a batch can be audited.
+    std::vector<std::string> report_lines;
+    auto report_page = [&](const std::string& path, const AutoPageResult* quad, const ImageOps& ops) {
+        char line[640];
+        std::snprintf(line, sizeof line,
+                      "  {\"path\":\"%s\",\"found\":%d,\"needs_review\":%d,\"confidence\":%.3f,"
+                      "\"source\":\"%s\",\"deskew\":%.2f,\"rotation\":%d,\"shadow\":%.2f,\"mode\":\"%s\"}",
+                      json_escape(path).c_str(), quad ? (quad->found ? 1 : 0) : 0,
+                      quad ? (quad->needs_review ? 1 : 0) : 0, quad ? quad->quad.confidence : 0.0f,
+                      quad ? json_escape(quad->quad.source).c_str() : "",
+                      ops.deskew_degrees, ops.rotation, ops.clear_shadow ? ops.strength : 0.0f,
+                      output_mode_name(ops.output_mode));
+        report_lines.push_back(line);
+    };
+
     for (const auto& path : split_list(images)) {
         Library::ScanPage scan_page;
         scan_page.path = path;
@@ -352,6 +509,27 @@ int makepdf_command(Library& lib, int argc, char** argv) {
         scan_page.ops.enhance = enhance;
         scan_page.ops.clear_shadow = shadow;
         scan_page.ops.strength = strength;
+        scan_page.ops.output_mode = mode;
+        AutoPageResult quad;
+        if (auto_page) {
+            if (auto st = detect_page_quad(path, &quad); !st) {
+                std::fprintf(stderr, "%s: %s\n", path.c_str(), st.message.c_str());
+                return 1;
+            }
+            if (quad.found && !quad.needs_review) {
+                std::copy(quad.quad.corners, quad.quad.corners + 8, scan_page.ops.quad);
+                scan_page.ops.deskew_degrees = quad.deskew_degrees;
+            } else {
+                std::fprintf(stderr, "%s: page needs review (confidence %.2f)\n", path.c_str(),
+                             quad.quad.confidence);
+            }
+        }
+        if (const CornerEntry* entry = corner_for(path)) {
+            if (entry->has_corners) std::copy(entry->corners, entry->corners + 8, scan_page.ops.quad);
+            scan_page.ops.deskew_degrees = entry->deskew;
+        }
+        if (apply_to_library) apply_recipe_to_library(lib, path, scan_page.ops);
+        report_page(path, auto_page ? &quad : nullptr, scan_page.ops);
         if (!split) {
             request.pages.push_back(std::move(scan_page));
             continue;
@@ -387,6 +565,7 @@ int makepdf_command(Library& lib, int argc, char** argv) {
     for (const auto& tag : split_list(tags)) request.tags.push_back(tag);
     request.pdfs_per_page = per_page;
 
+    const int report_pages = static_cast<int>(request.pages.size());
     uint64_t gen = lib.scan_to_pdf(std::move(request));
     if (!gen) {
         std::fprintf(stderr, "scan request rejected\n");
@@ -434,6 +613,18 @@ int makepdf_command(Library& lib, int argc, char** argv) {
             for (int64_t id : created) std::printf(" %lld", static_cast<long long>(id));
             std::printf("\n");
         }
+    }
+    if (!report_path.empty()) {
+        std::ofstream out(report_path);
+        if (!out) {
+            std::fprintf(stderr, "cannot write %s\n", report_path.c_str());
+            return 1;
+        }
+        out << "{\"version\":1,\"pages\":" << report_pages << ",\"created\":[";
+        for (size_t i = 0; i < created.size(); i++) out << (i ? "," : "") << created[i];
+        out << "],\"items\":[\n";
+        for (size_t i = 0; i < report_lines.size(); i++) out << report_lines[i] << (i + 1 < report_lines.size() ? ",\n" : "\n");
+        out << "]}\n";
     }
     if (terminal_code == 0) {
         if (!terminal_message.empty()) std::printf("%s\n", terminal_message.c_str());

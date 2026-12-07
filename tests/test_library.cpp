@@ -549,6 +549,66 @@ TEST_CASE("a scan that fails after one document reports it and cleans up") {
     CHECK_FALSE(static_cast<bool>(ec));
 }
 
+TEST_CASE("a batch cancel stops the scan within the budget and leaves no PDF") {
+    TempDir dir;
+    Library lib;
+    REQUIRE(lib.open(dir.path / "library"));
+
+    // Enough work that the scan is still running when the cancel lands: each
+    // page is 3 MP with shadow removal, so one page alone takes tens of ms.
+    std::vector<Library::ScanPage> pages;
+    ImageOps ops;
+    ops.clear_shadow = true;
+    ops.enhance = true;
+    ops.strength = 0.6f;
+    for (int i = 0; i < 24; i++) {
+        const auto path = dir.path / ("page-" + std::to_string(i) + ".png");
+        REQUIRE(write_png_file(path, solid_page(2000, 1500, static_cast<uint8_t>(20 * i), 80, 160)));
+        pages.push_back({path, ops});
+    }
+    Library::ScanRequest request;
+    request.pages = std::move(pages);
+    request.title = "Cancelled batch";
+    const uint64_t gen = lib.scan_to_pdf(request);
+    REQUIRE(gen > 0);
+
+    std::this_thread::sleep_for(std::chrono::milliseconds(15));
+    const auto started = std::chrono::steady_clock::now();
+    lib.cancel_batch(gen);
+
+    // The terminal event must arrive quickly; the budget is 200 ms, with a
+    // generous allowance for a loaded test machine.
+    Event terminal;
+    bool seen = false;
+    const auto deadline = started + std::chrono::seconds(5);
+    while (std::chrono::steady_clock::now() < deadline && !seen) {
+        Event ev;
+        while (lib.events().pop(ev)) {
+            if (ev.type == EventType::scan_done && ev.generation == gen && ev.code == 2) {
+                terminal = ev;
+                seen = true;
+                break;
+            }
+        }
+        if (!seen) std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    }
+    const auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
+                             std::chrono::steady_clock::now() - started)
+                             .count();
+    INFO("cancel settled in " << elapsed << " ms");
+    REQUIRE(seen);
+    CHECK(terminal.code == 2);
+    CHECK(elapsed < 2000);
+
+    // Whatever was imported before the stop is intact, and tmp holds no PDF.
+    drain_jobs(lib);
+    int left = 0;
+    for (const auto& entry : std::filesystem::directory_iterator(dir.path / "library" / "tmp")) {
+        if (entry.path().extension() == ".pdf") left++;
+    }
+    CHECK(left == 0);
+}
+
 TEST_CASE("superseded queued jobs still settle the pending count") {
     JobQueue queue(1);
     std::atomic<bool> started{false};

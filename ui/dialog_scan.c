@@ -42,6 +42,14 @@ static uint64_t scan_ops_hash(const jn_image_ops *ops, bool crop) {
     hash = scan_hash_u32(hash, ops->enhance != 0);
     hash = scan_hash_u32(hash, ops->clear_shadow != 0);
     hash = scan_hash_u32(hash, scan_float_bits(ops->strength));
+    hash = scan_hash_u32(hash, scan_float_bits(ops->enhance_strength));
+    hash = scan_hash_u32(hash, scan_float_bits(ops->brightness));
+    hash = scan_hash_u32(hash, scan_float_bits(ops->deskew_degrees));
+    hash = scan_hash_u32(hash, (uint32_t)ops->output_mode);
+    const float quad[8] = {ops->quad_x0, ops->quad_y0, ops->quad_x1, ops->quad_y1,
+                           ops->quad_x2, ops->quad_y2, ops->quad_x3, ops->quad_y3};
+    for (int i = 0; i < 8; i++) hash = scan_hash_u32(hash, scan_float_bits(quad[i]));
+
     hash = scan_hash_u32(hash, scan_float_bits(ops->region_x0));
     hash = scan_hash_u32(hash, scan_float_bits(ops->region_y0));
     hash = scan_hash_u32(hash, scan_float_bits(ops->region_x1));
@@ -78,6 +86,7 @@ void dialog_open_scan(app *a) {
     a->scan_apply_all = true;
     a->scan_pdf_per_page = false;
     a->scan_sensitivity = 0.5f;
+    a->scan_auto_page = true;
     a->scan_running = false;
     a->scan_gen = 0;
     a->scan_progress_cur = a->scan_progress_total = 0;
@@ -89,6 +98,8 @@ void dialog_open_scan(app *a) {
         a->scan_names[i][0] = '\0';
         a->scan_ops[i] = (jn_image_ops){.strength = 0.6f};
         a->scan_order[i] = i;
+        a->scan_confidence[i] = 0.0f;
+        a->scan_review[i] = 0;
     }
     scan_release_texture(a);
     a->dlg_scan = true;
@@ -343,6 +354,11 @@ static void scan_apply_to_all(app *a) {
         a->scan_ops[i].enhance = source.enhance;
         a->scan_ops[i].clear_shadow = source.clear_shadow;
         a->scan_ops[i].strength = source.strength;
+        a->scan_ops[i].enhance_strength = source.enhance_strength;
+        a->scan_ops[i].output_mode = source.output_mode;
+        // Corners are page geometry, so they stay page-local; the deskew and the
+        // mode are processing and follow the source page.
+        a->scan_ops[i].deskew_degrees = source.deskew_degrees;
     }
 }
 
@@ -405,7 +421,8 @@ static void page_list(cui_ctx *ui, app *a) {
             snprintf(page_text, sizeof page_text, T("Page %s"),
                      i18n_number(pos + 1, page_num, sizeof page_num));
             snprintf(label, sizeof label, "%s###scan-page-%d", page_text, index);
-            if (cui_nav_item(ui, label, .selected = index == a->scan_active)) {
+            if (cui_nav_item(ui, label, .selected = index == a->scan_active,
+                             .badge = a->scan_review[index] ? T("Check") : NULL)) {
                 if (a->scan_active != index) {
                     a->scan_active = index;
                     scan_release_texture(a);
@@ -453,6 +470,43 @@ static void scan_ensure_preview(cui_ctx *ui, app *a, bool crop) {
     s_scan_tex_cache.failed = a->scan_tex == 0;
 }
 
+// Detects the paper outline on one page and writes the resolved corners and
+// deskew into its ops, so the render never re-detects (the recipe rule). A
+// doubtful page keeps the full frame and is flagged for review instead of
+// being guessed.
+static void scan_auto_page(app *a, int page) {
+    if (page < 0 || page >= a->scan_count) return;
+    jn_page_quad quad;
+    jn_status st = jn_auto_page(a->lib, a->scan_paths[page], &quad);
+    jn_image_ops *ops = &a->scan_ops[page];
+    if (st.code != JN_OK) {
+        a->scan_confidence[page] = 0.0f;
+        a->scan_review[page] = 1;
+        app_status(a, st.msg);
+        return;
+    }
+    a->scan_confidence[page] = quad.confidence;
+    if (quad.found && !quad.needs_review) {
+        ops->quad_x0 = quad.corners[0]; ops->quad_y0 = quad.corners[1];
+        ops->quad_x1 = quad.corners[2]; ops->quad_y1 = quad.corners[3];
+        ops->quad_x2 = quad.corners[4]; ops->quad_y2 = quad.corners[5];
+        ops->quad_x3 = quad.corners[6]; ops->quad_y3 = quad.corners[7];
+        ops->deskew_degrees = quad.deskew_degrees;
+        a->scan_review[page] = 0;
+    } else {
+        ops->quad_x0 = ops->quad_y0 = ops->quad_x1 = ops->quad_y1 = 0;
+        ops->quad_x2 = ops->quad_y2 = ops->quad_x3 = ops->quad_y3 = 0;
+        ops->deskew_degrees = 0;
+        a->scan_review[page] = 1;
+    }
+    scan_release_texture(a);
+}
+
+static void scan_auto_page_all(app *a) {
+    for (int i = 0; i < a->scan_count; i++) scan_auto_page(a, i);
+    scan_release_texture(a);
+}
+
 static void process_step(cui_ctx *ui, app *a) {
     if (a->scan_count == 0) return;
     if (a->scan_active >= a->scan_count) a->scan_active = 0;
@@ -497,6 +551,32 @@ static void process_step(cui_ctx *ui, app *a) {
                 if (cui_button(ui, label180, .size = CUI_SIZE_SM)) scan_rotate(a, 180);
             }
             jn_image_ops *ops = &a->scan_ops[a->scan_active];
+            {
+                bool auto_page = a->scan_auto_page;
+                if (cui_switch(ui, T("Auto page"), &auto_page)) {
+                    a->scan_auto_page = auto_page;
+                    if (auto_page) scan_auto_page(a, a->scan_active);
+                    else {
+                        // Off means the page is used as shot; clear the resolved
+                        // geometry so nothing from the earlier run lingers.
+                        ops->quad_x0 = ops->quad_y0 = ops->quad_x1 = ops->quad_y1 = 0;
+                        ops->quad_x2 = ops->quad_y2 = ops->quad_x3 = ops->quad_y3 = 0;
+                        ops->deskew_degrees = 0;
+                        a->scan_review[a->scan_active] = 0;
+                        scan_release_texture(a);
+                    }
+                }
+                if (a->scan_review[a->scan_active])
+                    cui_alert(ui, T("This page needs a check: the outline was unclear."),
+                              .tone = CUI_TONE_WARNING, .dismissible = false);
+                else if (a->scan_auto_page)
+                    cui_muted(ui, "The page was straightened automatically.");
+                if (cui_button(ui, "Detect on all pages###scan-auto-all", .icon = CUI_ICON_SPARKLES,
+                               .size = CUI_SIZE_SM)) {
+                    a->scan_auto_page = true;
+                    scan_auto_page_all(a);
+                }
+            }
             bool autocrop = ops->autocrop != 0;
             if (cui_switch(ui, T("Auto-crop the border"), &autocrop)) {
                 ops->autocrop = autocrop;
@@ -516,6 +596,14 @@ static void process_step(cui_ctx *ui, app *a) {
             // The cached preview keys on this value, so it rebuilds next frame.
             if (cui_slider(ui, T("Strength"), &strength, 0.0f, 1.0f, .step = 0.05f, .show_value = true))
                 ops->strength = strength;
+            {
+                static const char *const modes[] = {"Colour", "Enhanced", "Grey", "Black & white", "Ink saver"};
+                int mode = ops->output_mode;
+                if (cui_select(ui, "scan-mode", modes, 5, &mode, .label = T("Output"))) {
+                    ops->output_mode = mode;
+                    scan_release_texture(a);
+                }
+            }
             cui_separator(ui);
             bool crop_mode = a->scan_crop_mode;
             if (cui_button(ui, crop_mode ? "Done cropping###scan-crop-toggle" : "Crop…###scan-crop-toggle",

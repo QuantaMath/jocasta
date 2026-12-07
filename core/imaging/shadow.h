@@ -4,6 +4,7 @@
 #pragma once
 
 #include <cstdint>
+#include <stop_token>
 #include <vector>
 
 #include "render/engine.h"
@@ -28,7 +29,7 @@ struct ShadowOptions {
 
 // Applies shadow removal in place. `strength == 0` returns without touching a
 // pixel. Monotonic in strength: a larger strength never darkens a lit page.
-void remove_shadow(Bitmap& bitmap, const ShadowOptions& options);
+void remove_shadow(Bitmap& bitmap, const ShadowOptions& options, std::stop_token stop = {});
 
 // Gain map for the current bitmap, estimated at working resolution (a fixed
 // 1024 px long side by default) so preview and final agree (F7). Values are
@@ -42,11 +43,13 @@ struct ShadowGainMap {
     bool empty() const { return pixels.empty(); }
 };
 
-ShadowGainMap shadow_gain_map(const Bitmap& bitmap, const ShadowOptions& options);
+ShadowGainMap shadow_gain_map(const Bitmap& bitmap, const ShadowOptions& options,
+                              std::stop_token stop = {});
 
 // Applies a map to `bitmap` in place. `strength` 0 is an exact identity;
 // `whiten` pulls the paper toward white without clipping ink.
-void apply_shadow_gain(Bitmap& bitmap, const ShadowGainMap& map, float strength, float whiten);
+void apply_shadow_gain(Bitmap& bitmap, const ShadowGainMap& map, float strength, float whiten,
+                       std::stop_token stop = {});
 
 // Converts to the requested output mode in place. `color` and `enhanced` keep
 // three channels; the rest collapse to grayscale values in RGB so the caller's

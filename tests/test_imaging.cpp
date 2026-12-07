@@ -241,6 +241,46 @@ TEST_CASE("write_image_pdf emits one page per image") {
     CHECK(write_image_pdf({}, fit, tmp.path / "empty.pdf").code == Error::invalid_argument);
 }
 
+TEST_CASE("the streaming PDF writer keeps page order and abandons cleanly") {
+    TempDir tmp;
+    PdfBuildOptions native;
+    native.sizing = PageSizing::image_size;
+    const auto path = tmp.path / "stream.pdf";
+
+    PdfImageWriter writer;
+    REQUIRE(writer.open(native, path));
+    // Red, green, blue: each page is a distinct flat colour so order is visible.
+    REQUIRE(writer.add_page(solid(120, 80, 220, 20, 20)));
+    REQUIRE(writer.add_page(solid(120, 80, 20, 200, 20)));
+    REQUIRE(writer.add_page(solid(120, 80, 20, 20, 220)));
+    CHECK(writer.page_count() == 3);
+    REQUIRE(writer.finish());
+    CHECK_FALSE(writer.finish());   // already closed
+
+    PdfEngine engine;
+    REQUIRE(engine.open(path));
+    CHECK(engine.pageCount() == 3);
+    Bitmap page;
+    REQUIRE(engine.render(1, 0.5f, page));
+    CHECK(pixel_at(page, page.width / 2, page.height / 2, 1) > 150);
+    CHECK(pixel_at(page, page.width / 2, page.height / 2, 0) < 100);
+
+    // Abandon removes the partial file, so a cancelled batch leaves nothing.
+    const auto partial = tmp.path / "partial.pdf";
+    {
+        PdfImageWriter dropped;
+        REQUIRE(dropped.open(native, partial));
+        REQUIRE(dropped.add_page(solid(60, 40, 0, 0, 0)));
+        CHECK(std::filesystem::exists(partial));
+    }
+    CHECK_FALSE(std::filesystem::exists(partial));
+
+    // A finished writer is reusable: finish() closes it, so a second open works.
+    CHECK(writer.open(native, path));
+    CHECK(writer.finish());
+    CHECK(PdfImageWriter().add_page(solid(10, 10, 0, 0, 0)).code == Error::conflict);
+}
+
 TEST_CASE("detect_regions splits a scan holding several documents") {
     // White desk, two black sheets; the left one is wide, the right one tall.
     Bitmap scene = solid(400, 300, 245, 245, 245);

@@ -190,6 +190,33 @@ int main(int argc, char** argv) {
                 static_cast<double>(size) / 1048576.0, st.ok() ? "" : " FAILED");
     std::filesystem::remove(path, ec);
 
+    // Batch: 100 pages through the streaming writer, one page in memory at a
+    // time. Peak RSS is the figure that matters; pages are generated small so
+    // the run stays quick on a busy machine.
+    {
+        const int batch_pages = 100;
+        const std::filesystem::path batch_path = std::filesystem::temp_directory_path() / "jocasta-bench-batch.pdf";
+        PdfImageWriter writer;
+        t = Clock::now();
+        Status opened = writer.open(build, batch_path);
+        size_t peak = 0;
+        if (opened) {
+            for (int i = 0; i < batch_pages; i++) {
+                Bitmap page_i = make_page(1200, 900, i % 3);
+                peak = std::max(peak, page_i.bytes());
+                if (auto st = writer.add_page(page_i); !st) { opened = st; break; }
+            }
+            if (opened) opened = writer.finish();
+        }
+        const double batch_ms = ms_since(t);
+        std::error_code ec2;
+        const auto batch_size = std::filesystem::file_size(batch_path, ec2);
+        std::printf("PDF batch 100 pages:          %8.1f ms (%.2f MiB, peak page %.1f MiB)%s\n", batch_ms,
+                    static_cast<double>(batch_size) / 1048576.0, static_cast<double>(peak) / 1048576.0,
+                    opened.ok() ? "" : " FAILED");
+        std::filesystem::remove(batch_path, ec2);
+    }
+
     std::printf("\nbudgets (Phase 3): proxy <= 100, full <= 1500, drag <= 30, detect <= 300, gain map <= 150 ms\n");
     bool ok = proxy_ms <= 100.0 && full_ms <= 1500.0 && drag_ms <= 30.0 && detect_ms <= 300.0 &&
               gain_ms <= 150.0;

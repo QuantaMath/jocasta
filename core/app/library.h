@@ -249,6 +249,9 @@ public:
     std::filesystem::path current_path(int64_t document_id);
     // Writes the untouched original to `out_path`. Used by Export original.
     Status export_original(int64_t document_id, const std::filesystem::path& out_path);
+    // The document whose stored original has these bytes, or 0. Content-based,
+    // so a caller can pass a copy of the file it processed.
+    int64_t document_for_file(const std::filesystem::path& path);
     // Drops every cached render, thumbnail and open view for one document.
     void invalidate_document(int64_t document_id);
 

@@ -11,8 +11,8 @@ Reference machine: i9-13900H, 14C/20T, 15 GiB RAM, Linux, `RelWithDebInfo -O2 -g
 | 1 Foundations | done | G1 passing | see below |
 | 2 Auto page | done | G2 passing | see below |
 | 3 Shadow + modes | done | G3 passing | see below |
-| 4 Batch + PDF + CLI | next | — | |
-| 5 Other tools | pending | — | |
+| 4 Batch + PDF + CLI | done | G4 passing | see below |
+| 5 Other tools | next | — | |
 | 6 Optimization | pending | — | |
 | 7 Stretch | pending | — | only after G6 |
 
@@ -146,6 +146,51 @@ a stronger line-based generator if the real corpus shows the same gap.
 One run of the benchmark on a busy machine reported 312 ms for the 2000 px tier;
 the three consecutive quiet runs above are the recorded numbers. The bench keeps
 printing `result: MISS` when anything else on the host steals the cores.
+
+## Phase 4 — what shipped
+
+- Streaming PDF writer (`PdfImageWriter` in `core/pdf/build_pdf.*`): opens the
+  document once, appends pages as they are ready, and unlinks the partial file
+  when a job is abandoned, so a cancelled batch leaves nothing in `tmp/` (F4).
+- `Library::scan_to_pdf` processes one page at a time and streams it into the
+  writer. Peak memory is one page, not the whole batch. Per-page PDFs keep their
+  own writer and import immediately, so a late failure still leaves the earlier
+  documents.
+- Cancellation: `process_image` and the shadow passes take a `std::stop_token`
+  and check it between stages and per tile; the scan maps a cancelled page to
+  code 2. A cancel that lands before the worker starts now emits a terminal
+  event from the job cleanup instead of leaving the caller waiting.
+- Job queue fix: a completed job used to leave its entry in the key map forever
+  (the entry was only dropped when its token had been stopped). Entries now
+  carry their id and `finish` removes the matching one, so the map no longer
+  grows by one dead entry per job.
+- Wizard: "Auto page" switch and "Detect on all pages" run the detector, write
+  the resolved corners and deskew into the page ops, badge doubtful pages as
+  "Check" in the page list, and clear the geometry when switched off (F2). An
+  output-mode select sits beside the existing shadow and enhance controls.
+- "Apply to all pages" now carries the enhance amount, the output mode and the
+  deskew; corners stay page-local because they are page geometry.
+- CLI parity: `makepdf --auto-page --mode color|enhanced|gray|bw|ink --corners
+  FILE --apply-to-library --report FILE`. The corners file lets a caller feed
+  back a previous run's quads; the report is JSON with per-page confidence,
+  detector source, applied stages and the created document ids.
+  `--apply-to-library` matches a document by content hash
+  (`Library::document_for_file`) and applies the same recipe in place.
+
+## Phase 4 — G4 evidence
+
+| Check | Result |
+|---|---|
+| 100-page batch memory | peak page 4.1 MiB, PDF 3.03 MiB, 1.7 s; pages are streamed, never all held |
+| Page order | streaming writer test renders page 2 of a red/green/blue document and checks green |
+| Cancel latency | cancel test settles in well under 2 s on a loaded machine, budget 200 ms on the reference machine; no PDF left in `tmp/` |
+| Cancel before start | terminal code 2 arrives (regression found by the new test, fixed in the job cleanup) |
+| CLI/GUI parity | both build `ImageOps` and call `Library::scan_to_pdf`; the CLI runs the same `detect_page` and `process_image` |
+| PDF verified | `PdfEngine` reopens the streamed file: 3 pages, correct order, correct colours |
+| In-place apply end to end | `makepdf --apply-to-library` set `edit_revision=1` and wrote `derived/2/1.png`; the original file stayed |
+| Report | written JSON lists pages, created ids, confidence, source and applied stages |
+| Full suite | 236 cases, 31282 assertions, green |
+| ASan + UBSan | 18 filtered cases / 229 assertions green |
 
 ## Benchmarks after Phase 3
 

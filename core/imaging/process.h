@@ -3,6 +3,8 @@
 // math, no MuPDF.
 #pragma once
 
+#include <stop_token>
+
 #include "imaging/shadow.h"
 #include "render/engine.h"
 
@@ -50,8 +52,9 @@ struct ImageOps {
 
 // Applies the enabled steps in a fixed order: rotate, quad, region, autocrop,
 // clear_shadow, enhance, brightness, crop, output mode. Returns an error only
-// when the result would be empty.
-Status process_image(Bitmap& bitmap, const ImageOps& ops);
+// when the result would be empty. The optional stop token is checked between
+// stages and inside the wide passes, so a batch cancels within one stage.
+Status process_image(Bitmap& bitmap, const ImageOps& ops, std::stop_token stop = {});
 
 // Warps the quadrilateral (four normalized corners, clockwise from the top
 // left) onto a straight rectangle of the same average side lengths. Rejects

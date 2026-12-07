@@ -52,7 +52,10 @@ uint64_t Library::apply_edit(int64_t document_id, EditRecipe recipe) {
 
             // Always render from the ORIGINAL: no generation loss on re-edit.
             const ImageOps ops = image_ops_from_recipe(recipe);
-            if (auto st = process_image(*bitmap, ops); !st) { fail(1, st.message); return; }
+            if (auto st = process_image(*bitmap, ops, stop); !st) {
+                fail(st.code == Error::cancelled ? 2 : 1, st.message);
+                return;
+            }
             if (stop.stop_requested()) { fail(2, "Edit cancelled"); return; }
             if (auto reserved = MemoryReservation(bitmap->bytes(), stop); !reserved.granted()) {
                 fail(2, "Edit cancelled");
@@ -189,6 +192,21 @@ Status Library::export_original(int64_t document_id, const fs::path& out_path) {
     return {};
 }
 
+int64_t Library::document_for_file(const fs::path& path) {
+    if (!repo_) return 0;
+    std::ifstream in(path, std::ios::binary);
+    if (!in) return 0;
+    Sha256 hash;
+    std::vector<char> buffer(1 << 16);
+    while (in) {
+        in.read(buffer.data(), static_cast<std::streamsize>(buffer.size()));
+        const std::streamsize got = in.gcount();
+        if (got > 0) hash.update(buffer.data(), static_cast<size_t>(got));
+    }
+    auto found = repo_->find_by_sha(Sha256::hex(hash.finish()));
+    return found ? *found : 0;
+}
+
 uint64_t Library::request_preview(std::string source_key, const fs::path& path, const ImageOps& ops, int max_side) {
     uint64_t gen = next_generation_.fetch_add(1);
     if (!open_ || !jobs_) return 0;
@@ -217,7 +235,7 @@ uint64_t Library::request_preview(std::string source_key, const fs::path& path, 
             *bitmap = resize_rgba(*bitmap, static_cast<int>(bitmap->width * scale),
                                   static_cast<int>(bitmap->height * scale));
         }
-        if (auto st = process_image(*bitmap, ops); !st) {
+        if (auto st = process_image(*bitmap, ops, stop); !st) {
             std::lock_guard lock(state_mu_);
             if (preview_generation_ == gen) preview_error_ = st.message;
             return;

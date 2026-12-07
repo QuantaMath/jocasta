@@ -28,11 +28,12 @@ uint64_t JobQueue::post(std::string key, std::function<void(std::stop_token)> fn
     auto entry = std::make_shared<Entry>();
     // A new job with the same key supersedes the old one (scrolling, zoom).
     cancel(key);
+    const uint64_t id = next_id_.fetch_add(1);
+    entry->id = id;
     {
         std::lock_guard lock(mu_);
         entries_[key] = entry;
     }
-    uint64_t id = next_id_.fetch_add(1);
     pending_.fetch_add(1);
     std::function<void()> dropped_cleanup = cleanup;
     bool queued = pool_.submit(
@@ -89,13 +90,11 @@ void JobQueue::cancel_all() {
 }
 
 void JobQueue::finish(const std::string& key, uint64_t id) {
-    (void)id;
-    {
-        std::lock_guard lock(mu_);
-        // Drop a cancelled entry; a newer job under the same key keeps its own.
-        auto it = entries_.find(key);
-        if (it != entries_.end() && it->second->stop.stop_requested()) entries_.erase(it);
-    }
+    std::lock_guard lock(mu_);
+    // Drop this job's entry unless a newer job already took the key, so the map
+    // cannot grow by one dead entry per completed job.
+    auto it = entries_.find(key);
+    if (it != entries_.end() && it->second->id == id) entries_.erase(it);
 }
 
 }  // namespace jocasta

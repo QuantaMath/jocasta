@@ -1242,8 +1242,13 @@ uint64_t Library::scan_to_pdf(ScanRequest request) {
     uint64_t gen = next_generation_.fetch_add(1);
     if (!open_ || !jobs_ || !repo_ || !store_ || request.pages.empty()) return 0;
     const LibraryConfig cfg = config_snapshot();
+    // A cancel can land before the worker picks the job up, in which case the
+    // body never runs. The cleanup then emits the terminal event itself, so a
+    // caller always sees a cancellation instead of waiting forever.
+    auto started = std::make_shared<std::atomic<bool>>(false);
     jobs_->post("scan:" + std::to_string(gen),
-                [this, request = std::move(request), gen, cfg](std::stop_token stop) {
+                [this, request = std::move(request), gen, cfg, started](std::stop_token stop) {
+        started->store(true);
         const int page_count = static_cast<int>(request.pages.size());
         const int batches = request.pdfs_per_page ? page_count : 1;
         const int progress_total = page_count + batches;
@@ -1300,20 +1305,6 @@ uint64_t Library::scan_to_pdf(ScanRequest request) {
         };
 
         try {
-            std::vector<Bitmap> pages;
-            pages.reserve(request.pages.size());
-            for (int i = 0; i < page_count; i++) {
-                if (stop.stop_requested()) { fail(2, cancelled_message()); return; }
-                const auto& page = request.pages[static_cast<size_t>(i)];
-                events_.push(make_event(EventType::scan_progress, 0, gen, i + 1, progress_total, 0,
-                                        "Processing " + page.path.filename().string()));
-                auto bitmap = load_image_rgba(page.path, cfg.limits.max_image_megapixels);
-                if (!bitmap) { fail(1, "Scan failed: " + bitmap.status().message); return; }
-                if (auto st = process_image(*bitmap, page.ops); !st) { fail(1, "Scan failed: " + st.message); return; }
-                pages.push_back(std::move(*bitmap));
-            }
-            if (stop.stop_requested()) { fail(2, cancelled_message()); return; }
-
             std::error_code ec;
             const fs::path tmp_dir = store_->files_root() / "tmp";
             fs::create_directories(tmp_dir, ec);
@@ -1322,63 +1313,60 @@ uint64_t Library::scan_to_pdf(ScanRequest request) {
                 return;
             }
 
-            IngestOptions options;
-            options.max_bytes = static_cast<uint64_t>(cfg.max_file_mb) * 1024 * 1024;
-            options.limits = cfg.limits;
-            IngestService ingest(*repo_, *store_);
+            // Stream the pages: each one is decoded, cleaned and appended to the
+            // PDF as soon as its turn comes, so a 100-page batch holds one page
+            // at a time instead of all of them (F4). Pages are written in order.
+            // Each page's filters already fan out across the pool, so running
+            // pages sequentially keeps the cores busy without oversubscribing.
+            auto process_page = [&](int index) -> Result<Bitmap> {
+                const auto& page = request.pages[static_cast<size_t>(index)];
+                auto bitmap = load_image_rgba(page.path, cfg.limits.max_image_megapixels);
+                if (!bitmap) return bitmap.status();
+                if (auto st = process_image(*bitmap, page.ops, stop); !st) return st;
+                return std::move(*bitmap);
+            };
 
-            // One page per document: each page becomes its own PDF and entry.
-            for (int b = 0; b < batches; b++) {
-                if (stop.stop_requested()) { fail(2, cancelled_message()); return; }
+            auto open_writer = [&](PdfImageWriter& writer, int batch) {
+                const fs::path temp = tmp_dir / ("scan-" + std::to_string(process_id()) + "-" +
+                                                 std::to_string(gen) + "-" + std::to_string(batch) + "-" +
+                                                 temp_token() + ".pdf");
+                return std::make_pair(writer.open(request.build, temp), temp);
+            };
 
-                // Build into tmp/ so a failure never leaves a half-written PDF in files/.
-                const fs::path temp = tmp_dir / ("scan-" + std::to_string(process_id()) + "-" + std::to_string(gen) +
-                                                 "-" + std::to_string(b) + "-" + temp_token() + ".pdf");
-                ScopedTempFile remove_temp(temp);
+            PdfImageWriter combined;
+            fs::path combined_path;
+            if (!request.pdfs_per_page) {
+                auto opened = open_writer(combined, 0);
+                if (!opened.first) { fail(1, "Scan failed: " + opened.first.message); return; }
+                combined_path = opened.second;
+            }
+            ScopedTempFile remove_combined(combined_path);
 
-                events_.push(make_event(
-                    EventType::scan_progress, 0, gen, page_count + b + 1, progress_total, 0,
-                    batches > 1 ? "Writing PDF " + std::to_string(b + 1) + " of " + std::to_string(batches)
-                                : "Writing the PDF"));
-
-                Status written;
-                if (request.pdfs_per_page) {
-                    std::vector<Bitmap> slice;
-                    slice.push_back(std::move(pages[static_cast<size_t>(b)]));
-                    written = write_image_pdf(slice, request.build, temp);
-                } else {
-                    written = write_image_pdf(pages, request.build, temp);
-                }
-                if (!written) { fail(1, "Scan failed: " + written.message); return; }
-
+            auto import_pdf = [&](PdfImageWriter& writer, const fs::path& temp, int batch) -> bool {
+                Status written = writer.finish();
+                if (!written) { fail(1, "Scan failed: " + written.message); return false; }
                 if (stop.stop_requested()) {
-                    remove_temp.dismiss();
                     fail(2, cancelled_message());
-                    return;
+                    return false;
                 }
-
-                // Import through the normal path so hashing, dedup, thumbnails
-                // and text extraction all apply.
+                IngestOptions options;
+                options.max_bytes = static_cast<uint64_t>(cfg.max_file_mb) * 1024 * 1024;
+                options.limits = cfg.limits;
+                IngestService ingest(*repo_, *store_);
                 ImportOutcome outcome = ingest.import_one(temp, options, stop);
-                remove_temp.dismiss();
-                if (outcome.kind == ImportOutcome::Kind::cancelled) { fail(2, cancelled_message()); return; }
+                if (outcome.kind == ImportOutcome::Kind::cancelled) { fail(2, cancelled_message()); return false; }
                 if (outcome.kind == ImportOutcome::Kind::duplicate) {
-                    // Two pieces of one scan can be pixel-identical; the rest
-                    // of the pages still deserve a document.
                     skipped++;
-                    continue;
+                    return true;
                 }
                 if (outcome.kind != ImportOutcome::Kind::imported) {
                     fail(1, "Scan failed: " +
                                 (outcome.error.empty() ? std::string("import failed") : outcome.error));
-                    return;
+                    return false;
                 }
-
                 std::string title = request.title;
                 if (request.pdfs_per_page) {
                     if (title.empty()) title = "Page";
-                    // Number the documents that were actually created so a
-                    // skipped duplicate does not leave a gap in the titles.
                     title += " " + std::to_string(created.size() + 1);
                 }
                 if (!title.empty()) {
@@ -1397,6 +1385,44 @@ uint64_t Library::scan_to_pdf(ScanRequest request) {
                 }
                 queue_followups(outcome.document_id, outcome.mime);
                 created.push_back(outcome.document_id);
+                (void)batch;
+                return true;
+            };
+
+            PdfImageWriter single;
+            fs::path single_path;
+            int single_batch = 0;
+            for (int i = 0; i < page_count; i++) {
+                if (stop.stop_requested()) { fail(2, cancelled_message()); return; }
+                events_.push(make_event(EventType::scan_progress, 0, gen, i + 1, progress_total, 0,
+                                        "Processing " + request.pages[static_cast<size_t>(i)].path.filename().string()));
+                auto result = process_page(i);
+                if (!result) {
+                    const bool cancelled = result.status().code == Error::cancelled || stop.stop_requested();
+                    fail(cancelled ? 2 : 1,
+                         cancelled ? cancelled_message() : "Scan failed: " + result.status().message);
+                    return;
+                }
+
+                if (request.pdfs_per_page) {
+                    auto opened = open_writer(single, single_batch++);
+                    if (!opened.first) { fail(1, "Scan failed: " + opened.first.message); return; }
+                    single_path = opened.second;
+                    ScopedTempFile remove_single(single_path);
+                    if (auto st = single.add_page(*result); !st) { fail(1, "Scan failed: " + st.message); return; }
+                    events_.push(make_event(EventType::scan_progress, 0, gen, page_count + i + 1,
+                                            progress_total, 0, "Writing PDF " + std::to_string(i + 1)));
+                    if (!import_pdf(single, single_path, i)) return;
+                    remove_single.dismiss();
+                } else {
+                    if (auto st = combined.add_page(*result); !st) { fail(1, "Scan failed: " + st.message); return; }
+                }
+            }
+            if (!request.pdfs_per_page) {
+                events_.push(make_event(EventType::scan_progress, 0, gen, page_count + 1, progress_total, 0,
+                                        "Writing the PDF"));
+                if (!import_pdf(combined, combined_path, 0)) return;
+                remove_combined.dismiss();
             }
 
             if (created.empty()) {
@@ -1416,6 +1442,9 @@ uint64_t Library::scan_to_pdf(ScanRequest request) {
         } catch (...) {
             fail(1, "Scan failed");
         }
+    }, [this, gen, started] {
+        if (started->load()) return;
+        events_.push(make_event(EventType::scan_done, 0, gen, 0, 0, 2, "Scan cancelled"));
     });
     return gen;
 }
@@ -1440,7 +1469,11 @@ uint64_t Library::save_image_edit(int64_t document_id, const ImageOps& ops) {
             if (original.empty()) { fail(1, "The stored image is missing"); return; }
             auto bitmap = load_image_rgba(original, cfg.limits.max_image_megapixels);
             if (!bitmap) { fail(1, "Could not read the image: " + bitmap.status().message); return; }
-            if (auto st = process_image(*bitmap, ops); !st) { fail(1, st.message); return; }
+            if (auto st = process_image(*bitmap, ops, stop); !st) {
+                fail(st.code == Error::cancelled ? 2 : 1,
+                     st.code == Error::cancelled ? "Edit cancelled" : st.message);
+                return;
+            }
             if (stop.stop_requested()) { fail(2, "Edit cancelled"); return; }
 
             std::error_code ec;

@@ -265,6 +265,11 @@ typedef struct app {
     char scan_names[JN_MAX_SCAN][256];   /* shown in the list; the file's basename by default */
     int scan_order[JN_MAX_SCAN];
     jn_image_ops scan_ops[JN_MAX_SCAN];
+    /* Auto page results, kept beside the ops so the wizard can badge a page
+       that needs review and re-apply the corners without re-detecting. */
+    float scan_confidence[JN_MAX_SCAN];
+    unsigned char scan_review[JN_MAX_SCAN];
+    bool scan_auto_page;
     int scan_active;               /* page shown in the processing step */
     int scan_page_size;            /* 0 A4, 1 Letter, 2 image size */
     float scan_margin;

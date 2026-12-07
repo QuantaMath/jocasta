@@ -238,7 +238,7 @@ std::vector<uint8_t> upsample(const std::vector<uint8_t>& small, int sw, int sh,
 
 }  // namespace
 
-ShadowGainMap shadow_gain_map(const Bitmap& bitmap, const ShadowOptions& options) {
+ShadowGainMap shadow_gain_map(const Bitmap& bitmap, const ShadowOptions& options, std::stop_token stop) {
     ShadowGainMap result;
     if (bitmap.empty()) return result;
     const int w = bitmap.width, h = bitmap.height;
@@ -271,8 +271,10 @@ ShadowGainMap shadow_gain_map(const Bitmap& bitmap, const ShadowOptions& options
     // Ink is a few pixels wide on the working copy; a small closing removes it
     // from the background estimate without eroding the page edge.
     const int close_radius = std::clamp(std::min(ww, wh) / 160, 2, 12);
+    if (stop.stop_requested()) return result;
     const std::vector<uint8_t> closed = close_luma(luma, ww, wh, close_radius);
     const int smooth_radius = std::clamp(std::min(ww, wh) / 40, 4, 40);
+    if (stop.stop_requested()) return result;
     const std::vector<uint8_t> blurred = box_mean(closed, ww, wh, smooth_radius);
     // The guided filter only carries a smooth illumination field, so running it
     // on a half-size pair costs a quarter and upsamples back without visible
@@ -311,7 +313,8 @@ ShadowGainMap shadow_gain_map(const Bitmap& bitmap, const ShadowOptions& options
     return result;
 }
 
-void apply_shadow_gain(Bitmap& bitmap, const ShadowGainMap& map, float strength_in, float whiten_in) {
+void apply_shadow_gain(Bitmap& bitmap, const ShadowGainMap& map, float strength_in, float whiten_in,
+                       std::stop_token stop) {
     const float strength = std::clamp(strength_in, 0.0f, 1.0f);
     if (strength <= 0.0f || bitmap.empty() || map.empty()) return;   // exact identity
     const int w = bitmap.width, h = bitmap.height;
@@ -320,6 +323,7 @@ void apply_shadow_gain(Bitmap& bitmap, const ShadowGainMap& map, float strength_
     const bool upscale = map.width != w || map.height != h;
     const float whiten = std::clamp(whiten_in, 0.0f, 1.0f);
     parallel_rows(h, [&](int begin, int end) {
+        if (stop.stop_requested()) return;
         for (int y = begin; y < end; y++) {
             for (int x = 0; x < w; x++) {
                 const size_t i = static_cast<size_t>(y) * w + x;
@@ -357,10 +361,11 @@ void apply_shadow_gain(Bitmap& bitmap, const ShadowGainMap& map, float strength_
     });
 }
 
-void remove_shadow(Bitmap& bitmap, const ShadowOptions& options) {
+void remove_shadow(Bitmap& bitmap, const ShadowOptions& options, std::stop_token stop) {
     if (std::clamp(options.strength, 0.0f, 1.0f) <= 0.0f || bitmap.empty()) return;
-    const ShadowGainMap map = shadow_gain_map(bitmap, options);
-    apply_shadow_gain(bitmap, map, options.strength, options.whiten);
+    const ShadowGainMap map = shadow_gain_map(bitmap, options, stop);
+    if (stop.stop_requested()) return;
+    apply_shadow_gain(bitmap, map, options.strength, options.whiten, stop);
 }
 
 void apply_output_mode(Bitmap& bitmap, OutputMode mode) {

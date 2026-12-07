@@ -34,6 +34,7 @@ public:
 private:
     struct Entry {
         std::stop_source stop;
+        uint64_t id = 0;
     };
     void finish(const std::string& key, uint64_t id);
 
