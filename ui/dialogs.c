@@ -201,8 +201,89 @@ static void bulk_dialog(cui_ctx *ui, app *a) {
     cui_dialog_end(ui);
 }
 
-static void newcat_dialog(cui_ctx *ui, app *a) {
-    if (!a->dlg_newcat) return;
+void dialog_open_category_rename(app *a, jn_id id) {
+    for (int i = 0; i < a->ncats; i++) {
+        if (a->cats[i].id != id) continue;
+        snprintf(a->cat_rename_name, sizeof a->cat_rename_name, "%s", a->cats[i].name);
+        break;
+    }
+    a->cat_rename_id = id;
+    a->dlg_cat_rename = true;
+}
+
+void dialog_open_category_delete(app *a, jn_id id) {
+    if (jn_category_delete_impact(a->lib, id, &a->cat_impact).code != JN_OK) return;
+    a->cat_delete_id = id;
+    a->dlg_cat_delete = true;
+}
+
+static void category_rename_dialog(cui_ctx *ui, app *a) {
+    if (!a->dlg_cat_rename) return;
+    if (!cui_dialog_begin(ui, T("Rename category"), &a->dlg_cat_rename, &(cui_dialog_opts){.width = 420})) return;
+    cui_column(ui, .gap = 10) {
+        cui_input(ui, "cr-name", a->cat_rename_name, sizeof a->cat_rename_name, .label = T("Name"),
+                  .autofocus = true);
+    }
+    cui_dialog_footer_begin(ui);
+    if (cui_button(ui, "Cancel###cat-rename-cancel")) a->dlg_cat_rename = false;
+    if (cui_button(ui, "Save", .variant = CUI_BUTTON_PRIMARY)) {
+        jn_status st = jn_rename_category(a->lib, a->cat_rename_id, a->cat_rename_name);
+        if (st.code == JN_OK) {
+            app_notify(a, T("Category renamed"), CUI_TONE_SUCCESS);
+            a->dlg_cat_rename = false;
+            app_refresh_lists(a);
+            app_trigger_search(a);
+        } else {
+            app_status(a, st.msg);
+        }
+    }
+    cui_dialog_footer_end(ui);
+    cui_dialog_end(ui);
+}
+
+static void category_delete_dialog(cui_ctx *ui, app *a) {
+    if (!a->dlg_cat_delete) return;
+    char title[300];
+    snprintf(title, sizeof title, "%s###cat-delete", T("Delete category"));
+    if (!cui_dialog_begin(ui, title, &a->dlg_cat_delete, &(cui_dialog_opts){.width = 480})) return;
+    const char *destination = a->cat_impact.destination_name[0] ? a->cat_impact.destination_name
+                                                                : T("Uncategorized");
+    cui_column(ui, .gap = 8) {
+        cui_text(ui, a->cat_impact.name, .font = CUI_FONT_MEDIUM);
+        char line[512];
+        snprintf(line, sizeof line, T("%d document(s) move to \"%s\"."),
+                 a->cat_impact.document_count, destination);
+        cui_text(ui, line);
+        if (a->cat_impact.child_count > 0) {
+            char kids[512];
+            snprintf(kids, sizeof kids,
+                     a->cat_impact.child_count == 1 ? T("1 subcategory moves up one level.")
+                                                    : T("%d subcategories move up one level."),
+                     a->cat_impact.child_count);
+            cui_text(ui, kids);
+        }
+        cui_muted(ui, T("No documents are deleted."));
+    }
+    cui_dialog_footer_begin(ui);
+    if (cui_button(ui, "Cancel###cat-delete-cancel")) a->dlg_cat_delete = false;
+    if (cui_button(ui, "Delete", .variant = CUI_BUTTON_DANGER)) {
+        jn_status st = jn_delete_category(a->lib, a->cat_delete_id);
+        if (st.code == JN_OK) {
+            if (a->cat_filter == a->cat_delete_id) a->cat_filter = 0;
+            app_notify(a, T("Category deleted"), CUI_TONE_SUCCESS);
+            a->dlg_cat_delete = false;
+            app_refresh_lists(a);
+            app_trigger_search(a);
+            if (a->preview_id) app_refresh_preview(a, a->preview_id);
+        } else {
+            app_status(a, st.msg);
+        }
+    }
+    cui_dialog_footer_end(ui);
+    cui_dialog_end(ui);
+}
+
+static void newcat_dialog(cui_ctx *ui, app *a) {    if (!a->dlg_newcat) return;
     if (!cui_dialog_begin(ui, T("New category"), &a->dlg_newcat, &(cui_dialog_opts){.width = 420})) return;
     cui_column(ui, .gap = 10) {
         cui_input(ui, "nc-name", a->newcat_name, sizeof a->newcat_name, .label = T("Name"), .autofocus = true);
@@ -626,6 +707,8 @@ void dialogs_draw(cui_ctx *ui, app *a) {
     edit_dialog(ui, a);
     bulk_dialog(ui, a);
     newcat_dialog(ui, a);
+    category_rename_dialog(ui, a);
+    category_delete_dialog(ui, a);
     settings_dialog(ui, a);
     help_dialog(ui, a);
     rules_dialog(ui, a);
