@@ -70,7 +70,11 @@ int usage() {
                  "                              [--corners FILE] [--apply-to-library] [--report FILE]\n"
                  "                              [--margin MM] [--category ID] [--tags a,b] [--title TEXT]\n"
                  "       --apply-to-library applies the same recipe to library images before the PDF.\n"
-                 "       --report writes a JSON summary: per page, the applied stages and the confidence.\n");
+                 "       --report writes a JSON summary: per page, the applied stages and the confidence.\n"
+                 "       jocasta-cli <library> category list\n"
+                 "       jocasta-cli <library> category rename <id> <name>\n"
+                 "       jocasta-cli <library> category delete <id> [--yes]\n"
+                 "       Delete prints what would move and refuses without --yes.\n");
     return 2;
 }
 
@@ -707,6 +711,61 @@ int main(int argc, char** argv) {
     if (command == "printers") return printers_command(lib);
     if (command == "print") return print_command(lib, argc, argv);
     if (command == "makepdf") return makepdf_command(lib, argc, argv);
+    if (command == "category") {
+        if (argc < 4) return usage();
+        std::string action = argv[3];
+        auto cats = lib.categories();
+        if (!cats) {
+            std::fprintf(stderr, "cannot list categories: %s\n", cats.status().message.c_str());
+            return 1;
+        }
+        if (action == "list") {
+            for (const auto& c : *cats)
+                std::printf("%lld\t%s\t%s\t%lld documents\n", (long long)c.id,
+                            c.parent_id ? "child" : "root", c.name.c_str(),
+                            (long long)c.document_count);
+            return 0;
+        }
+        if (action == "rename") {
+            if (argc < 6) return usage();
+            auto st = lib.rename_category(std::atoll(argv[4]), argv[5]);
+            if (!st) {
+                std::fprintf(stderr, "cannot rename: %s\n", st.message.c_str());
+                return 1;
+            }
+            std::printf("renamed %s to %s\n", argv[4], argv[5]);
+            return 0;
+        }
+        if (action == "delete") {
+            if (argc < 5) return usage();
+            int64_t id = std::atoll(argv[4]);
+            auto impact = lib.category_impact(id);
+            if (!impact) {
+                std::fprintf(stderr, "cannot delete: %s\n", impact.status().message.c_str());
+                return 1;
+            }
+            const char* destination = impact->destination_name.empty() ? "Uncategorized"
+                                                                       : impact->destination_name.c_str();
+            std::printf("delete \"%s\": %d document(s) and %d subcategor%s move to \"%s\"\n",
+                        impact->name.c_str(), impact->document_count, impact->child_count,
+                        impact->child_count == 1 ? "y" : "ies", destination);
+            bool confirmed = false;
+            for (int i = 5; i < argc; i++)
+                if (std::strcmp(argv[i], "--yes") == 0) confirmed = true;
+            if (!confirmed) {
+                std::fprintf(stderr, "refusing without --yes\n");
+                return 1;
+            }
+            auto st = lib.delete_category(id);
+            if (!st) {
+                std::fprintf(stderr, "cannot delete: %s\n", st.message.c_str());
+                return 1;
+            }
+            std::printf("deleted %s\n", argv[4]);
+            return 0;
+        }
+        return usage();
+    }
     if (command == "stats") {
         lib.refresh_stats();
         wait_jobs(lib);
