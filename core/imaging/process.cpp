@@ -149,16 +149,18 @@ Status warp_quad(Bitmap& bitmap, const float (&quad)[8]) {
         const double bottom = at(x0, y1) + (at(x1, y1) - at(x0, y1)) * fx;
         return top + (bottom - top) * fy;
     };
-    for (int py = 0; py < nh; py++) {
-        for (int px = 0; px < nw; px++) {
-            const double u = (px + 0.5) / nw, v = (py + 0.5) / nh;
-            const double den = g * u + hh * v + 1.0;
-            const double sx = (a * u + b * v + c) / den, sy = (d * u + e * v + f) / den;
-            uint8_t* p = &out.pixels[(static_cast<size_t>(py) * nw + px) * 4];
-            for (int ch = 0; ch < 4; ch++)
-                p[ch] = static_cast<uint8_t>(clamp_byte(static_cast<int>(sample(sx, sy, ch) + 0.5)));
+    parallel_rows(nh, [&](int begin, int end) {
+        for (int py = begin; py < end; py++) {
+            for (int px = 0; px < nw; px++) {
+                const double u = (px + 0.5) / nw, v = (py + 0.5) / nh;
+                const double den = g * u + hh * v + 1.0;
+                const double sx = (a * u + b * v + c) / den, sy = (d * u + e * v + f) / den;
+                uint8_t* p = &out.pixels[(static_cast<size_t>(py) * nw + px) * 4];
+                for (int ch = 0; ch < 4; ch++)
+                    p[ch] = static_cast<uint8_t>(clamp_byte(static_cast<int>(sample(sx, sy, ch) + 0.5)));
+            }
         }
-    }
+    });
     bitmap = std::move(out);
     return {};
 }

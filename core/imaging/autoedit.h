@@ -22,7 +22,7 @@ struct PageAnalysis {
 
 struct AnalyzeOptions {
     int proxy_side = 900;          // nothing larger is looked at
-    int shadow_side = 1024;        // fixed, so preview and full agree
+    int shadow_side = 640;         // fixed, so preview and full agree
     float min_confidence = 0.45f;  // below this, no crop
     float max_skew_deg = 15.0f;
 };

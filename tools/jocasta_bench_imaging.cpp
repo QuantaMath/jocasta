@@ -12,7 +12,9 @@
 #include <vector>
 
 #include "edit/recipe_store.h"
+#include "imaging/autoedit.h"
 #include "imaging/autopage.h"
+#include "imaging/detect.h"
 #include "imaging/load.h"
 #include "imaging/process.h"
 #include "imaging/pyramid.h"
@@ -125,6 +127,64 @@ int main(int argc, char** argv) {
     std::printf("auto page 12 MP:              %8.1f ms  (budget 300) found=%d conf=%.2f\n", detect_ms,
                 autopage.found ? 1 : 0, autopage.quad.confidence);
 
+    // The real editor path: analyze once on a 900 px proxy, then render the
+    // full page from that analysis. The analysis is what a preview, a commit
+    // and a batch page all share.
+    Bitmap proxy900 = resize_rgba(page, 900, 675);
+    {
+        // Where the analyze budget goes, so a regression names its stage.
+        AutoPageOptions page_options;
+        page_options.work_side = 900;
+        t = Clock::now();
+        const AutoPageResult proxy_page = detect_page(proxy900, page_options);
+        const double proxy_detect_ms = ms_since(t);
+        t = Clock::now();
+        ShadowOptions proxy_shadow;
+        proxy_shadow.work_side = 1024;
+        const ShadowGainMap proxy_gain = shadow_gain_map(proxy900, proxy_shadow);
+        const double proxy_gain_ms = ms_since(t);
+        std::printf("  analyze: page %.1f ms (found=%d), gain map %.1f ms (%dx%d)\n", proxy_detect_ms,
+                    proxy_page.found ? 1 : 0, proxy_gain_ms, proxy_gain.width, proxy_gain.height);
+        // The same page with deskew off, to price the text-angle search.
+        AutoPageOptions no_deskew = page_options;
+        no_deskew.detect_deskew = false;
+        t = Clock::now();
+        const AutoPageResult page_without_skew = detect_page(proxy900, no_deskew);
+        std::printf("  analyze: page without deskew %.1f ms (found=%d)\n", ms_since(t),
+                    page_without_skew.found ? 1 : 0);
+        t = Clock::now();
+        const float skew = detect_skew(proxy900, 15.0f);
+        std::printf("  analyze: deskew alone %.1f ms (%.2f deg)\n", ms_since(t), skew);
+        t = Clock::now();
+        const auto regions = detect_regions(proxy900);
+        std::printf("  analyze: region scan %.1f ms (%zu boxes)\n", ms_since(t), regions.size());
+    }
+    t = Clock::now();
+    const PageAnalysis analysis = analyze(proxy900);
+    const double analyze_ms = ms_since(t);
+    std::printf("analyze 900 px proxy:         %8.1f ms  (budget 50) found=%d conf=%.2f\n", analyze_ms,
+                analysis.found ? 1 : 0, analysis.confidence);
+
+    ImageOps render_ops;
+    render_ops.clear_shadow = true;
+    render_ops.enhance = true;
+    render_ops.strength = 0.6f;
+    render_ops.deskew_degrees = analysis.found ? analysis.skew_deg : 2.0f;
+    render_ops.output_mode = OutputMode::magic_color;
+    if (analysis.found) std::copy(analysis.quad, analysis.quad + 8, render_ops.quad);
+    t = Clock::now();
+    auto rendered = render(page, render_ops, analysis);
+    const double render_ms = ms_since(t);
+    std::printf("render 12 MP (warp+shadow+magic): %5.1f ms (budget 300) ok=%d %dx%d\n", render_ms,
+                rendered.ok() ? 1 : 0, rendered.ok() ? rendered->width : 0,
+                rendered.ok() ? rendered->height : 0);
+    // One resample: rendering twice must not change the timing much, which is
+    // what a second interpolation pass would show.
+    t = Clock::now();
+    auto again = render(page, render_ops, analysis);
+    const double render_again_ms = ms_since(t);
+    std::printf("render 12 MP again:           %8.1f ms  (same path, warm)\n", render_again_ms);
+
     t = Clock::now();
     auto png = encode_png(warped);
     std::printf("PNG encode 12 MP:             %8.1f ms (%.1f MiB)\n", ms_since(t),
@@ -217,9 +277,9 @@ int main(int argc, char** argv) {
         std::filesystem::remove(batch_path, ec2);
     }
 
-    std::printf("\nbudgets (Phase 3): proxy <= 100, full <= 1500, drag <= 30, detect <= 300, gain map <= 150 ms\n");
+    std::printf("\nbudgets: analyze <= 50, render <= 300, proxy <= 100, full <= 1500, drag <= 30, detect <= 300, gain map <= 150 ms\n");
     bool ok = proxy_ms <= 100.0 && full_ms <= 1500.0 && drag_ms <= 30.0 && detect_ms <= 300.0 &&
-              gain_ms <= 150.0;
+              gain_ms <= 150.0 && analyze_ms <= 50.0 && render_ms <= 300.0;
     std::printf("result: %s\n", ok ? "PASS" : "MISS");
     return (strict && !ok) ? 1 : 0;
 }

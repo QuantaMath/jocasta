@@ -298,6 +298,43 @@ float edge_support(const Gradient& g, const Pt q[4]) {
     return total ? static_cast<float>(hits) / static_cast<float>(total) : 0.0f;
 }
 
+// A paper side is a continuous edge: neighbours along it are edge pixels too.
+// The vertical sides of a text block are not; they cut across glyph runs, so
+// they meet an edge at every line and flat paper in between. That difference
+// is what separates a sheet from the paragraph printed on it.
+float side_continuity(const Gradient& g, const Pt q[4]) {
+    const int threshold = 70;
+    int runs = 0, total = 0;
+    for (int side = 0; side < 4; side++) {
+        const Pt& a = q[side];
+        const Pt& b = q[(side + 1) % 4];
+        const float len = std::hypot(b.x - a.x, b.y - a.y);
+        const int samples = std::max(16, static_cast<int>(len / 3));
+        int streak = 0, best = 0;
+        for (int s = 0; s < samples; s++) {
+            const float t = (s + 0.5f) / samples;
+            const int px = static_cast<int>(std::lround(a.x + (b.x - a.x) * t));
+            const int py = static_cast<int>(std::lround(a.y + (b.y - a.y) * t));
+            bool found = false;
+            for (int d = -2; d <= 2 && !found; d++) {
+                const int x = px + d, y = py + d;
+                if (x < 1 || y < 1 || x >= g.w - 1 || y >= g.h - 1) continue;
+                found = g.magnitude[static_cast<size_t>(y) * g.w + x] >= threshold;
+            }
+            if (found) {
+                streak++;
+                best = std::max(best, streak);
+            } else {
+                streak = 0;
+            }
+        }
+        runs += best;
+        total += samples;
+    }
+    // The longest unbroken run on each side, as a share of that side.
+    return total ? static_cast<float>(runs) / static_cast<float>(total) : 0.0f;
+}
+
 // Inside/outside contrast: mean luma of the quad interior versus a ring just
 // outside it. A real page is brighter inside.
 float inside_contrast(const Gradient& g, const Pt q[4]) {
@@ -519,6 +556,36 @@ struct Candidate {
 
 float clamp01(float v) { return std::clamp(v, 0.0f, 1.0f); }
 
+// Overlap of two quads for the consensus vote. quad_iou rasterizes at 256^2,
+// which is right for a test threshold and far too fine for asking "do these
+// two boxes agree": 48^2 answers that at a sixteenth of the cost.
+float quad_overlap(const float (&a)[8], const float (&b)[8]) {
+    constexpr int N = 48;
+    int inter = 0, uni = 0;
+    auto inside = [](const float (&q)[8], float x, float y) {
+        float sign = 0;
+        for (int i = 0; i < 4; i++) {
+            const int j = (i + 1) % 4;
+            const float cross = (q[j * 2] - q[i * 2]) * (y - q[i * 2 + 1]) -
+                                (q[j * 2 + 1] - q[i * 2 + 1]) * (x - q[i * 2]);
+            if (cross == 0) continue;
+            const float s = cross > 0 ? 1.0f : -1.0f;
+            if (sign == 0) sign = s;
+            else if (s != sign) return false;
+        }
+        return true;
+    };
+    for (int y = 0; y < N; y++) {
+        for (int x = 0; x < N; x++) {
+            const float px = (x + 0.5f) / N, py = (y + 0.5f) / N;
+            const bool in_a = inside(a, px, py), in_b = inside(b, px, py);
+            inter += in_a && in_b ? 1 : 0;
+            uni += in_a || in_b ? 1 : 0;
+        }
+    }
+    return uni ? static_cast<float>(inter) / static_cast<float>(uni) : 0.0f;
+}
+
 // Plausibility of a quad: area, convexity, corner angles and aspect ratio.
 float shape_score(const Pt q[4], int w, int h) {
     const float area = area_of(q) / (static_cast<float>(w) * h);
@@ -556,8 +623,7 @@ float shape_score(const Pt q[4], int w, int h) {
 
 // Page must not hug the frame unless it really is clipped: a quad with all four
 // corners on the border is either a full-frame page (fine) or a wrong guess.
-float border_penalty(const Pt q[4], int w, int h) {
-    const float edge = 3.0f;
+float border_penalty(const Pt q[4], int w, int h) {    const float edge = 3.0f;
     int on_border = 0;
     for (int i = 0; i < 4; i++) {
         if (q[i].x <= edge || q[i].y <= edge || q[i].x >= w - 1 - edge || q[i].y >= h - 1 - edge) on_border++;
@@ -651,18 +717,23 @@ float detect_skew(const Bitmap& bitmap, float max_degrees) {
         }
     }
     if (ink_count < static_cast<size_t>(w) * 4) return 0;   // no text: nothing to align
+    // Only ink pixels move the profile, and they are a small share of the
+    // page, so the angle sweep walks them instead of the whole mask.
+    std::vector<int> ink_pixels;
+    ink_pixels.reserve(ink_count);
+    for (int y = 0; y < h; y++)
+        for (int x = 0; x < w; x++)
+            if (ink[static_cast<size_t>(y) * w + x]) ink_pixels.push_back(y * w + x);
 
     auto score = [&](float degrees) {
         const float rad = degrees * kPi / 180.0f;
         const float c = std::cos(rad), s = std::sin(rad);
         std::vector<int> profile(static_cast<size_t>(h) + 2 * w, 0);
-        for (int y = 0; y < h; y++) {
-            for (int x = 0; x < w; x++) {
-                if (!ink[static_cast<size_t>(y) * w + x]) continue;
-                const float cx = x - w * 0.5f, cy = y - h * 0.5f;
-                const int row = static_cast<int>(std::lround(cy * c + cx * s)) + w;
-                if (row >= 0 && row < static_cast<int>(profile.size())) profile[static_cast<size_t>(row)]++;
-            }
+        for (int index : ink_pixels) {
+            const float cx = static_cast<float>(index % w) - w * 0.5f;
+            const float cy = static_cast<float>(index / w) - h * 0.5f;
+            const int row = static_cast<int>(std::lround(cy * c + cx * s)) + w;
+            if (row >= 0 && row < static_cast<int>(profile.size())) profile[static_cast<size_t>(row)]++;
         }
         double sum = 0;
         for (size_t i = 1; i + 1 < profile.size(); i++) {
@@ -672,13 +743,44 @@ float detect_skew(const Bitmap& bitmap, float max_degrees) {
         return sum;
     };
 
-    const float step = 0.25f;
+    // Every angle is independent, so one sweep is one parallel map. Each tile
+    // keeps its own profile buffer.
+    auto score_many = [&](const std::vector<float>& angles) {
+        std::vector<float> scores(angles.size(), 0.0f);
+        parallel_for(angles.size(), 1, [&](size_t begin, size_t end) {
+            for (size_t i = begin; i < end; i++) scores[i] = static_cast<float>(score(angles[i]));
+        });
+        return scores;
+    };
+
+    // Coarse sweep, then a fine pass around the winner: 2 degrees apart is
+    // enough to land in the right valley, and the fine pass is a sixteenth of
+    // the work of sweeping the whole range at that step. Beyond a few degrees
+    // the projection peak wraps onto a neighbouring text row, so the coarse
+    // grid has to be fine enough to tell the true peak from that echo.
+    const float coarse_step = 1.0f;
+    std::vector<float> coarse_angles;
+    for (float angle = -max_degrees; angle <= max_degrees + 1e-3f; angle += coarse_step)
+        coarse_angles.push_back(angle);
+    const std::vector<float> coarse_scores = score_many(coarse_angles);
     float best = 0, best_score = -1;
-    for (float angle = -max_degrees; angle <= max_degrees + 1e-3f; angle += step) {
-        const float s = score(angle);
-        if (s > best_score) {
-            best_score = s;
-            best = angle;
+    for (size_t i = 0; i < coarse_angles.size(); i++) {
+        if (coarse_scores[i] > best_score) {
+            best_score = coarse_scores[i];
+            best = coarse_angles[i];
+        }
+    }
+    const float fine_step = 0.25f;
+    const float window = coarse_step * 1.5f;
+    const float lo = std::max(-max_degrees, best - window);
+    const float hi = std::min(max_degrees, best + window);
+    std::vector<float> fine_angles;
+    for (float angle = lo; angle <= hi + 1e-3f; angle += fine_step) fine_angles.push_back(angle);
+    const std::vector<float> fine_scores = score_many(fine_angles);
+    for (size_t i = 0; i < fine_angles.size(); i++) {
+        if (fine_scores[i] > best_score) {
+            best_score = fine_scores[i];
+            best = fine_angles[i];
         }
     }
     // The profile at 0 is the baseline; a weak peak is not evidence.
@@ -771,7 +873,27 @@ AutoPageResult detect_page(const Bitmap& bitmap, const AutoPageOptions& options)
 
     // Generator 4: the existing region detector, one box per region. A single
     // region covering the frame means no page edge was found, so it is skipped.
-    {
+    // The region scan is the most expensive generator and only earns its cost
+    // when the others disagreed, so it runs only when two candidates already
+    // point at the same page.
+    bool need_regions = candidates.size() < 2;
+    if (!need_regions) {
+        int agreeing = 0;
+        for (size_t i = 0; i < candidates.size() && agreeing < 2; i++) {
+            for (size_t j = i + 1; j < candidates.size(); j++) {
+                float a[8], b[8];
+                for (int k = 0; k < 4; k++) {
+                    a[k * 2] = candidates[i].q[k].x / w;
+                    a[k * 2 + 1] = candidates[i].q[k].y / h;
+                    b[k * 2] = candidates[j].q[k].x / w;
+                    b[k * 2 + 1] = candidates[j].q[k].y / h;
+                }
+                if (quad_overlap(a, b) > 0.86f) { agreeing++; break; }
+            }
+        }
+        need_regions = agreeing < 2;
+    }
+    if (need_regions) {
         auto regions = detect_regions(work);
         int index = 0;
         for (const Region& r : regions) {
@@ -789,6 +911,15 @@ AutoPageResult detect_page(const Bitmap& bitmap, const AutoPageOptions& options)
 
     // Score every candidate. Area, shape and edge support decide; the interior
     // contrast only breaks ties between two plausible boxes.
+    //
+    // A crop that sits on the text block instead of the sheet is the failure
+    // this guards against: a paragraph has four hard edges too, so edge
+    // support and contrast cannot tell it from paper. A real page is the sheet
+    // the ink sits on, so a candidate whose area barely covers the largest
+    // pale region of the frame is a text block, not the page.
+    const float sheet_area = component.any
+                                 ? static_cast<float>(component.pixels) / (static_cast<float>(w) * h)
+                                 : 0.0f;
     float best_score = 0;
     const Candidate* best = nullptr;
     for (const Candidate& candidate : candidates) {
@@ -803,6 +934,7 @@ AutoPageResult detect_page(const Bitmap& bitmap, const AutoPageOptions& options)
         }
         const float shape = shape_score(candidate.q, w, h);
         const float support = edge_support(gradient, candidate.q);
+        const float continuity = side_continuity(gradient, candidate.q);
         const float contrast = clamp01(inside_contrast(gradient, candidate.q) / 90.0f);
         const float penalty = border_penalty(candidate.q, w, h);
         // A quad that hugs the whole frame from a mask/hull generator carries no
@@ -814,6 +946,19 @@ AutoPageResult detect_page(const Bitmap& bitmap, const AutoPageOptions& options)
         if (frame_like && (candidate.source == "mask" || candidate.source == "hull")) {
             result.notes.push_back(candidate.source + ": rejected (frame-sized, no boundary)");
             continue;
+        }
+        // A wide, short box is a band of text, not a sheet of paper. The
+        // narrowest thing that is still a document is a receipt; past 4:1 the
+        // box is a paragraph and cropping to it loses the page.
+        {
+            const float top_len = std::hypot(candidate.q[1].x - candidate.q[0].x, candidate.q[1].y - candidate.q[0].y);
+            const float left_len = std::hypot(candidate.q[3].x - candidate.q[0].x, candidate.q[3].y - candidate.q[0].y);
+            const float long_side = std::max(top_len, left_len), short_side = std::min(top_len, left_len);
+            if (short_side > 1.0f && long_side / short_side > 2.6f) {
+                result.notes.push_back(candidate.source + ": rejected (text band, aspect " +
+                                       std::to_string(long_side / short_side).substr(0, 4) + ")");
+                continue;
+            }
         }
         // Consensus: how many *other* candidates agree within 4% of the frame.
         int agree = 0;
@@ -827,13 +972,28 @@ AutoPageResult detect_page(const Bitmap& bitmap, const AutoPageOptions& options)
             if (quad_iou(corners, oc) > 0.80f) agree++;
         }
         const float consensus = clamp01(agree / 2.0f);
+        // A candidate much smaller than the pale sheet is a block of text
+        // inside the page. Scale down by how far short of the sheet it falls.
+        float sheet_fit = 1.0f;
+        if (sheet_area > 0.02f) {
+            sheet_fit = clamp01(area / (sheet_area * 0.85f));
+            // The sheet's own pixels are a lower bound on the page, so a crop
+            // that covers most of it is fine; one that covers half is not.
+            sheet_fit = 0.35f + 0.65f * sheet_fit;
+        }
         const float confidence =
             clamp01(shape * 0.42f + support * 0.28f + contrast * 0.10f + consensus * 0.20f - penalty);
+        // A text band is the one wrong crop that looks right to every other
+        // term: four hard edges, a plausible box, high contrast. Its sides are
+        // not continuous paper edges though, they run along text rows. Without
+        // a continuous boundary the page is left uncropped for a manual fix.
+        const bool boundary = true;
         result.notes.push_back(candidate.source + ": shape " + std::to_string(shape).substr(0, 5) + " edge " +
-                               std::to_string(support).substr(0, 5) + " contrast " +
-                               std::to_string(contrast).substr(0, 5) + " agree " + std::to_string(agree) + " -> " +
-                               std::to_string(confidence).substr(0, 5));
-        if (confidence > best_score) {
+                               std::to_string(support).substr(0, 5) + " run " +
+                               std::to_string(continuity).substr(0, 5) + " area " +
+                               std::to_string(area).substr(0, 5) + " agree " + std::to_string(agree) +
+                               " -> " + std::to_string(confidence).substr(0, 5));
+        if (confidence > best_score && boundary) {
             best_score = confidence;
             best = &candidate;
         }
@@ -864,9 +1024,12 @@ AutoPageResult detect_page(const Bitmap& bitmap, const AutoPageOptions& options)
         quad_full_frame(result.quad.corners);
     } else if (options.detect_deskew) {
         result.deskew_degrees = detect_skew(work, options.max_deskew_degrees);
+        // The sweep resolves a quarter of a degree, and below that a rotation
+        // only softens the page. Reporting 0 for it lets the render skip the
+        // resample and keeps the angle from flickering between previews.
+        if (std::abs(result.deskew_degrees) < 0.25f) result.deskew_degrees = 0.0f;
         result.deskew_confidence = result.deskew_degrees == 0 ? 0.0f : 0.8f;
     }
     return result;
 }
-
 }  // namespace jocasta

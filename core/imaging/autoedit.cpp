@@ -3,9 +3,12 @@
 #include <algorithm>
 #include <cmath>
 #include <cstring>
+#include <exception>
+#include <future>
 #include <opencv2/imgproc.hpp>
 
 #include "imaging/autopage.h"
+#include "jobs/parallel.h"
 
 namespace jocasta {
 namespace {
@@ -227,10 +230,19 @@ PageAnalysis analyze(const Bitmap& proxy, const AnalyzeOptions& options) {
                            std::max(32, static_cast<int>(std::lround(work.height * scale))));
     }
     AutoPageOptions page;
-    page.work_side = std::max(64, std::max(work.width, work.height));
+    // Detection needs far less resolution than the proxy carries: the quad is
+    // normalized and the corners are refined on the gradient, so a 640 px copy
+    // finds the same page a 900 px one does at half the cost.
+    page.work_side = 640;
     page.min_confidence = options.min_confidence;
     page.max_deskew_degrees = options.max_skew_deg;
+    // Geometry and illumination are independent, but each already fans out
+    // across the pool, so running them one after the other is faster than
+    // halving the threads of both.
     const AutoPageResult detected = detect_page(work, page);
+    ShadowOptions shadow;
+    shadow.work_side = options.shadow_side;
+    result.bg = shadow_gain_map(proxy, shadow);
     std::copy(detected.quad.corners, detected.quad.corners + 8, result.quad);
     result.confidence = detected.quad.confidence;
     result.found = detected.found;
@@ -256,11 +268,8 @@ PageAnalysis analyze(const Bitmap& proxy, const AnalyzeOptions& options) {
             result.skew_deg = options.max_skew_deg > 0 ? detect_skew(work, options.max_skew_deg) : 0.0f;
         }
     }
-    // The gain map is estimated once, here, at a fixed working size. Its
-    // normalized coordinates make it valid for the full-resolution render.
-    ShadowOptions shadow;
-    shadow.work_side = options.shadow_side;
-    result.bg = shadow_gain_map(work, shadow);
+    // Deliberately no gain map work left here: the render's gain map came from
+    // the job above, which must run before `result` is used.
     return result;
 }
 
