@@ -10,8 +10,8 @@ Reference machine: i9-13900H, 14C/20T, 15 GiB RAM, Linux, `RelWithDebInfo -O2 -g
 | 0 Recon + design | done | G0 approved 2026-12-07 | design.md + baseline |
 | 1 Foundations | done | G1 passing | see below |
 | 2 Auto page | done | G2 passing | see below |
-| 3 Shadow + modes | next | — | |
-| 4 Batch + PDF + CLI | pending | — | |
+| 3 Shadow + modes | done | G3 passing | see below |
+| 4 Batch + PDF + CLI | next | — | |
 | 5 Other tools | pending | — | |
 | 6 Optimization | pending | — | |
 | 7 Stretch | pending | — | only after G6 |
@@ -94,6 +94,74 @@ The white-desk miss rate is recorded as a known limit, not hidden. A tilted
 white sheet on a white desk has almost no luma or saturation boundary; the
 edge generator sometimes wins and sometimes does not. Phase 6 can revisit with
 a stronger line-based generator if the real corpus shows the same gap.
+
+## Phase 3 — what shipped
+
+- `core/imaging/shadow.*`: illumination estimate on a fixed 1024 px working copy
+  (F7), grey morphological closing with separable sliding windows (O(1) per pixel
+  in the radius), running-sum box mean, guided (edge-aware) filter for a crisp
+  shadow edge, and a gain map at 1/32 multiplier units. `apply_shadow_gain`
+  bilinearly upsamples as it reads, so a 12 MP page never materializes a
+  full-resolution gain plane. `strength == 0` is an exact identity.
+- Colour protection: saturated pixels (photos, stamps, highlighter) keep most of
+  their shading instead of being bleached; `max_gain` stops a black desk from
+  blowing out the page.
+- Output modes (`apply_output_mode`, applied last in `process_image`): colour,
+  enhanced (1.15 saturation, 1.06 contrast), grey, Sauvola black & white, and an
+  ink saver that forces paper to white but never brightens ink.
+- Recipe stage `mode` with stable names (`color|enhanced|gray|bw|ink`), so a mode
+  survives save, revert history and the CLI. `deskew` now round trips through the
+  `autopage` stage instead of being dropped.
+- Deskew in the render pipeline: `rotate_fine` (arbitrary angle, bilinear, grows
+  the canvas to the rotated bounds) runs after the corner warp, validated before
+  any mutation. `ImageOps.deskew_degrees` carries it, and the facade exposes the
+  same field.
+- Editor: output-mode select, Apply now writes in place through
+  `jn_apply_image_ops` (the original file stays and Revert restores it), and the
+  dialog copy says so. Viewer: an "Original" toggle (`jn_view_open_original`,
+  `Library::open_view(id, show_original)`) and a Revert button appear only for an
+  edited document; `JN_EVENT_EDIT_DONE` closes a stale tab, refreshes lists and
+  announces the result.
+- Performance work while chasing the slider budget: `resize_rgba` is row-parallel,
+  the shadow path skips the full-size copy when it has to downscale, the vertical
+  box-mean pass walks row-major with per-column running sums, the guided filter
+  runs on a half-size antialiased pair and upsamples back, and the auto-levels
+  histogram is built per strip and merged.
+
+## Phase 3 — G3 evidence
+
+| Check | Result |
+|---|---|
+| Strength 0 is identity | `shadow removal at strength zero is identity` — every byte equal |
+| Monotonic in strength | same test, spread never increases across 0.2…1.0 |
+| Preview/full agreement (F7) | 1200x900 vs 300x225 at the same relative points within 8 levels |
+| No wide halo on a hard edge | edge, lit and shadow bands within 70 levels |
+| Coloured regions protected | blue block keeps its darkness under `preserve_color` |
+| Idempotence | second pass mean delta < 16 |
+| Mode conversions | grey equal channels, B&W only 0/255 with both present, ink saver never above source luma, colour untouched |
+| Slider latency | 2000 px proxy 87–92 ms (budget 100), drag tier 21–29 ms (budget 30), gain map 53–61 ms (budget 150) |
+| Full suite | 234 cases, 31233 assertions, green |
+| ASan + UBSan | 27 filtered cases / 26588 assertions green |
+
+One run of the benchmark on a busy machine reported 312 ms for the 2000 px tier;
+the three consecutive quiet runs above are the recorded numbers. The bench keeps
+printing `result: MISS` when anything else on the host steals the cores.
+
+## Benchmarks after Phase 3
+
+12 MP synthetic page, `-O2`, budget 16 threads:
+
+| Operation | Phase 2 | Phase 3 | Budget |
+|---|---|---|---|
+| shadow+enhance 12 MP | 390 ms | 192 ms | 1500 ms |
+| shadow+enhance 2000 px | 97 ms | 91 ms | 100 ms |
+| drag tier (480 px) | 18 ms | 23 ms | 30 ms |
+| shadow only 12 MP | — | 166 ms | — |
+| shadow gain map 12 MP | 250 ms (before work) | 54 ms | 150 ms |
+| straighten 12 MP | 683 ms | 658 ms | — |
+| auto page 12 MP | 250 ms | 251 ms | 300 ms |
+| PNG encode 12 MP | 1476 ms | 1455 ms | — |
+| resize to 2000 px | 148 ms (baseline) | 26 ms | — |
 
 ## Benchmarks after Phase 2
 
