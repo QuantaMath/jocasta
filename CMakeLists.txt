@@ -44,6 +44,39 @@ endif()
 find_package(SQLite3 REQUIRED)
 find_package(Threads REQUIRED)
 
+# OpenCV (core, imgproc, imgcodecs) and Leptonica do the page detection, the
+# one-resample warp and the B&W thresholding. Only the headers and the runtime
+# shared libraries are needed; no contrib modules. A distro puts both under
+# /usr, so the default search works. Builds against a locally extracted pair of
+# -dev packages set JOCASTA_OPENCV_ROOT / JOCASTA_LEPTONICA_ROOT to their prefix.
+set(JOCASTA_OPENCV_ROOT "" CACHE PATH "OpenCV prefix with include/opencv4 and lib/")
+set(JOCASTA_LEPTONICA_ROOT "" CACHE PATH "Leptonica prefix with include/leptonica and lib/")
+find_path(OPENCV_INCLUDE_DIR opencv2/core.hpp
+    HINTS "${JOCASTA_OPENCV_ROOT}/include/opencv4" "/usr/include/opencv4")
+# The dev symlink is missing on a runtime-only install, so accept the versioned
+# soname too. Both resolve to the same library.
+find_library(OPENCV_CORE_LIB NAMES opencv_core libopencv_core.so.410
+    HINTS "${JOCASTA_OPENCV_ROOT}/lib" "${JOCASTA_OPENCV_ROOT}/lib/x86_64-linux-gnu")
+find_library(OPENCV_IMGPROC_LIB NAMES opencv_imgproc libopencv_imgproc.so.410
+    HINTS "${JOCASTA_OPENCV_ROOT}/lib" "${JOCASTA_OPENCV_ROOT}/lib/x86_64-linux-gnu")
+find_library(OPENCV_IMGCODECS_LIB NAMES opencv_imgcodecs libopencv_imgcodecs.so.410
+    HINTS "${JOCASTA_OPENCV_ROOT}/lib" "${JOCASTA_OPENCV_ROOT}/lib/x86_64-linux-gnu")
+find_path(LEPTONICA_INCLUDE_DIR leptonica/allheaders.h
+    HINTS "${JOCASTA_LEPTONICA_ROOT}/include")
+find_library(LEPTONICA_LIB NAMES lept libleptonica.so.6
+    HINTS "${JOCASTA_LEPTONICA_ROOT}/lib" "${JOCASTA_LEPTONICA_ROOT}/lib/x86_64-linux-gnu")
+if(NOT OPENCV_INCLUDE_DIR OR NOT OPENCV_CORE_LIB OR NOT OPENCV_IMGPROC_LIB OR NOT OPENCV_IMGCODECS_LIB)
+    message(FATAL_ERROR "OpenCV headers or libraries not found; install libopencv-dev "
+                        "(or set JOCASTA_OPENCV_ROOT)")
+endif()
+if(NOT LEPTONICA_INCLUDE_DIR OR NOT LEPTONICA_LIB)
+    message(FATAL_ERROR "Leptonica headers or library not found; install libleptonica-dev "
+                        "(or set JOCASTA_LEPTONICA_ROOT)")
+endif()
+# libjpeg-turbo decodes a large JPEG at 1/2, 1/4 or 1/8 directly, which is what
+# makes a proxy cheap. Optional: without it the loader falls back to stb.
+find_package(JPEG QUIET)
+
 # MuPDF is vendored as a shared library on Linux and comes from the system
 # (MSYS2 pkg-config) on Windows. Release builds point JOCASTA_MUPDF_ROOT at a
 # MuPDF compiled on the build machine, which keeps the AppImage's glibc floor
@@ -123,8 +156,15 @@ add_library(jocasta_core STATIC
 target_include_directories(jocasta_core PUBLIC
     "${CMAKE_CURRENT_SOURCE_DIR}/core"
     "${CMAKE_CURRENT_SOURCE_DIR}/include"
-    "${CMAKE_CURRENT_SOURCE_DIR}/third_party/stb")
-target_link_libraries(jocasta_core PUBLIC SQLite::SQLite3 Threads::Threads ${JOCASTA_PDF_LIBS})
+    "${CMAKE_CURRENT_SOURCE_DIR}/third_party/stb"
+    "${OPENCV_INCLUDE_DIR}"
+    "${LEPTONICA_INCLUDE_DIR}")
+target_link_libraries(jocasta_core PUBLIC SQLite::SQLite3 Threads::Threads ${JOCASTA_PDF_LIBS}
+    ${OPENCV_CORE_LIB} ${OPENCV_IMGPROC_LIB} ${OPENCV_IMGCODECS_LIB} ${LEPTONICA_LIB})
+if(JPEG_FOUND)
+    target_link_libraries(jocasta_core PUBLIC JPEG::JPEG)
+    target_compile_definitions(jocasta_core PUBLIC JOCASTA_HAVE_JPEG=1)
+endif()
 if(NOT WIN32)
     # libmupdf needs libgumbo at load time; keep it as a direct dependency.
     target_link_options(jocasta_core INTERFACE "LINKER:--no-as-needed")

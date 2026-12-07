@@ -15,7 +15,14 @@ namespace jocasta {
 // Rejects files above `max_megapixels`. JPEG EXIF orientation is applied, so
 // the bitmap is upright; `read_exif_orientation` exposes the raw tag for
 // callers that need to record it.
-Result<Bitmap> load_image_rgba(const std::filesystem::path& path, int max_megapixels);
+//
+// A non-zero `target_side` is a hint: a JPEG above it is decoded at the
+// smallest libjpeg-turbo scale (1/2, 1/4, 1/8) that still covers the target,
+// which keeps a preview from paying for 12 MP. Other formats are decoded whole
+// and scaled down afterwards, so callers still get an image of at least the
+// requested size.
+Result<Bitmap> load_image_rgba(const std::filesystem::path& path, int max_megapixels,
+                               int target_side = 0);
 
 // 1..8 as defined by EXIF; 1 when the file has no orientation tag or is not a
 // JPEG this reader understands.

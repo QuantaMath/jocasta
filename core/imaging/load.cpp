@@ -6,6 +6,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdlib>
 #include <cstring>
 #include <fstream>
 #include <mutex>
@@ -13,6 +14,14 @@
 #include <vector>
 
 #include "imaging/process.h"
+
+#if JOCASTA_HAVE_JPEG
+#include <csetjmp>
+#include <cstdio>
+extern "C" {
+#include <jpeglib.h>
+}
+#endif
 
 #define STB_IMAGE_STATIC
 #define STB_IMAGE_IMPLEMENTATION
@@ -198,6 +207,134 @@ Result<Bitmap> decode_with_mupdf(const std::filesystem::path& path, int max_mega
 
 }  // namespace
 
+#if JOCASTA_HAVE_JPEG
+namespace {
+
+// libjpeg reports errors by longjmp, so every decoder call sits inside this
+// frame. Nothing with a destructor may be live across the setjmp point.
+struct JpegError {
+    jpeg_error_mgr base;
+    jmp_buf jump;
+};
+
+void jpeg_fail(j_common_ptr info) {
+    auto* error = reinterpret_cast<JpegError*>(info->err);
+    longjmp(error->jump, 1);
+}
+
+void jpeg_quiet(j_common_ptr) {}
+
+bool jpeg_magic(const std::filesystem::path& path) {
+    std::ifstream in(path, std::ios::binary);
+    unsigned char soi[2] = {0, 0};
+    if (!in.read(reinterpret_cast<char*>(soi), 2)) return false;
+    return soi[0] == 0xFF && soi[1] == 0xD8;
+}
+
+// Decodes a JPEG at the smallest DCT scale that still covers `target_side`
+// (0 keeps full resolution). libjpeg-turbo does the downscale inside the
+// decoder, so a 12 MP proxy costs a fraction of a full decode.
+Result<Bitmap> decode_jpeg(const std::filesystem::path& path, int max_megapixels, int target_side) {
+    std::FILE* file = std::fopen(path.string().c_str(), "rb");
+    if (!file) return Status::error(Error::io, "cannot open the JPEG");
+    jpeg_decompress_struct info{};
+    JpegError error{};
+    info.err = jpeg_std_error(&error.base);
+    error.base.error_exit = jpeg_fail;
+    error.base.output_message = jpeg_quiet;
+    // The decoder can longjmp out of any call below, so it owns no objects
+    // with destructors: the pixel buffer is malloc'd and released by hand.
+    unsigned char* pixels = nullptr;
+    unsigned char* row = nullptr;
+    bool created = false;
+    if (setjmp(error.jump)) {
+        if (created) jpeg_destroy_decompress(&info);
+        std::free(pixels);
+        std::free(row);
+        std::fclose(file);
+        return Status::error(Error::unsupported, "the JPEG decoder rejected the file");
+    }
+    jpeg_create_decompress(&info);
+    created = true;
+    jpeg_stdio_src(&info, file);
+    jpeg_read_header(&info, TRUE);
+    const int full_w = static_cast<int>(info.image_width);
+    const int full_h = static_cast<int>(info.image_height);
+    if (full_w <= 0 || full_h <= 0) {
+        jpeg_destroy_decompress(&info);
+        std::fclose(file);
+        return Status::error(Error::unsupported, "image has no pixels");
+    }
+    if (over_pixel_limit(full_w, full_h, max_megapixels)) {
+        jpeg_destroy_decompress(&info);
+        std::fclose(file);
+        return Status::error(Error::limit_exceeded, limit_message(full_w, full_h));
+    }
+    if (target_side > 0) {
+        // 2, 4 and 8 are the only scales libjpeg defines. Pick the largest
+        // scale (smallest image) whose long side still reaches the target.
+        int scale = 1;
+        for (int candidate : {2, 4, 8}) {
+            if (std::max(full_w, full_h) / candidate >= target_side) scale = candidate;
+        }
+        info.scale_num = 1;
+        info.scale_denom = scale;
+    }
+    jpeg_start_decompress(&info);
+    const int w = static_cast<int>(info.output_width);
+    const int h = static_cast<int>(info.output_height);
+    if (w <= 0 || h <= 0) {
+        jpeg_destroy_decompress(&info);
+        std::fclose(file);
+        return Status::error(Error::unsupported, "image has no pixels");
+    }
+    pixels = static_cast<unsigned char*>(std::malloc(static_cast<size_t>(w) * static_cast<size_t>(h) * 4));
+    row = static_cast<unsigned char*>(std::malloc(static_cast<size_t>(w) * 4));
+    if (!pixels || !row) {
+        jpeg_destroy_decompress(&info);
+        std::fclose(file);
+        std::free(pixels);
+        std::free(row);
+        return Status::error(Error::io, "not enough memory to decode the image");
+    }
+    // The decoder writes 3 or 1 bytes per pixel; expand to RGBA in place, one
+    // row at a time, so no second full-size buffer is needed.
+    const size_t stride = static_cast<size_t>(w) * 4;
+    const int components = info.out_color_components;
+    while (info.output_scanline < info.output_height) {
+        JSAMPROW rows[1] = {row};
+        jpeg_read_scanlines(&info, rows, 1);
+        const int y = static_cast<int>(info.output_scanline) - 1;
+        unsigned char* dst = pixels + static_cast<size_t>(y) * stride;
+        for (int x = w - 1; x >= 0; x--) {
+            const unsigned char* src = row + static_cast<size_t>(x) * static_cast<size_t>(components);
+            unsigned char* pixel = dst + static_cast<size_t>(x) * 4;
+            if (components == 1) {
+                pixel[0] = pixel[1] = pixel[2] = src[0];
+            } else {
+                pixel[0] = src[0];
+                pixel[1] = src[1];
+                pixel[2] = src[2];
+            }
+            pixel[3] = 255;
+        }
+    }
+    jpeg_finish_decompress(&info);
+    jpeg_destroy_decompress(&info);
+    std::fclose(file);
+    std::free(row);
+    Bitmap out;
+    out.width = w;
+    out.height = h;
+    out.stride = static_cast<int>(stride);
+    out.pixels.assign(pixels, pixels + stride * static_cast<size_t>(h));
+    std::free(pixels);
+    return out;
+}
+
+}  // namespace
+#endif
+
 int read_exif_orientation(const std::filesystem::path& path) {
     // Only JPEG carries the orientation tag in practice; a tiny in-tree reader
     // avoids a metadata dependency. Returns 1 (upright) when absent or broken.
@@ -288,7 +425,18 @@ Status apply_orientation(Bitmap& bitmap, int orientation) {
     }
 }
 
-Result<Bitmap> load_image_rgba(const std::filesystem::path& path, int max_megapixels) {
+Result<Bitmap> load_image_rgba(const std::filesystem::path& path, int max_megapixels, int target_side) {
+#if JOCASTA_HAVE_JPEG
+    if (jpeg_magic(path)) {
+        auto decoded = decode_jpeg(path, max_megapixels, target_side);
+        if (!decoded) return decoded.status();
+        // Turbo ignores EXIF, same as stb; a portrait phone photo would open
+        // sideways. The tag is read from the file before scaling, so the
+        // reduced image turns upright the same way.
+        if (auto st = apply_orientation(*decoded, read_exif_orientation(path)); !st) return st;
+        return decoded;
+    }
+#endif
     int w = 0, h = 0, channels = 0;
     // stb takes a narrow path; the wizard deals in the same encoding.
     const std::string narrow = path.string();
@@ -314,7 +462,15 @@ Result<Bitmap> load_image_rgba(const std::filesystem::path& path, int max_megapi
     }
 
     // TIFF, SVG, JPX/JXR and anything else stb cannot read.
-    return decode_with_mupdf(path, max_megapixels);
+    auto bitmap = decode_with_mupdf(path, max_megapixels);
+    // Those decoders have no DCT scaling, so a proxy is a second, cheaper pass.
+    if (bitmap && target_side > 0 && std::max(bitmap->width, bitmap->height) > target_side * 2) {
+        const float scale = static_cast<float>(target_side) /
+                            static_cast<float>(std::max(bitmap->width, bitmap->height));
+        *bitmap = resize_rgba(*bitmap, std::max(1, static_cast<int>(std::lround(bitmap->width * scale))),
+                              std::max(1, static_cast<int>(std::lround(bitmap->height * scale))));
+    }
+    return bitmap;
 }
 
 }  // namespace jocasta

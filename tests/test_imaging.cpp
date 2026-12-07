@@ -13,6 +13,13 @@
 #include "render/pdf_engine.h"
 #include "test_util.h"
 
+#if JOCASTA_HAVE_JPEG
+#include <cstdlib>
+extern "C" {
+#include <jpeglib.h>
+}
+#endif
+
 using namespace jocasta;
 using namespace jocasta::test;
 
@@ -104,6 +111,62 @@ std::vector<unsigned char> radiance_hdr(unsigned char r, unsigned char g, unsign
     bytes.insert(bytes.end(), {r, g, b, exponent});
     return bytes;
 }
+
+#if JOCASTA_HAVE_JPEG
+// JPEG bytes for a wide image: left half red, right half blue.
+std::vector<unsigned char> jpeg_bytes(int w, int h) {
+    std::vector<unsigned char> rgb(static_cast<size_t>(w) * h * 3);
+    for (int y = 0; y < h; y++)
+        for (int x = 0; x < w; x++) {
+            uint8_t* p = &rgb[(static_cast<size_t>(y) * w + x) * 3];
+            p[0] = x < w / 2 ? 255 : 0;
+            p[1] = 0;
+            p[2] = x < w / 2 ? 0 : 255;
+        }
+    jpeg_compress_struct info{};
+    jpeg_error_mgr error{};
+    info.err = jpeg_std_error(&error);
+    jpeg_create_compress(&info);
+    unsigned char* data = nullptr;
+    unsigned long size = 0;
+    jpeg_mem_dest(&info, &data, &size);
+    info.image_width = static_cast<JDIMENSION>(w);
+    info.image_height = static_cast<JDIMENSION>(h);
+    info.input_components = 3;
+    info.in_color_space = JCS_RGB;
+    jpeg_set_defaults(&info);
+    jpeg_set_quality(&info, 92, TRUE);
+    jpeg_start_compress(&info, TRUE);
+    while (info.next_scanline < info.image_height) {
+        JSAMPROW rows[1] = {&rgb[static_cast<size_t>(info.next_scanline) * w * 3]};
+        jpeg_write_scanlines(&info, rows, 1);
+    }
+    jpeg_finish_compress(&info);
+    std::vector<unsigned char> bytes(data, data + size);
+    jpeg_destroy_compress(&info);
+    std::free(data);
+    return bytes;
+}
+
+// Inserts an EXIF APP1 segment carrying just the orientation tag, the same
+// shape a phone writes.
+void set_exif_orientation(std::vector<unsigned char>& jpeg, int orientation) {
+    REQUIRE(jpeg.size() > 2);
+    std::vector<unsigned char> segment = {0xFF, 0xE1, 0x00, 0x00, 'E', 'x', 'i', 'f', 0, 0,
+                                          'I', 'I', 0x2A, 0x00, 0x08, 0x00, 0x00, 0x00,
+                                          0x01, 0x00,              // one entry
+                                          0x12, 0x01,              // tag 0x0112
+                                          0x03, 0x00,              // SHORT
+                                          0x01, 0x00, 0x00, 0x00,  // count 1
+                                          0x00, 0x00, 0x00, 0x00,  // value, filled below
+                                          0x00, 0x00, 0x00, 0x00}; // next IFD
+    segment[28] = static_cast<unsigned char>(orientation);
+    const int length = static_cast<int>(segment.size()) - 2;
+    segment[2] = static_cast<unsigned char>(length >> 8);
+    segment[3] = static_cast<unsigned char>(length & 0xFF);
+    jpeg.insert(jpeg.begin() + 2, segment.begin(), segment.end());
+}
+#endif
 
 }  // namespace
 
@@ -905,6 +968,70 @@ TEST_CASE("load_image_rgba tone-maps a Radiance HDR") {
     REQUIRE(bitmap.pixels.size() == 4);
     CHECK(bitmap.pixels[0] > 0);   // 0.5 maps through Reinhard to about 85
     CHECK(bitmap.pixels[3] == 255);
+}
+
+TEST_CASE("load_image_rgba decodes JPEG and honours the reduced-decode hint") {
+#if JOCASTA_HAVE_JPEG
+    TempDir tmp;
+    const auto path = tmp.path / "wide.jpg";
+    write_bytes(path, jpeg_bytes(640, 480));
+
+    auto full = load_image_rgba(path, 100);
+    REQUIRE(full.ok());
+    CHECK(full->width == 640);
+    CHECK(full->height == 480);
+    CHECK(pixel_at(*full, 10, 10, 0) > 200);   // left half red
+    CHECK(pixel_at(*full, 630, 10, 2) > 200);  // right half blue
+
+    // 320 fits 1/2 exactly; 400 does not, so the decoder keeps 1/2 as well.
+    auto half = load_image_rgba(path, 100, 320);
+    REQUIRE(half.ok());
+    CHECK(half->width == 320);
+    CHECK(half->height == 240);
+
+    // 160 is the first target that 1/2 cannot cover, so the decoder drops to
+    // 1/4 instead of decoding whole and shrinking after.
+    auto quarter = load_image_rgba(path, 100, 160);
+    REQUIRE(quarter.ok());
+    CHECK(quarter->width == 160);
+    CHECK(quarter->height == 120);
+    CHECK(pixel_at(*quarter, 10, 10, 0) > 200);
+
+    // A tiny target must not ask libjpeg for 1/16; 1/8 is the floor.
+    auto floor = load_image_rgba(path, 100, 10);
+    REQUIRE(floor.ok());
+    CHECK(floor->width == 80);
+#else
+    MESSAGE("built without libjpeg-turbo; reduced decode is not compiled in");
+#endif
+}
+
+TEST_CASE("load_image_rgba turns a JPEG upright from its EXIF orientation") {
+#if JOCASTA_HAVE_JPEG
+    TempDir tmp;
+    const auto path = tmp.path / "portrait.jpg";
+    auto bytes = jpeg_bytes(640, 480);
+    set_exif_orientation(bytes, 6);
+    write_bytes(path, bytes);
+    CHECK(read_exif_orientation(path) == 6);
+
+    auto loaded = load_image_rgba(path, 100);
+    REQUIRE(loaded.ok());
+    CHECK(loaded->width == 480);
+    CHECK(loaded->height == 640);
+    // Orientation 6 turns the left half (red) to the top.
+    CHECK(pixel_at(*loaded, 10, 10, 0) > 200);
+    CHECK(pixel_at(*loaded, 10, 630, 2) > 200);
+
+    // The hint applies before the turn, so the long side of the result is the
+    // source's short side.
+    auto reduced = load_image_rgba(path, 100, 320);
+    REQUIRE(reduced.ok());
+    CHECK(reduced->width == 240);
+    CHECK(reduced->height == 320);
+#else
+    MESSAGE("built without libjpeg-turbo; EXIF decode path is not compiled in");
+#endif
 }
 
 TEST_CASE("load_image_rgba decodes TIFF through MuPDF") {
