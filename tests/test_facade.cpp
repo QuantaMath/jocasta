@@ -587,6 +587,37 @@ TEST_CASE("C facade: locale, tag identity and the shared category assignment") {
     CHECK(jn_assign_category(lib, 999999, category).code == JN_ERR_NOT_FOUND);
     CHECK(jn_assign_category(lib, document_id, 999999).code == JN_ERR_NOT_FOUND);
 
+    // Delete impact, rename and delete share the core operations.
+    jn_id parent = 0;
+    REQUIRE(jn_create_category(lib, "Parent", 0, &parent).code == JN_OK);
+    jn_id child = 0;
+    REQUIRE(jn_create_category(lib, "Child", category, &child).code == JN_OK);
+    REQUIRE(jn_rename_category(lib, category, "Filed").code == JN_OK);
+    jn_category cats[16];
+    int ncats = 0;
+    REQUIRE(jn_list_categories(lib, cats, 16, &ncats).code == JN_OK);
+    bool saw_rename = false;
+    for (int i = 0; i < ncats; i++)
+        if (cats[i].id == category) saw_rename = std::string(cats[i].name) == "Filed";
+    CHECK(saw_rename);
+
+    jn_category_impact impact{};
+    REQUIRE(jn_category_delete_impact(lib, category, &impact).code == JN_OK);
+    CHECK(impact.document_count == 1);
+    CHECK(impact.child_count == 1);
+    CHECK(impact.system == 0);
+    CHECK(jn_category_delete_impact(lib, 999999, &impact).code == JN_ERR_NOT_FOUND);
+
+    REQUIRE(jn_delete_category(lib, category).code == JN_OK);
+    REQUIRE(jn_get_doc(lib, document_id, &doc).code == JN_OK);
+    CHECK(doc.category_id == 0);   // root category: documents go to Uncategorized
+    REQUIRE(jn_list_categories(lib, cats, 16, &ncats).code == JN_OK);
+    bool child_at_root = false;
+    for (int i = 0; i < ncats; i++)
+        if (cats[i].id == child) child_at_root = cats[i].parent_id == 0;
+    CHECK(child_at_root);
+    CHECK(jn_create_category(lib, "Uncategorized", 0, &child).code == JN_ERR_INVALID);
+
     jn_close(lib);
     REQUIRE(jn_open(root.c_str(), &lib).code == JN_OK);
     CHECK(std::string(jn_locale(lib)) == "fa");

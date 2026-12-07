@@ -151,6 +151,8 @@ public:
     Status purge_document(int64_t id);
     Status purge_all_trash();
     Status create_category(std::string_view name, std::optional<int64_t> parent, int64_t* out_id);
+    // What delete_category would move, for a confirmation before the call.
+    Result<CategoryImpact> category_impact(int64_t id);
     Status rename_category(int64_t id, std::string_view name);
     Status delete_category(int64_t id);
     Status ensure_tag(std::string_view name, int64_t* out_id);

@@ -33,8 +33,11 @@ typedef struct jn_result_page jn_result_page;
  *    Source compatible with version 4 callers.
  * 6: added replace-in-place editing: jn_get_edit, jn_apply_edit,
  *    jn_apply_image_ops, jn_revert_edit, jn_current_path, jn_export_original,
- *    and JN_EVENT_EDIT_DONE. Source compatible with version 5 callers. */
-#define JN_API_VERSION 6
+ *    and JN_EVENT_EDIT_DONE. Source compatible with version 5 callers.
+ * 7: added jn_category_impact and jn_category_delete_impact; rename and
+ *    delete now reject the reserved "Uncategorized" name. Source compatible
+ *    with version 6 callers. */
+#define JN_API_VERSION 7
 
 enum {
     JN_OK = 0,
@@ -121,6 +124,18 @@ typedef struct jn_category {
     int document_count;
     int sort_order;
 } jn_category;
+
+/* What jn_delete_category would move. destination_name is the parent name,
+ * or empty for Uncategorized. system is nonzero for a protected category. */
+typedef struct jn_category_impact {
+    jn_id id;
+    jn_id parent_id;          /* 0 = root */
+    char name[256];
+    char destination_name[256];
+    int document_count;       /* every document that will move */
+    int child_count;          /* direct children that will move up */
+    int system;
+} jn_category_impact;
 
 typedef struct jn_tag {
     jn_id id;
@@ -558,6 +573,9 @@ jn_status jn_list_categories(jn_lib *lib, jn_category *out, int cap, int *count)
 jn_status jn_create_category(jn_lib *lib, const char *name, jn_id parent_id, jn_id *out_id);
 jn_status jn_rename_category(jn_lib *lib, jn_id id, const char *name);
 jn_status jn_delete_category(jn_lib *lib, jn_id id);
+/* What jn_delete_category would move: documents to the parent (or
+ * Uncategorized), children one level up. JN_ERR_NOT_FOUND for a missing id. */
+jn_status jn_category_delete_impact(jn_lib *lib, jn_id id, jn_category_impact *out);
 jn_status jn_list_tags(jn_lib *lib, jn_tag *out, int cap, int *count);
 jn_status jn_ensure_tag(jn_lib *lib, const char *name, jn_id *out_id);
 jn_status jn_delete_tag(jn_lib *lib, jn_id id);
