@@ -8,6 +8,7 @@
 #include <cstdio>
 #include <exception>
 #include <fstream>
+#include <future>
 #include <limits>
 #include <random>
 #include <sstream>
@@ -1331,12 +1332,18 @@ uint64_t Library::scan_to_pdf(ScanRequest request) {
             // Stream the pages: each one is decoded, cleaned and appended to the
             // PDF as soon as its turn comes, so a 100-page batch holds one page
             // at a time instead of all of them (F4). Pages are written in order.
-            // Each page's filters already fan out across the pool, so running
-            // pages sequentially keeps the cores busy without oversubscribing.
+            // The pages render on a bounded fan-out: one thread per in-flight
+            // page, capped by the budget so a batch cannot starve the rest of
+            // the app. Each page stays serial internally, since the pool is
+            // already busy across pages.
+            const int page_threads = std::clamp(thread_budget() / 2, 1, 4);
             auto process_page = [&](int index) -> Result<Bitmap> {
                 const auto& page = request.pages[static_cast<size_t>(index)];
                 auto bitmap = load_image_rgba(page.path, cfg.limits.max_image_megapixels);
                 if (!bitmap) return bitmap.status();
+                // One page at a time keeps the pool to itself.
+                const std::optional<SerialScope> serial =
+                    page_threads > 1 ? std::optional<SerialScope>(std::in_place) : std::nullopt;
                 if (auto st = process_image(*bitmap, page.ops, stop); !st) return st;
                 return std::move(*bitmap);
             };
@@ -1407,11 +1414,26 @@ uint64_t Library::scan_to_pdf(ScanRequest request) {
             PdfImageWriter single;
             fs::path single_path;
             int single_batch = 0;
+            // Pages render ahead of the writer in a window of `page_threads`,
+            // and the writer still consumes them in page order. A window keeps
+            // the cores busy across pages without holding more than a few
+            // full-resolution bitmaps in memory.
+            std::vector<std::future<Result<Bitmap>>> pending;
+            auto start_page = [&](int index) {
+                pending.push_back(std::async(std::launch::async, [&, index] { return process_page(index); }));
+            };
+            auto take_page = [&](int index) -> Result<Bitmap> {
+                auto result = pending.front().get();
+                pending.erase(pending.begin());
+                if (result && index + page_threads < page_count) start_page(index + page_threads);
+                return result;
+            };
+            for (int i = 0; i < page_count && i < page_threads; i++) start_page(i);
             for (int i = 0; i < page_count; i++) {
                 if (stop.stop_requested()) { fail(2, cancelled_message()); return; }
                 events_.push(make_event(EventType::scan_progress, 0, gen, i + 1, progress_total, 0,
                                         "Processing " + request.pages[static_cast<size_t>(i)].path.filename().string()));
-                auto result = process_page(i);
+                auto result = take_page(i);
                 if (!result) {
                     const bool cancelled = result.status().code == Error::cancelled || stop.stop_requested();
                     fail(cancelled ? 2 : 1,

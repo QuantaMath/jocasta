@@ -21,6 +21,20 @@ bool parallel_for(size_t count, size_t strip, const std::function<void(size_t, s
 // Convenience overload using a strip size derived from the row count.
 bool parallel_rows(int rows, const std::function<void(int, int)>& body, std::stop_token stop = {});
 
+// Runs parallel_for/parallel_rows inline on this thread for its lifetime. Batch
+// work that already fans out across images must not fan out inside each image
+// too, or a four-image batch would ask for four times the budget in threads.
+class SerialScope {
+public:
+    SerialScope();
+    ~SerialScope();
+    SerialScope(const SerialScope&) = delete;
+    SerialScope& operator=(const SerialScope&) = delete;
+};
+
+// True when the calling thread is inside a SerialScope.
+bool on_serial_thread();
+
 // Process-wide limits. `set_thread_budget(n)` is called once at startup with
 // the machine's usable core count; the memory governor blocks a reservation
 // until enough of the budget is free.

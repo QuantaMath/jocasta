@@ -6,6 +6,7 @@
 #include <cmath>
 #include <vector>
 
+#include "imaging/autoedit.h"
 #include "imaging/filters.h"
 #include "imaging/shadow.h"
 #include "jobs/parallel.h"
@@ -365,12 +366,16 @@ Status process_image(Bitmap& bitmap, const ImageOps& ops, std::stop_token stop,
     // brightness, crop. The quad straightens a photographed page first, so
     // every later step and every normalized rect sees the page upright.
     if (ops.flip_horizontal || ops.flip_vertical) flip_image(bitmap, ops.flip_horizontal, ops.flip_vertical);
-    if (ops.has_quad()) {
+    // The quad and the residual text angle land in one resample. Two passes
+    // would soften the page twice, and the second one interpolates pixels that
+    // were just interpolated.
+    if (ops.has_quad() && ops.deskew_degrees != 0.0f) {
+        auto straight = warp_page(bitmap, ops.quad, ops.deskew_degrees, stop);
+        if (!straight) return straight.status();
+        bitmap = std::move(*straight);
+    } else if (ops.has_quad()) {
         if (auto st = warp_quad(bitmap, ops.quad); !st) return st;
-    }
-    // Residual text angle from auto page: a fine rotation after the corners so
-    // the deskew sees the upright page.
-    if (ops.deskew_degrees != 0.0f) {
+    } else if (ops.deskew_degrees != 0.0f) {
         if (auto st = rotate_fine(bitmap, ops.deskew_degrees); !st) return st;
     }
     if (ops.has_region()) {

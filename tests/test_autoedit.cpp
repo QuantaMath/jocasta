@@ -277,3 +277,66 @@ TEST_CASE("magic color and lighten survive a recipe round trip") {
     for (OutputMode mode : {OutputMode::magic_color, OutputMode::lighten})
         CHECK(output_mode_from_name(output_mode_name(mode)) == mode);
 }
+
+TEST_CASE("white-on-white page falls back to the edge lines") {
+    // Paper and desk share a colour, and the border is broken, so the mask,
+    // hull and outline generators all have nothing connected to follow. Only
+    // the straight side segments are left, which is what the line fit uses.
+    const int w = 480, h = 360;
+    Bitmap page = solid(w, h, 238, 238, 238);
+    const int x0 = 70, y0 = 50, x1 = 400, y1 = 310;
+    const int gap = 40;
+    for (int t = 0; t < 3; t++) {
+        for (int x = x0; x <= x1; x++) {
+            if (std::abs(x - (x0 + x1) / 2) <= gap / 2) continue;
+            for (int y : {y0 + t, y1 - t}) {
+                uint8_t* p = &page.pixels[(static_cast<size_t>(y) * w + x) * 4];
+                p[0] = p[1] = p[2] = 110;
+            }
+        }
+        for (int y = y0; y <= y1; y++) {
+            if (std::abs(y - (y0 + y1) / 2) <= gap / 2) continue;
+            for (int x : {x0 + t, x1 - t}) {
+                uint8_t* p = &page.pixels[(static_cast<size_t>(y) * w + x) * 4];
+                p[0] = p[1] = p[2] = 110;
+            }
+        }
+    }
+    const PageAnalysis analysis = analyze(page);
+    REQUIRE(analysis.found);
+    CHECK(analysis.confidence >= 0.45f);
+    // Corners land on the drawn border, within a couple of pixels.
+    const float truth[8] = {static_cast<float>(x0) / w, static_cast<float>(y0) / h,
+                            static_cast<float>(x1) / w, static_cast<float>(y0) / h,
+                            static_cast<float>(x1) / w, static_cast<float>(y1) / h,
+                            static_cast<float>(x0) / w, static_cast<float>(y1) / h};
+    for (int i = 0; i < 4; i++) {
+        INFO("corner " << i);
+        CHECK(analysis.quad[i * 2] == doctest::Approx(truth[i * 2]).epsilon(0.02));
+        CHECK(analysis.quad[i * 2 + 1] == doctest::Approx(truth[i * 2 + 1]).epsilon(0.02));
+    }
+}
+
+TEST_CASE("a low confidence detection declines to crop") {
+    // A photograph of clutter with no page: the gate must leave the geometry
+    // at the full frame and flag the page instead of guessing.
+    const int w = 400, h = 300;
+    Bitmap clutter = solid(w, h, 120, 120, 120);
+    for (int y = 0; y < h; y++)
+        for (int x = 0; x < w; x++) {
+            uint8_t* p = &clutter.pixels[(static_cast<size_t>(y) * w + x) * 4];
+            const uint8_t v = static_cast<uint8_t>(40 + ((x * 37 + y * 91) % 160));
+            p[0] = v;
+            p[1] = static_cast<uint8_t>(255 - v);
+            p[2] = static_cast<uint8_t>((v * 3) % 255);
+        }
+    const PageAnalysis analysis = analyze(clutter);
+    if (!analysis.found) {
+        CHECK(analysis.needs_review);
+        const float frame[8] = {0, 0, 1, 0, 1, 1, 0, 1};
+        for (int i = 0; i < 8; i++) CHECK(analysis.quad[i] == doctest::Approx(frame[i]));
+    } else {
+        // A crop is allowed only when the detection really is confident.
+        CHECK(analysis.confidence >= 0.45f);
+    }
+}

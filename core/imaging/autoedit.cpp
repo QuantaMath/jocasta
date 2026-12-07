@@ -31,6 +31,131 @@ Bitmap to_bitmap(const cv::Mat& mat) {
     return out;
 }
 
+// A page side as a line through a point with a unit direction, from cv::fitLine.
+struct SideLine {
+    double px = 0, py = 0, dx = 1, dy = 0;
+    double weight = 0;   // total length of the segments that voted for it
+};
+
+bool intersect(const SideLine& a, const SideLine& b, double& x, double& y) {
+    const double det = a.dx * b.dy - a.dy * b.dx;
+    if (std::abs(det) < 1e-6) return false;
+    const double t = ((b.px - a.px) * b.dy - (b.py - a.py) * b.dx) / det;
+    x = a.px + a.dx * t;
+    y = a.py + a.dy * t;
+    return true;
+}
+
+// Fits one line to a set of segments. cv::fitLine minimises the perpendicular
+// distance, which is what a page side needs: a long side must not dominate
+// just because its segments are longer.
+SideLine fit_line(const std::vector<cv::Vec4i>& segments) {
+    SideLine line;
+    if (segments.empty()) return line;
+    std::vector<cv::Point2f> points;
+    points.reserve(segments.size() * 2);
+    for (const cv::Vec4i& s : segments) {
+        points.emplace_back(static_cast<float>(s[0]), static_cast<float>(s[1]));
+        points.emplace_back(static_cast<float>(s[2]), static_cast<float>(s[3]));
+        line.weight += std::hypot(s[2] - s[0], s[3] - s[1]);
+    }
+    cv::Vec4f fitted;
+    cv::fitLine(points, fitted, cv::DIST_L2, 0, 0.01, 0.01);
+    line.px = fitted[2];
+    line.py = fitted[3];
+    line.dx = fitted[0];
+    line.dy = fitted[1];
+    return line;
+}
+
+// The fallback page detector: Canny edges, Hough segments, then one line per
+// page side. A page whose paper and desk have the same colour still has an
+// edge, which is exactly the case the mask and hull generators miss. The four
+// side lines intersect at sub-pixel corners. Returns false when the segments
+// do not describe a page.
+bool detect_by_lines(const Bitmap& work, float (&quad)[8], float& confidence) {
+    cv::Mat gray;
+    cv::cvtColor(view(work), gray, cv::COLOR_RGBA2GRAY);
+    cv::GaussianBlur(gray, gray, cv::Size(5, 5), 0);
+    // Canny's thresholds follow the image, because a fixed pair misses the low
+    // contrast edge of white paper on a white desk. A quarter of the median
+    // keeps noise out while still catching a faint border.
+    cv::Scalar mean, deviation;
+    cv::meanStdDev(gray, mean, deviation);
+    const double high = std::max(24.0, mean[0] * 0.42);
+    cv::Mat edges;
+    cv::Canny(gray, edges, high * 0.4, high);
+    const double min_len = 0.18 * std::min(gray.cols, gray.rows);
+    std::vector<cv::Vec4i> segments;
+    cv::HoughLinesP(edges, segments, 1, CV_PI / 180.0, 45, min_len, 12);
+    if (segments.size() < 4) return false;
+
+    // Two orientation families: a page side is either nearer horizontal or
+    // nearer vertical, whatever the page rotation inside the frame.
+    std::vector<cv::Vec4i> horizontal, vertical;
+    for (const cv::Vec4i& s : segments) {
+        const double ax = std::abs(s[2] - s[0]), ay = std::abs(s[3] - s[1]);
+        if (ax >= ay) horizontal.push_back(s);
+        else vertical.push_back(s);
+    }
+    if (horizontal.size() < 2 || vertical.size() < 2) return false;
+
+    // Split each family into the two sides by their position along the normal.
+    // Splitting by count would drop a third segment from one side into the
+    // other whenever Hough finds an extra line, so the split sits halfway
+    // between the outermost two.
+    auto split_sides = [](std::vector<cv::Vec4i>& family, std::vector<cv::Vec4i>& first,
+                          std::vector<cv::Vec4i>& second) {
+        auto offset = [](const cv::Vec4i& s) {
+            const double ax = std::abs(s[2] - s[0]), ay = std::abs(s[3] - s[1]);
+            return ax >= ay ? (s[1] + s[3]) * 0.5 : (s[0] + s[2]) * 0.5;
+        };
+        double low = 1e18, high = -1e18;
+        for (const cv::Vec4i& s : family) {
+            low = std::min(low, offset(s));
+            high = std::max(high, offset(s));
+        }
+        const double split = (low + high) * 0.5;
+        for (const cv::Vec4i& s : family) (offset(s) <= split ? first : second).push_back(s);
+    };
+    std::vector<cv::Vec4i> top, bottom, left, right;
+    split_sides(horizontal, top, bottom);
+    split_sides(vertical, left, right);
+
+    const SideLine lines[4] = {fit_line(top), fit_line(right), fit_line(bottom), fit_line(left)};
+    // Adjacent sides must meet at a real corner: parallel lines mean the
+    // segments belong to text rows or a table, not a page. Corners are emitted
+    // top-left first, the order every other quad in the app uses.
+    double xs[4], ys[4];
+    for (int i = 0; i < 4; i++) {
+        if (!intersect(lines[(i + 3) % 4], lines[i], xs[i], ys[i])) return false;
+    }
+    const double w = work.width, h = work.height;
+    float corners[8];
+    for (int i = 0; i < 4; i++) {
+        if (!std::isfinite(xs[i]) || !std::isfinite(ys[i])) return false;
+        corners[i * 2] = static_cast<float>(xs[i] / w);
+        corners[i * 2 + 1] = static_cast<float>(ys[i] / h);
+    }
+    if (!quad_is_valid(corners, 0.12f)) return false;
+    if (quad_area(corners) > 0.995f) return false;
+    std::copy(corners, corners + 8, quad);
+    // Confidence is the share of each page side the segments cover. A table
+    // inside a page leaves whole sides unaccounted for and stays below the
+    // gate; a page whose four sides are found scores near 1.
+    double coverage = 0;
+    for (int i = 0; i < 4; i++) {
+        const int j = (i + 1) % 4;
+        const double side = std::hypot(xs[j] - xs[i], ys[j] - ys[i]);
+        if (side < 8) return false;
+        const double seen = lines[i].weight / side;
+        if (seen < 0.2) return false;
+        coverage += std::min(1.0, seen);
+    }
+    confidence = static_cast<float>(coverage / 4.0);
+    return true;
+}
+
 }  // namespace
 
 Result<Bitmap> warp_page(const Bitmap& source, const float (&quad)[8], float deskew_deg, std::stop_token stop) {
@@ -116,6 +241,20 @@ PageAnalysis analyze(const Bitmap& proxy, const AnalyzeOptions& options) {
     if (detected.filled_frame) {
         quad_full_frame(result.quad);
         result.found = false;
+    }
+    // The mask and hull generators both need a colour difference between paper
+    // and desk. White-on-white has none, so when they fail the sides come from
+    // the edge segments instead.
+    if (!result.found) {
+        float line_quad[8], line_confidence = 0;
+        if (detect_by_lines(work, line_quad, line_confidence) &&
+            line_confidence >= options.min_confidence) {
+            std::copy(line_quad, line_quad + 8, result.quad);
+            result.confidence = line_confidence;
+            result.found = true;
+            result.needs_review = false;
+            result.skew_deg = options.max_skew_deg > 0 ? detect_skew(work, options.max_skew_deg) : 0.0f;
+        }
     }
     // The gain map is estimated once, here, at a fixed working size. Its
     // normalized coordinates make it valid for the full-resolution render.

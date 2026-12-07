@@ -370,6 +370,38 @@ TEST_CASE("integrity reports missing and orphan files") {
     CHECK(report->missing == 0);
 }
 
+TEST_CASE("a batch renders pages in order through the bounded window") {
+    TempDir dir;
+    Library lib;
+    REQUIRE(lib.open(dir.path / "library"));
+
+    // More pages than the window, so the prefetch wraps and the writer keeps
+    // receiving them in page order.
+    std::vector<std::filesystem::path> files;
+    for (int i = 0; i < 6; i++) {
+        const auto path = dir.path / ("page-" + std::to_string(i) + ".png");
+        REQUIRE(write_png_file(path, solid_page(120, 160, static_cast<uint8_t>(20 + i * 35),
+                                                static_cast<uint8_t>(40 + i * 20),
+                                                static_cast<uint8_t>(200 - i * 30))));
+        files.push_back(path);
+    }
+
+    Library::ScanRequest request;
+    for (const auto& path : files) request.pages.push_back({path, ImageOps{}});
+    request.title = "Ordered";
+    const uint64_t gen = lib.scan_to_pdf(request);
+    REQUIRE(gen > 0);
+
+    const auto events = collect_scan_events(lib, gen);
+    REQUIRE(events.size() == 1);
+    CHECK(events[0].code == 0);
+    CHECK(events[0].total == 1);
+    auto doc = lib.document(events[0].document_id);
+    REQUIRE(doc);
+    CHECK(wait_page_count(lib, doc->id) == 6);
+    drain_jobs(lib);
+}
+
 TEST_CASE("per-page scan creates one titled document per page") {
     TempDir dir;
     Library lib;

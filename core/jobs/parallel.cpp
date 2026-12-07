@@ -22,6 +22,14 @@ int detect_threads() {
 
 }  // namespace
 
+namespace {
+thread_local int g_serial_depth = 0;
+}
+
+SerialScope::SerialScope() { g_serial_depth++; }
+SerialScope::~SerialScope() { g_serial_depth--; }
+bool on_serial_thread() { return g_serial_depth > 0; }
+
 void set_thread_budget(int workers) { g_thread_budget = std::clamp(workers, 1, 64); }
 
 int thread_budget() {
@@ -35,7 +43,7 @@ bool parallel_for(size_t count, size_t strip, const std::function<void(size_t, s
     if (count == 0) return true;
     if (strip == 0) strip = count;
     const size_t tiles = (count + strip - 1) / strip;
-    if (tiles == 1) {
+    if (tiles == 1 || g_serial_depth > 0) {
         if (stop.stop_requested()) return false;
         body(0, count);
         return true;
