@@ -33,6 +33,12 @@ typedef struct page_tex {
     uint64_t used;
 } page_tex;
 
+typedef struct tag_autocomplete {
+    char query[256];
+    char pending[96];     /* text typed but not yet committed to the CSV */
+    bool reset;           /* clear leftover text on the next draw */
+} tag_autocomplete;
+
 typedef struct doc_tab {
     jn_id doc_id;
     char title[256];
@@ -77,6 +83,7 @@ typedef struct doc_tab {
     int m_revision;        /* 0 = showing the original */
     bool show_original;    /* viewer override for an edited document */
     bool reopen;           /* the render changed: reopen the view before drawing */
+    tag_autocomplete tag_auto;
 } doc_tab;
 
 typedef struct thumb_entry {
@@ -85,12 +92,6 @@ typedef struct thumb_entry {
     int w, h;
     uint64_t used;
 } thumb_entry;
-
-typedef struct tag_autocomplete {
-    char query[256];
-    char pending[96];     /* text typed but not yet committed to the CSV */
-    bool reset;           /* clear leftover text on the next draw */
-} tag_autocomplete;
 
 typedef struct undo_entry {
     int kind;             /* 1 trash, 2 tags, 3 category */

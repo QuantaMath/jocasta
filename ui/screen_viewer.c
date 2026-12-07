@@ -91,6 +91,8 @@ static void viewer_details_draw(cui_ctx *ui, app *a, doc_tab *t) {
             snprintf(t->m_added, sizeof t->m_added, "%s", doc.added_at);
             t->meta_loaded = true;
             t->meta_dirty = 0;
+            memset(&t->tag_auto, 0, sizeof t->tag_auto);
+            t->tag_auto.reset = true;
         } else {
             t->meta_failed = true;
         }
@@ -168,10 +170,10 @@ static void viewer_details_draw(cui_ctx *ui, app *a, doc_tab *t) {
                 }
             }
 
-            r = cui_input(ui, "vd-tags", t->m_tags, sizeof t->m_tags, .label = T("Tags"),
-                          .hint = T("Separate tags with commas"));
-            if (r & CUI_CHANGED) t->meta_dirty |= 8u;
-            if ((r & (CUI_SUBMITTED | CUI_BLURRED)) && (t->meta_dirty & 8u)) {
+            /* Same autocomplete as the edit dialog: chips commit on comma or
+             * Enter, and the suggestions come from the library tag list. */
+            if (tag_autocomplete_draw(ui, a, "vd", &t->tag_auto, t->m_tags, sizeof t->m_tags,
+                                      "Tags")) {
                 const char *tags[32];
                 int n = 0;
                 app_split_tags(t->m_tags, tags, &n);

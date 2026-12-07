@@ -348,7 +348,7 @@ static bool cui__button_impl(cui_ctx *ui, cui_id id, const char *label, const ch
     if (!o) o = &d;
     bool disabled = o->disabled || cui_is_disabled(ui);
     cui_push_disabled(ui, disabled);
-    cui_interact r = cui__interact(ui, id, CUI_IF_FOCUSABLE);
+    cui_interact r = cui__interact(ui, id, o->keep_focus ? CUI_IF_KEEP_FOCUS : CUI_IF_FOCUSABLE);
     cui_pop_disabled(ui);
     /* untouched buttons (most of a long list) keep no state */
     cui__btn_state rest;
@@ -402,7 +402,7 @@ static bool cui__button_impl(cui_ctx *ui, cui_id id, const char *label, const ch
         n->paint = cui__paint_sheen;
         n->paint_data = k;
     }
-    cui__mark_interactive(ui, i, CUI_IF_FOCUSABLE);
+    cui__mark_interactive(ui, i, o->keep_focus ? CUI_IF_KEEP_FOCUS : CUI_IF_FOCUSABLE);
     if (r.hovered) cui__set_cursor(ui, CUI_CURSOR_HAND);
     if (disabled && ui->hot == id) cui__set_cursor(ui, CUI_CURSOR_NOT_ALLOWED);
     cui__open(ui, i);

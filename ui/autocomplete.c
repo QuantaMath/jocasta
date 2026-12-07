@@ -57,16 +57,21 @@ bool tag_autocomplete_draw(cui_ctx *ui, app *a, const char *id, tag_autocomplete
     }
 
     if (matches == 0 && exact) return changed;
+    /* Suggestion chips keep keyboard focus in the field: taking it would blur
+     * the field first, commit the typed prefix, and clear the very list the
+     * click was aimed at. */
     cui_row(ui, .gap = 6, .wrap = true, .width = CUI_FILL) {
         for (int i = 0; i < matches; i++) {
-            if (cui_button(ui, names[i], .size = CUI_SIZE_SM, .variant = CUI_BUTTON_OUTLINE)) {
+            if (cui_button(ui, names[i], .size = CUI_SIZE_SM, .variant = CUI_BUTTON_OUTLINE,
+                           .keep_focus = true)) {
                 changed |= cui_tag_input_accept(ui, input_id, buf, cap, names[i]);
             }
         }
         if (!exact && !tag_selected(buf, normalized)) {
             char create[300];
             snprintf(create, sizeof create, "%s «%s»", i18n_tr("Create"), state->query);
-            if (cui_button(ui, create, .size = CUI_SIZE_SM, .variant = CUI_BUTTON_GHOST)) {
+            if (cui_button(ui, create, .size = CUI_SIZE_SM, .variant = CUI_BUTTON_GHOST,
+                           .keep_focus = true)) {
                 changed |= cui_tag_input_accept(ui, input_id, buf, cap, state->query);
             }
         }
