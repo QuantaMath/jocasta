@@ -1,0 +1,14 @@
+Category rename and delete, merged from feat/category-rename-delete.
+
+Rename changes only the name column, so documents and child categories stay
+attached by stable id. Delete runs in one BEGIN IMMEDIATE transaction:
+documents (any status) move to the parent category or to Uncategorized, child
+categories move up one level with case-insensitive sibling names made unique
+(" (2)", " (3)"), then the row is removed. A failure rolls back with nothing
+half-applied. "Uncategorized" is reserved and cannot be created, renamed or
+deleted. The same Library calls back the GUI (sidebar right-click) and the CLI
+(category list|rename|delete, --yes to confirm).
+
+Tests: 248/248 in jocasta_tests, plus seven new repo cases and facade
+coverage. GUI exercised under Xvfb; CLI exercised against a temp library.
+No image-editing files or CMakeLists changes.
