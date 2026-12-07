@@ -192,6 +192,15 @@ typedef struct app {
     char newcat_name[256];
     jn_id newcat_parent;
 
+    /* Category rename / delete. One dialog at a time; the id names its target. */
+    jn_id cat_ctx;        /* sidebar category owning the context menu, 0 for none */
+    bool dlg_cat_rename;
+    jn_id cat_rename_id;
+    char cat_rename_name[256];
+    bool dlg_cat_delete;
+    jn_id cat_delete_id;
+    jn_category_impact cat_impact;
+
     bool dlg_settings;
     bool set_move;
     int set_thumb;
@@ -450,6 +459,8 @@ void storage_draw(cui_ctx *ui, app *a);
 /* dialogs.c ---------------------------------------------------------------- */
 void dialogs_draw(cui_ctx *ui, app *a);
 void dialog_open_edit(app *a, jn_id id);
+void dialog_open_category_rename(app *a, jn_id id);
+void dialog_open_category_delete(app *a, jn_id id);
 void dialog_open_bulk(app *a);
 void dialog_open_rules(app *a);
 void dialog_open_integrity(app *a);

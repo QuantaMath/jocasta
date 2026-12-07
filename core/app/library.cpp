@@ -653,14 +653,25 @@ Status Library::create_category(std::string_view name, std::optional<int64_t> pa
     return {};
 }
 
+Result<CategoryImpact> Library::category_impact(int64_t id) {
+    if (!repo_) return Status::error(Error::conflict, "library is not open");
+    return repo_->category_impact(id);
+}
+
 Status Library::rename_category(int64_t id, std::string_view name) {
     if (!repo_) return Status::error(Error::conflict, "library is not open");
-    return repo_->rename_category(id, name);
+    auto st = repo_->rename_category(id, name);
+    if (st) repo_->audit("category-rename", 0, std::string(name));
+    return st;
 }
 
 Status Library::delete_category(int64_t id) {
     if (!repo_) return Status::error(Error::conflict, "library is not open");
-    return repo_->delete_category(id);
+    // Capture the label before the row goes, so the audit entry names it.
+    auto before = repo_->category_impact(id);
+    auto st = repo_->delete_category(id);
+    if (st && before) repo_->audit("category-delete", 0, before->name);
+    return st;
 }
 
 Status Library::ensure_tag(std::string_view name, int64_t* out_id) {

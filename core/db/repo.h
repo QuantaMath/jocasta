@@ -66,6 +66,18 @@ struct Category {
     int document_count = 0;
 };
 
+// What deleting one category would move, for the confirmation a caller shows
+// before it calls delete_category().
+struct CategoryImpact {
+    int64_t id = 0;
+    std::optional<int64_t> parent_id;
+    std::string name;
+    std::string destination_name;  // empty means Uncategorized
+    int document_count = 0;        // every document that will move, any status
+    int child_count = 0;           // direct children that will move up
+    bool system = false;           // reserved: cannot be renamed or deleted
+};
+
 struct Tag {
     int64_t id = 0;
     std::string name;
@@ -207,6 +219,7 @@ public:
     }
 
     virtual Result<std::vector<Category>> categories() = 0;
+    virtual Result<CategoryImpact> category_impact(int64_t id) = 0;
     virtual Result<int64_t> create_category(std::string_view name, std::optional<int64_t> parent) = 0;
     virtual Status rename_category(int64_t id, std::string_view name) = 0;
     virtual Status delete_category(int64_t id) = 0;

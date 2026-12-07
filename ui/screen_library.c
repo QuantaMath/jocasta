@@ -234,6 +234,24 @@ static void sidebar_draw(cui_ctx *ui, app *a) {
                 a->offset = 0;
                 app_trigger_search(a);
             }
+            /* Right click opens Rename/Delete for this category. */
+            if (a->cat_ctx == a->cats[i].id) {
+                if (!cui_context_menu_begin(ui, "catctx")) a->cat_ctx = 0;
+                else {
+                    if (cui_menu_item(ui, "Rename…", .icon = CUI_ICON_PENCIL))
+                        dialog_open_category_rename(a, a->cats[i].id);
+                    if (cui_menu_item(ui, "Delete…", .icon = CUI_ICON_TRASH_2, .danger = true))
+                        dialog_open_category_delete(a, a->cats[i].id);
+                    cui_context_menu_end(ui);
+                }
+            } else if (a->cat_ctx == 0 && cui_context_menu_begin(ui, "catctx")) {
+                a->cat_ctx = a->cats[i].id;
+                if (cui_menu_item(ui, "Rename…", .icon = CUI_ICON_PENCIL))
+                    dialog_open_category_rename(a, a->cats[i].id);
+                if (cui_menu_item(ui, "Delete…", .icon = CUI_ICON_TRASH_2, .danger = true))
+                    dialog_open_category_delete(a, a->cats[i].id);
+                cui_context_menu_end(ui);
+            }
             if (a->ncat_rects < JN_MAX_CATS) {
                 a->cat_rects[a->ncat_rects] = cui_last_rect(ui);
                 a->cat_ids[a->ncat_rects] = a->cats[i].id;

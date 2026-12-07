@@ -277,6 +277,188 @@ TEST_CASE("category names are unique case-insensitively on create and rename") {
     CHECK(renamed);
 }
 
+TEST_CASE("rename keeps documents and validates the name") {
+    TempDir dir;
+    auto repo = make_sqlite_repo();
+    REQUIRE(repo->open(dir.path / "library.db"));
+    auto finance = repo->create_category("Finance", std::nullopt);
+    REQUIRE(finance);
+    auto child = repo->create_category("Invoices", *finance);
+    REQUIRE(child);
+    Document d = make_doc(sha('a'), "Invoice March");
+    auto doc = repo->insert_document(d, DocText{}, {});
+    REQUIRE(doc);
+    REQUIRE(repo->set_category(*doc, *finance));
+
+    REQUIRE(repo->rename_category(*finance, "  Money  "));
+    auto renamed = repo->get_document(*doc);
+    REQUIRE(renamed);
+    CHECK(*renamed->category_id == *finance);
+    auto cats = repo->categories();
+    REQUIRE(cats);
+    for (const auto& c : *cats) {
+        if (c.id == *finance) CHECK(c.name == "Money");
+        if (c.id == *child) CHECK(c.parent_id == *finance);
+    }
+
+    CHECK_FALSE(repo->rename_category(*finance, "   "));
+    CHECK_FALSE(repo->rename_category(9999, "Whatever"));
+    CHECK(repo->rename_category(*finance, "Finance"));
+}
+
+TEST_CASE("deleting a category moves documents to its parent") {
+    TempDir dir;
+    auto repo = make_sqlite_repo();
+    REQUIRE(repo->open(dir.path / "library.db"));
+    auto finance = repo->create_category("Finance", std::nullopt);
+    REQUIRE(finance);
+    auto invoices = repo->create_category("Invoices", *finance);
+    REQUIRE(invoices);
+    auto receipts = repo->create_category("Receipts", *invoices);
+    REQUIRE(receipts);
+
+    Document a = make_doc(sha('a'), "March");
+    Document b = make_doc(sha('b'), "April");
+    auto doc_a = repo->insert_document(a, DocText{}, {});
+    auto doc_b = repo->insert_document(b, DocText{}, {});
+    REQUIRE(doc_a);
+    REQUIRE(doc_b);
+    REQUIRE(repo->set_category(*doc_a, *invoices));
+    REQUIRE(repo->set_category(*doc_b, *invoices));
+    REQUIRE(repo->set_status(*doc_b, "trashed"));
+
+    auto impact = repo->category_impact(*invoices);
+    REQUIRE(impact);
+    CHECK(impact->parent_id == *finance);
+    CHECK(impact->destination_name == "Finance");
+    CHECK(impact->document_count == 2);   // trashed documents move too
+    CHECK(impact->child_count == 1);
+
+    REQUIRE(repo->delete_category(*invoices));
+    auto after_a = repo->get_document(*doc_a);
+    auto after_b = repo->get_document(*doc_b);
+    REQUIRE(after_a);
+    REQUIRE(after_b);
+    CHECK(after_a->category_id == *finance);
+    CHECK(after_b->category_id == *finance);
+
+    auto cats = repo->categories();
+    REQUIRE(cats);
+    CHECK(cats->size() == 2);
+    for (const auto& c : *cats)
+        if (c.id == *receipts) CHECK(c.parent_id == *finance);
+}
+
+TEST_CASE("deleting a root category moves documents to Uncategorized") {
+    TempDir dir;
+    auto repo = make_sqlite_repo();
+    REQUIRE(repo->open(dir.path / "library.db"));
+    auto finance = repo->create_category("Finance", std::nullopt);
+    REQUIRE(finance);
+    auto child = repo->create_category("Invoices", *finance);
+    REQUIRE(child);
+    Document d = make_doc(sha('a'), "March");
+    auto doc = repo->insert_document(d, DocText{}, {});
+    REQUIRE(doc);
+    REQUIRE(repo->set_category(*doc, *finance));
+
+    auto impact = repo->category_impact(*finance);
+    REQUIRE(impact);
+    CHECK_FALSE(impact->parent_id.has_value());
+    CHECK(impact->destination_name.empty());
+
+    REQUIRE(repo->delete_category(*finance));
+    auto after = repo->get_document(*doc);
+    REQUIRE(after);
+    CHECK_FALSE(after->category_id.has_value());
+    auto cats = repo->categories();
+    REQUIRE(cats);
+    REQUIRE(cats->size() == 1);
+    CHECK(cats->front().id == *child);
+    CHECK_FALSE(cats->front().parent_id.has_value());
+}
+
+TEST_CASE("deleting a category renames a child that clashes with a sibling") {
+    TempDir dir;
+    auto repo = make_sqlite_repo();
+    REQUIRE(repo->open(dir.path / "library.db"));
+    auto finance = repo->create_category("Finance", std::nullopt);
+    REQUIRE(finance);
+    auto archive = repo->create_category("Archive", *finance);
+    REQUIRE(archive);
+    auto moved = repo->create_category("Archive", *finance);
+    REQUIRE_FALSE(moved);   // same parent already has it
+    auto inbox = repo->create_category("Inbox", *finance);
+    REQUIRE(inbox);
+    auto duplicate = repo->create_category("Archive", *inbox);
+    REQUIRE(duplicate);
+
+    REQUIRE(repo->delete_category(*inbox));
+    auto cats = repo->categories();
+    REQUIRE(cats);
+    std::string nested;
+    std::optional<int64_t> nested_parent;
+    for (const auto& c : *cats)
+        if (c.id == *duplicate) { nested = c.name; nested_parent = c.parent_id; }
+    CHECK(nested == "Archive (2)");
+    CHECK(nested_parent == *finance);
+    CHECK(cats->size() == 3);
+}
+
+TEST_CASE("the Uncategorized label is a protected category name") {
+    TempDir dir;
+    auto repo = make_sqlite_repo();
+    REQUIRE(repo->open(dir.path / "library.db"));
+    CHECK_FALSE(repo->create_category("Uncategorized", std::nullopt));
+    CHECK_FALSE(repo->create_category("  UNCATEGORIZED ", std::nullopt));
+    auto finance = repo->create_category("Finance", std::nullopt);
+    REQUIRE(finance);
+    CHECK_FALSE(repo->rename_category(*finance, "uncategorized"));
+    CHECK(repo->create_category("Uncategorized notes", std::nullopt));   // only the exact label is reserved
+}
+
+TEST_CASE("a failed category delete leaves everything in place") {
+    TempDir dir;
+    auto repo = make_sqlite_repo();
+    REQUIRE(repo->open(dir.path / "library.db"));
+    auto finance = repo->create_category("Finance", std::nullopt);
+    REQUIRE(finance);
+    auto invoices = repo->create_category("Invoices", *finance);
+    REQUIRE(invoices);
+    auto receipts = repo->create_category("Receipts", *invoices);
+    REQUIRE(receipts);
+    Document d = make_doc(sha('a'), "March");
+    auto doc = repo->insert_document(d, DocText{}, {});
+    REQUIRE(doc);
+    REQUIRE(repo->set_category(*doc, *invoices));
+
+    // A trigger on the row delete makes the last step fail after the
+    // document and child moves have already run inside the transaction.
+    sqlite3* other = nullptr;
+    REQUIRE(sqlite3_open((dir.path / "library.db").c_str(), &other) == SQLITE_OK);
+    REQUIRE(sqlite3_exec(other,
+                         "CREATE TRIGGER block_category_delete BEFORE DELETE ON categories "
+                         "BEGIN SELECT RAISE(ABORT, 'blocked'); END",
+                         nullptr, nullptr, nullptr) == SQLITE_OK);
+
+    CHECK_FALSE(repo->delete_category(*invoices));
+    auto still = repo->get_document(*doc);
+    REQUIRE(still);
+    CHECK(still->category_id == *invoices);
+    auto cats = repo->categories();
+    REQUIRE(cats);
+    CHECK(cats->size() == 3);
+    for (const auto& c : *cats)
+        if (c.id == *receipts) CHECK(c.parent_id == *invoices);
+
+    REQUIRE(sqlite3_exec(other, "DROP TRIGGER block_category_delete", nullptr, nullptr, nullptr) == SQLITE_OK);
+    sqlite3_close(other);
+    REQUIRE(repo->delete_category(*invoices));
+    auto moved = repo->get_document(*doc);
+    REQUIRE(moved);
+    CHECK(moved->category_id == *finance);
+}
+
 TEST_CASE("tag matches rank above body matches") {
     TempDir dir;
     auto repo = make_sqlite_repo();

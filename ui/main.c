@@ -158,7 +158,8 @@ static void handle_events(app *a) {
 }
 
 static bool any_dialog_open(const app *a) {
-    return a->dlg_edit || a->dlg_bulk || a->dlg_newcat || a->dlg_settings || a->dlg_help ||
+    return a->dlg_edit || a->dlg_bulk || a->dlg_newcat || a->dlg_cat_rename || a->dlg_cat_delete ||
+           a->dlg_settings || a->dlg_help ||
            a->dlg_rules || a->dlg_integrity || a->dlg_audit || a->dlg_about || a->dlg_print ||
            a->dlg_scan || a->palette_open;
 }

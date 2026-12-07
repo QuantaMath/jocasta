@@ -954,6 +954,21 @@ jn_status jn_delete_category(jn_lib* lib, jn_id id) {
                : make_status(Status::error(Error::conflict, "library is not open"));
 }
 
+jn_status jn_category_delete_impact(jn_lib* lib, jn_id id, jn_category_impact* out) {
+    if (!lib || !out) return make_status(Status::error(Error::invalid_argument, "bad impact request"));
+    auto impact = lib->lib.category_impact(id);
+    if (!impact) return make_status(impact.status());
+    std::memset(out, 0, sizeof *out);
+    out->id = impact->id;
+    out->parent_id = impact->parent_id.value_or(0);
+    copy_str(out->name, sizeof out->name, impact->name);
+    copy_str(out->destination_name, sizeof out->destination_name, impact->destination_name);
+    out->document_count = impact->document_count;
+    out->child_count = impact->child_count;
+    out->system = impact->system ? 1 : 0;
+    return ok_status();
+}
+
 jn_status jn_list_tags(jn_lib* lib, jn_tag* out, int cap, int* count) {
     if (!lib || !out || !count) return make_status(Status::error(Error::invalid_argument, "bad list request"));
     auto tags = lib->lib.tags();

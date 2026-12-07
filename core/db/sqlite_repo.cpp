@@ -747,6 +747,8 @@ public:
         std::lock_guard lock(mu_);
         std::string clean = trim(name);
         if (clean.empty()) return Status::error(Error::invalid_argument, "category name is empty");
+        if (is_reserved_category_name(clean))
+            return Status::error(Error::invalid_argument, "category name is reserved");
         if (category_name_taken_locked(clean, parent, 0))
             return Status::error(Error::already_exists, "category already exists");
         Stmt st(db_, "INSERT INTO categories(parent_id,name) VALUES(?,?)");
@@ -757,18 +759,55 @@ public:
         return sqlite3_last_insert_rowid(db_);
     }
 
+    Result<CategoryImpact> category_impact(int64_t id) override {
+        std::lock_guard lock(read_mu_);
+        CategoryImpact out;
+        out.id = id;
+        {
+            Stmt cat(read_, "SELECT id,parent_id,name FROM categories WHERE id=?");
+            cat.integer(1, id);
+            if (cat.step() != SQLITE_ROW) return Status::error(Error::not_found, "category not found");
+            if (sqlite3_column_type(cat.get(), 1) != SQLITE_NULL)
+                out.parent_id = sqlite3_column_int64(cat.get(), 1);
+            out.name = col_text(cat.get(), 2);
+        }
+        out.system = is_reserved_category_name(out.name);
+        {
+            Stmt docs(read_, "SELECT count(*) FROM documents WHERE category_id=?");
+            docs.integer(1, id);
+            if (docs.step() == SQLITE_ROW) out.document_count = sqlite3_column_int(docs.get(), 0);
+        }
+        {
+            Stmt kids(read_, "SELECT count(*) FROM categories WHERE parent_id=?");
+            kids.integer(1, id);
+            if (kids.step() == SQLITE_ROW) out.child_count = sqlite3_column_int(kids.get(), 0);
+        }
+        if (out.parent_id) {
+            Stmt dest(read_, "SELECT name FROM categories WHERE id=?");
+            dest.integer(1, *out.parent_id);
+            if (dest.step() == SQLITE_ROW) out.destination_name = col_text(dest.get(), 0);
+        }
+        return out;
+    }
+
     Status rename_category(int64_t id, std::string_view name) override {
         std::lock_guard lock(mu_);
         std::string clean = trim(name);
         if (clean.empty()) return Status::error(Error::invalid_argument, "category name is empty");
+        if (is_reserved_category_name(clean))
+            return Status::error(Error::invalid_argument, "category name is reserved");
         std::optional<int64_t> parent;
+        std::string current;
         {
-            Stmt current(db_, "SELECT parent_id FROM categories WHERE id=?");
-            current.integer(1, id);
-            if (current.step() != SQLITE_ROW) return Status::error(Error::not_found, "category not found");
-            if (sqlite3_column_type(current.get(), 0) != SQLITE_NULL)
-                parent = sqlite3_column_int64(current.get(), 0);
+            Stmt row(db_, "SELECT parent_id,name FROM categories WHERE id=?");
+            row.integer(1, id);
+            if (row.step() != SQLITE_ROW) return Status::error(Error::not_found, "category not found");
+            if (sqlite3_column_type(row.get(), 0) != SQLITE_NULL)
+                parent = sqlite3_column_int64(row.get(), 0);
+            current = col_text(row.get(), 1);
         }
+        if (is_reserved_category_name(current))
+            return Status::error(Error::invalid_argument, "category name is reserved");
         if (category_name_taken_locked(clean, parent, id))
             return Status::error(Error::already_exists, "category already exists");
         Stmt st(db_, "UPDATE categories SET name=? WHERE id=?");
@@ -777,11 +816,74 @@ public:
         return st.step() == SQLITE_DONE ? Status{} : sqlite_status(db_, "rename category");
     }
 
+    // One transaction: documents move to the parent (NULL for a root category,
+    // which the UI shows as Uncategorized), children move up one level with
+    // sibling names kept unique, then the row goes. Any failure rolls back.
     Status delete_category(int64_t id) override {
         std::lock_guard lock(mu_);
-        Stmt st(db_, "DELETE FROM categories WHERE id=?");
-        st.integer(1, id);
-        return st.step() == SQLITE_DONE ? Status{} : sqlite_status(db_, "delete category");
+        if (auto st = begin(); !st) return st;
+        std::optional<int64_t> parent;
+        std::string name;
+        {
+            Stmt row(db_, "SELECT parent_id,name FROM categories WHERE id=?");
+            if (!row) return rollback(row.error());
+            row.integer(1, id);
+            if (row.step() != SQLITE_ROW) return rollback("category not found");
+            if (sqlite3_column_type(row.get(), 0) != SQLITE_NULL)
+                parent = sqlite3_column_int64(row.get(), 0);
+            name = col_text(row.get(), 1);
+        }
+        if (is_reserved_category_name(name)) return rollback("category name is reserved");
+
+        {
+            Stmt move(db_, "UPDATE documents SET category_id=?,modified_at=? WHERE category_id=?");
+            if (!move) return rollback(move.error());
+            move.opt_int(1, parent);
+            move.text(2, now_iso8601());
+            move.integer(3, id);
+            if (move.step() != SQLITE_DONE) return rollback(sqlite_errmsg());
+        }
+
+        // Sibling names under the destination, so moved children can be
+        // renamed apart. Stays in memory because the delete is one write.
+        std::set<std::string> taken;
+        {
+            Stmt sib(db_, "SELECT name FROM categories WHERE id<>? AND (parent_id IS ? OR parent_id = ?)");
+            if (!sib) return rollback(sib.error());
+            sib.integer(1, id);
+            sib.opt_int(2, parent);
+            sib.opt_int(3, parent);
+            while (sib.step() == SQLITE_ROW) taken.insert(ascii_fold(col_text(sib.get(), 0)));
+        }
+        struct MovedChild { int64_t id; std::string name; };
+        std::vector<MovedChild> children;
+        {
+            Stmt kids(db_, "SELECT id,name FROM categories WHERE parent_id=? ORDER BY sort_order, name COLLATE NOCASE");
+            if (!kids) return rollback(kids.error());
+            kids.integer(1, id);
+            while (kids.step() == SQLITE_ROW) children.push_back({sqlite3_column_int64(kids.get(), 0), col_text(kids.get(), 1)});
+        }
+        for (const auto& child : children) {
+            std::string final_name = child.name;
+            std::string folded = ascii_fold(final_name);
+            for (int n = 2; taken.count(folded); n++) {
+                final_name = child.name + " (" + std::to_string(n) + ")";
+                folded = ascii_fold(final_name);
+            }
+            taken.insert(folded);
+            Stmt up(db_, "UPDATE categories SET parent_id=?,name=? WHERE id=?");
+            if (!up) return rollback(up.error());
+            up.opt_int(1, parent);
+            up.text(2, final_name);
+            up.integer(3, child.id);
+            if (up.step() != SQLITE_DONE) return rollback(sqlite_errmsg());
+        }
+
+        Stmt del(db_, "DELETE FROM categories WHERE id=?");
+        if (!del) return rollback(del.error());
+        del.integer(1, id);
+        if (del.step() != SQLITE_DONE) return rollback(sqlite_errmsg());
+        return commit();
     }
 
     Status set_category(int64_t document_id, std::optional<int64_t> category_id) override {
@@ -1342,6 +1444,19 @@ private:
         if (sel.step() != SQLITE_ROW) return Status::error(Error::internal, "tag disappeared");
         id = sqlite3_column_int64(sel.get(), 0);
         return {};
+    }
+
+    // "Uncategorized" is the UI label for a NULL category_id, so a real
+    // category may not take the name. ASCII fold matches SQLite NOCASE.
+    static bool is_reserved_category_name(std::string_view name) {
+        return ascii_fold(name) == "uncategorized";
+    }
+
+    static std::string ascii_fold(std::string_view text) {
+        std::string out(text);
+        for (char& c : out)
+            if (c >= 'A' && c <= 'Z') c = static_cast<char>(c - 'A' + 'a');
+        return out;
     }
 
     // Case-insensitive sibling check shared by create and rename. Root
