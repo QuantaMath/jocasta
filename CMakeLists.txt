@@ -51,20 +51,26 @@ find_package(Threads REQUIRED)
 # -dev packages set JOCASTA_OPENCV_ROOT / JOCASTA_LEPTONICA_ROOT to their prefix.
 set(JOCASTA_OPENCV_ROOT "" CACHE PATH "OpenCV prefix with include/opencv4 and lib/")
 set(JOCASTA_LEPTONICA_ROOT "" CACHE PATH "Leptonica prefix with include/leptonica and lib/")
-find_path(OPENCV_INCLUDE_DIR opencv2/core.hpp
-    HINTS "${JOCASTA_OPENCV_ROOT}/include/opencv4" "/usr/include/opencv4")
+# MSYS2 keeps both under MINGW_PREFIX (/ucrt64), which CMAKE_PREFIX_PATH does
+# not feed to find_path/find_library.
+set(JOCASTA_DEP_HINTS
+    "${JOCASTA_OPENCV_ROOT}/include/opencv4"
+    "${JOCASTA_LEPTONICA_ROOT}/include"
+    "/usr/include/opencv4"
+    "$ENV{MINGW_PREFIX}/include/opencv4"
+    "$ENV{MINGW_PREFIX}/include")
+set(JOCASTA_LIB_HINTS
+    "${JOCASTA_OPENCV_ROOT}/lib" "${JOCASTA_OPENCV_ROOT}/lib/x86_64-linux-gnu"
+    "${JOCASTA_LEPTONICA_ROOT}/lib" "${JOCASTA_LEPTONICA_ROOT}/lib/x86_64-linux-gnu"
+    "$ENV{MINGW_PREFIX}/lib")
+find_path(OPENCV_INCLUDE_DIR opencv2/core.hpp HINTS ${JOCASTA_DEP_HINTS})
 # The dev symlink is missing on a runtime-only install, so accept the versioned
 # soname too. Both resolve to the same library.
-find_library(OPENCV_CORE_LIB NAMES opencv_core libopencv_core.so.410
-    HINTS "${JOCASTA_OPENCV_ROOT}/lib" "${JOCASTA_OPENCV_ROOT}/lib/x86_64-linux-gnu")
-find_library(OPENCV_IMGPROC_LIB NAMES opencv_imgproc libopencv_imgproc.so.410
-    HINTS "${JOCASTA_OPENCV_ROOT}/lib" "${JOCASTA_OPENCV_ROOT}/lib/x86_64-linux-gnu")
-find_library(OPENCV_IMGCODECS_LIB NAMES opencv_imgcodecs libopencv_imgcodecs.so.410
-    HINTS "${JOCASTA_OPENCV_ROOT}/lib" "${JOCASTA_OPENCV_ROOT}/lib/x86_64-linux-gnu")
-find_path(LEPTONICA_INCLUDE_DIR leptonica/allheaders.h
-    HINTS "${JOCASTA_LEPTONICA_ROOT}/include")
-find_library(LEPTONICA_LIB NAMES lept libleptonica.so.6
-    HINTS "${JOCASTA_LEPTONICA_ROOT}/lib" "${JOCASTA_LEPTONICA_ROOT}/lib/x86_64-linux-gnu")
+find_library(OPENCV_CORE_LIB NAMES opencv_core libopencv_core.so.410 HINTS ${JOCASTA_LIB_HINTS})
+find_library(OPENCV_IMGPROC_LIB NAMES opencv_imgproc libopencv_imgproc.so.410 HINTS ${JOCASTA_LIB_HINTS})
+find_library(OPENCV_IMGCODECS_LIB NAMES opencv_imgcodecs libopencv_imgcodecs.so.410 HINTS ${JOCASTA_LIB_HINTS})
+find_path(LEPTONICA_INCLUDE_DIR leptonica/allheaders.h HINTS ${JOCASTA_DEP_HINTS})
+find_library(LEPTONICA_LIB NAMES lept libleptonica.so.6 HINTS ${JOCASTA_LIB_HINTS})
 if(NOT OPENCV_INCLUDE_DIR OR NOT OPENCV_CORE_LIB OR NOT OPENCV_IMGPROC_LIB OR NOT OPENCV_IMGCODECS_LIB)
     message(FATAL_ERROR "OpenCV headers or libraries not found; install libopencv-dev "
                         "(or set JOCASTA_OPENCV_ROOT)")

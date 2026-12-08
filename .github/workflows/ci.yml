@@ -25,7 +25,8 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
             cmake ninja-build g++ make pkg-config \
-            libsqlite3-dev libx11-dev libxext-dev
+            libsqlite3-dev libx11-dev libxext-dev \
+            libopencv-dev libleptonica-dev libjpeg-turbo8-dev
 
       - name: Cache MuPDF
         uses: actions/cache@v4
@@ -86,6 +87,8 @@ jobs:
             mingw-w64-ucrt-x86_64-pkgconf
             mingw-w64-ucrt-x86_64-sqlite3
             mingw-w64-ucrt-x86_64-libmupdf
+            mingw-w64-ucrt-x86_64-opencv
+            mingw-w64-ucrt-x86_64-leptonica
 
       - name: Configure
         run: cmake -S . -B build-win -G Ninja -DCMAKE_BUILD_TYPE=RelWithDebInfo
