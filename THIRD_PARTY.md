@@ -14,7 +14,7 @@ network access; versions are pinned.
 | stb_image, stb_image_write | 2.30 / 1.16 | `third_party/stb` (image decode, PNG thumbnails) | Public domain or MIT |
 | OpenCV core, imgproc, imgcodecs | 4.10 (system) | Page detection, perspective warp, Lab colour (auto-edit) | Apache-2.0 |
 | Leptonica | 1.86 (system) | `pixFindSkew` deskew, background normalisation, Sauvola/Otsu (auto-edit) | Apache-2.0 |
-| libjpeg-turbo | system | Reduced-scale JPEG decode (OpenCV and Leptonica link it too) | IJG / BSD-3-Clause |
+| libjpeg-turbo | system | Reduced-scale JPEG decode, reached through OpenCV imgcodecs (MuPDF bundles its own v90) | IJG / BSD-3-Clause |
 | Inter, Geist, Geist Mono | CUI subsets | Embedded by CUI | SIL Open Font License 1.1 |
 | Lucide icons | CUI subset | Embedded by CUI | ISC |
 | Unicode data | 17.0.0 | Embedded by CUI | Unicode License V3 |

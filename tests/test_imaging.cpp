@@ -14,10 +14,7 @@
 #include "test_util.h"
 
 #if JOCASTA_HAVE_JPEG
-#include <cstdlib>
-extern "C" {
-#include <jpeglib.h>
-}
+#include <opencv2/imgcodecs.hpp>
 #endif
 
 using namespace jocasta;
@@ -115,36 +112,16 @@ std::vector<unsigned char> radiance_hdr(unsigned char r, unsigned char g, unsign
 #if JOCASTA_HAVE_JPEG
 // JPEG bytes for a wide image: left half red, right half blue.
 std::vector<unsigned char> jpeg_bytes(int w, int h) {
-    std::vector<unsigned char> rgb(static_cast<size_t>(w) * h * 3);
+    cv::Mat rgb(h, w, CV_8UC3);
     for (int y = 0; y < h; y++)
         for (int x = 0; x < w; x++) {
-            uint8_t* p = &rgb[(static_cast<size_t>(y) * w + x) * 3];
-            p[0] = x < w / 2 ? 255 : 0;
+            cv::Vec3b& p = rgb.at<cv::Vec3b>(y, x);
+            p[0] = x < w / 2 ? 0 : 255;   // BGR: red left, blue right
             p[1] = 0;
-            p[2] = x < w / 2 ? 0 : 255;
+            p[2] = x < w / 2 ? 255 : 0;
         }
-    jpeg_compress_struct info{};
-    jpeg_error_mgr error{};
-    info.err = jpeg_std_error(&error);
-    jpeg_create_compress(&info);
-    unsigned char* data = nullptr;
-    unsigned long size = 0;
-    jpeg_mem_dest(&info, &data, &size);
-    info.image_width = static_cast<JDIMENSION>(w);
-    info.image_height = static_cast<JDIMENSION>(h);
-    info.input_components = 3;
-    info.in_color_space = JCS_RGB;
-    jpeg_set_defaults(&info);
-    jpeg_set_quality(&info, 92, TRUE);
-    jpeg_start_compress(&info, TRUE);
-    while (info.next_scanline < info.image_height) {
-        JSAMPROW rows[1] = {&rgb[static_cast<size_t>(info.next_scanline) * w * 3]};
-        jpeg_write_scanlines(&info, rows, 1);
-    }
-    jpeg_finish_compress(&info);
-    std::vector<unsigned char> bytes(data, data + size);
-    jpeg_destroy_compress(&info);
-    std::free(data);
+    std::vector<unsigned char> bytes;
+    cv::imencode(".jpg", rgb, bytes, {cv::IMWRITE_JPEG_QUALITY, 92});
     return bytes;
 }
 

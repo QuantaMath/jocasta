@@ -16,11 +16,8 @@
 #include "imaging/process.h"
 
 #if JOCASTA_HAVE_JPEG
-#include <csetjmp>
-#include <cstdio>
-extern "C" {
-#include <jpeglib.h>
-}
+#include <opencv2/imgcodecs.hpp>
+#include <opencv2/imgproc.hpp>
 #endif
 
 #define STB_IMAGE_STATIC
@@ -210,20 +207,6 @@ Result<Bitmap> decode_with_mupdf(const std::filesystem::path& path, int max_mega
 #if JOCASTA_HAVE_JPEG
 namespace {
 
-// libjpeg reports errors by longjmp, so every decoder call sits inside this
-// frame. Nothing with a destructor may be live across the setjmp point.
-struct JpegError {
-    jpeg_error_mgr base;
-    jmp_buf jump;
-};
-
-void jpeg_fail(j_common_ptr info) {
-    auto* error = reinterpret_cast<JpegError*>(info->err);
-    longjmp(error->jump, 1);
-}
-
-void jpeg_quiet(j_common_ptr) {}
-
 bool jpeg_magic(const std::filesystem::path& path) {
     std::ifstream in(path, std::ios::binary);
     unsigned char soi[2] = {0, 0};
@@ -231,104 +214,71 @@ bool jpeg_magic(const std::filesystem::path& path) {
     return soi[0] == 0xFF && soi[1] == 0xD8;
 }
 
-// Decodes a JPEG at the smallest DCT scale that still covers `target_side`
-// (0 keeps full resolution). libjpeg-turbo does the downscale inside the
-// decoder, so a 12 MP proxy costs a fraction of a full decode.
+// Reads the frame size from a start-of-frame marker, so the pixel limit is
+// checked before the decoder allocates anything.
+bool jpeg_dimensions(const std::filesystem::path& path, int& width, int& height) {
+    std::ifstream in(path, std::ios::binary);
+    if (!in) return false;
+    unsigned char soi[2] = {0, 0};
+    if (!in.read(reinterpret_cast<char*>(soi), 2) || soi[0] != 0xFF || soi[1] != 0xD8) return false;
+    for (int guard = 0; guard < 256; guard++) {
+        unsigned char marker[2] = {0, 0};
+        if (!in.read(reinterpret_cast<char*>(marker), 2)) return false;
+        if (marker[0] != 0xFF) return false;
+        if (marker[1] == 0xD8 || marker[1] == 0x01 || (marker[1] >= 0xD0 && marker[1] <= 0xD7)) continue;
+        if (marker[1] == 0xD9 || marker[1] == 0xDA) return false;   // end of image / start of scan
+        unsigned char length_bytes[2] = {0, 0};
+        if (!in.read(reinterpret_cast<char*>(length_bytes), 2)) return false;
+        const int length = (length_bytes[0] << 8) | length_bytes[1];
+        if (length < 2) return false;
+        const bool sof = marker[1] >= 0xC0 && marker[1] <= 0xCF &&
+                         marker[1] != 0xC4 && marker[1] != 0xC8 && marker[1] != 0xCC;
+        if (sof) {
+            unsigned char frame[5] = {0, 0, 0, 0, 0};   // precision, height, width
+            if (length < 7 || !in.read(reinterpret_cast<char*>(frame), 5)) return false;
+            height = (frame[1] << 8) | frame[2];
+            width = (frame[3] << 8) | frame[4];
+            return width > 0 && height > 0;
+        }
+        in.seekg(length - 2, std::ios::cur);
+    }
+    return false;
+}
+
+// Decodes a JPEG with OpenCV, at the smallest DCT scale that still covers
+// `target_side` (0 keeps full resolution). imgcodecs downscales inside the
+// decoder, so a 12 MP proxy costs a fraction of a full decode. EXIF rotation
+// stays off: load_image_rgba applies the tag itself, after scaling.
 Result<Bitmap> decode_jpeg(const std::filesystem::path& path, int max_megapixels, int target_side) {
-    std::FILE* file = std::fopen(path.string().c_str(), "rb");
-    if (!file) return Status::error(Error::io, "cannot open the JPEG");
-    jpeg_decompress_struct info{};
-    JpegError error{};
-    info.err = jpeg_std_error(&error.base);
-    error.base.error_exit = jpeg_fail;
-    error.base.output_message = jpeg_quiet;
-    // The decoder can longjmp out of any call below, so it owns no objects
-    // with destructors: the pixel buffer is malloc'd and released by hand.
-    unsigned char* pixels = nullptr;
-    unsigned char* row = nullptr;
-    bool created = false;
-    if (setjmp(error.jump)) {
-        if (created) jpeg_destroy_decompress(&info);
-        std::free(pixels);
-        std::free(row);
-        std::fclose(file);
+    int full_w = 0, full_h = 0;
+    if (!jpeg_dimensions(path, full_w, full_h))
+        return Status::error(Error::unsupported, "image has no pixels");
+    if (over_pixel_limit(full_w, full_h, max_megapixels))
+        return Status::error(Error::limit_exceeded, limit_message(full_w, full_h));
+    // 2, 4 and 8 are the only scales imgcodecs defines. Pick the largest scale
+    // (smallest image) whose long side still reaches the target.
+    int scale = 1;
+    if (target_side > 0)
+        for (int candidate : {2, 4, 8})
+            if (std::max(full_w, full_h) / candidate >= target_side) scale = candidate;
+    int flag = cv::IMREAD_COLOR | cv::IMREAD_IGNORE_ORIENTATION;
+    if (scale == 2) flag |= cv::IMREAD_REDUCED_COLOR_2;
+    else if (scale == 4) flag |= cv::IMREAD_REDUCED_COLOR_4;
+    else if (scale == 8) flag |= cv::IMREAD_REDUCED_COLOR_8;
+    cv::Mat bgr;
+    try {
+        bgr = cv::imread(path_to_utf8(path), flag);
+    } catch (const cv::Exception&) {
         return Status::error(Error::unsupported, "the JPEG decoder rejected the file");
     }
-    jpeg_create_decompress(&info);
-    created = true;
-    jpeg_stdio_src(&info, file);
-    jpeg_read_header(&info, TRUE);
-    const int full_w = static_cast<int>(info.image_width);
-    const int full_h = static_cast<int>(info.image_height);
-    if (full_w <= 0 || full_h <= 0) {
-        jpeg_destroy_decompress(&info);
-        std::fclose(file);
-        return Status::error(Error::unsupported, "image has no pixels");
-    }
-    if (over_pixel_limit(full_w, full_h, max_megapixels)) {
-        jpeg_destroy_decompress(&info);
-        std::fclose(file);
-        return Status::error(Error::limit_exceeded, limit_message(full_w, full_h));
-    }
-    if (target_side > 0) {
-        // 2, 4 and 8 are the only scales libjpeg defines. Pick the largest
-        // scale (smallest image) whose long side still reaches the target.
-        int scale = 1;
-        for (int candidate : {2, 4, 8}) {
-            if (std::max(full_w, full_h) / candidate >= target_side) scale = candidate;
-        }
-        info.scale_num = 1;
-        info.scale_denom = scale;
-    }
-    jpeg_start_decompress(&info);
-    const int w = static_cast<int>(info.output_width);
-    const int h = static_cast<int>(info.output_height);
-    if (w <= 0 || h <= 0) {
-        jpeg_destroy_decompress(&info);
-        std::fclose(file);
-        return Status::error(Error::unsupported, "image has no pixels");
-    }
-    pixels = static_cast<unsigned char*>(std::malloc(static_cast<size_t>(w) * static_cast<size_t>(h) * 4));
-    row = static_cast<unsigned char*>(std::malloc(static_cast<size_t>(w) * 4));
-    if (!pixels || !row) {
-        jpeg_destroy_decompress(&info);
-        std::fclose(file);
-        std::free(pixels);
-        std::free(row);
-        return Status::error(Error::io, "not enough memory to decode the image");
-    }
-    // The decoder writes 3 or 1 bytes per pixel; expand to RGBA in place, one
-    // row at a time, so no second full-size buffer is needed.
-    const size_t stride = static_cast<size_t>(w) * 4;
-    const int components = info.out_color_components;
-    while (info.output_scanline < info.output_height) {
-        JSAMPROW rows[1] = {row};
-        jpeg_read_scanlines(&info, rows, 1);
-        const int y = static_cast<int>(info.output_scanline) - 1;
-        unsigned char* dst = pixels + static_cast<size_t>(y) * stride;
-        for (int x = w - 1; x >= 0; x--) {
-            const unsigned char* src = row + static_cast<size_t>(x) * static_cast<size_t>(components);
-            unsigned char* pixel = dst + static_cast<size_t>(x) * 4;
-            if (components == 1) {
-                pixel[0] = pixel[1] = pixel[2] = src[0];
-            } else {
-                pixel[0] = src[0];
-                pixel[1] = src[1];
-                pixel[2] = src[2];
-            }
-            pixel[3] = 255;
-        }
-    }
-    jpeg_finish_decompress(&info);
-    jpeg_destroy_decompress(&info);
-    std::fclose(file);
-    std::free(row);
+    if (bgr.empty()) return Status::error(Error::unsupported, "the JPEG decoder rejected the file");
+    cv::Mat rgba;
+    cv::cvtColor(bgr, rgba, bgr.channels() == 4 ? cv::COLOR_BGRA2RGBA : cv::COLOR_BGR2RGBA);
     Bitmap out;
-    out.width = w;
-    out.height = h;
-    out.stride = static_cast<int>(stride);
-    out.pixels.assign(pixels, pixels + stride * static_cast<size_t>(h));
-    std::free(pixels);
+    out.width = rgba.cols;
+    out.height = rgba.rows;
+    out.stride = rgba.cols * 4;
+    out.pixels.assign(rgba.data, rgba.data + static_cast<size_t>(out.stride) * static_cast<size_t>(out.height));
     return out;
 }
 

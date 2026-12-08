@@ -57,6 +57,7 @@ set(JOCASTA_DEP_HINTS
     "${JOCASTA_OPENCV_ROOT}/include/opencv4"
     "${JOCASTA_LEPTONICA_ROOT}/include"
     "/usr/include/opencv4"
+    "$ENV{MINGW_PREFIX}/include/opencv5"
     "$ENV{MINGW_PREFIX}/include/opencv4"
     "$ENV{MINGW_PREFIX}/include")
 set(JOCASTA_LIB_HINTS
@@ -79,10 +80,6 @@ if(NOT LEPTONICA_INCLUDE_DIR OR NOT LEPTONICA_LIB)
     message(FATAL_ERROR "Leptonica headers or library not found; install libleptonica-dev "
                         "(or set JOCASTA_LEPTONICA_ROOT)")
 endif()
-# libjpeg-turbo decodes a large JPEG at 1/2, 1/4 or 1/8 directly, which is what
-# makes a proxy cheap. Optional: without it the loader falls back to stb.
-find_package(JPEG QUIET)
-
 # MuPDF is vendored as a shared library on Linux and comes from the system
 # (MSYS2 pkg-config) on Windows. Release builds point JOCASTA_MUPDF_ROOT at a
 # MuPDF compiled on the build machine, which keeps the AppImage's glibc floor
@@ -170,8 +167,10 @@ target_include_directories(jocasta_core PUBLIC
     "${LEPTONICA_INCLUDE_DIR}")
 target_link_libraries(jocasta_core PUBLIC SQLite::SQLite3 Threads::Threads ${JOCASTA_PDF_LIBS}
     ${OPENCV_CORE_LIB} ${OPENCV_IMGPROC_LIB} ${OPENCV_IMGCODECS_LIB} ${LEPTONICA_LIB})
-if(JPEG_FOUND)
-    target_link_libraries(jocasta_core PUBLIC JPEG::JPEG)
+# OpenCV's imgcodecs decodes a large JPEG at 1/2, 1/4 or 1/8 directly, which is
+# what makes a proxy cheap. It is already required above, so there is no second
+# JPEG dependency to go stale.
+if(OPENCV_IMGCODECS_LIB)
     target_compile_definitions(jocasta_core PUBLIC JOCASTA_HAVE_JPEG=1)
 endif()
 if(NOT WIN32)
