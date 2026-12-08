@@ -51,34 +51,40 @@ find_package(Threads REQUIRED)
 # -dev packages set JOCASTA_OPENCV_ROOT / JOCASTA_LEPTONICA_ROOT to their prefix.
 set(JOCASTA_OPENCV_ROOT "" CACHE PATH "OpenCV prefix with include/opencv4 and lib/")
 set(JOCASTA_LEPTONICA_ROOT "" CACHE PATH "Leptonica prefix with include/leptonica and lib/")
-# MSYS2 keeps both under MINGW_PREFIX (/ucrt64), which CMAKE_PREFIX_PATH does
-# not feed to find_path/find_library.
-set(JOCASTA_DEP_HINTS
-    "${JOCASTA_OPENCV_ROOT}/include/opencv4"
-    "${JOCASTA_LEPTONICA_ROOT}/include"
-    "/usr/include/opencv4"
-    "$ENV{MINGW_PREFIX}/include/opencv5"
-    "$ENV{MINGW_PREFIX}/include/opencv4"
-    "$ENV{MINGW_PREFIX}/include")
-set(JOCASTA_LIB_HINTS
-    "${JOCASTA_OPENCV_ROOT}/lib" "${JOCASTA_OPENCV_ROOT}/lib/x86_64-linux-gnu"
-    "${JOCASTA_LEPTONICA_ROOT}/lib" "${JOCASTA_LEPTONICA_ROOT}/lib/x86_64-linux-gnu"
-    "$ENV{MINGW_PREFIX}/lib")
-find_path(OPENCV_INCLUDE_DIR opencv2/core.hpp HINTS ${JOCASTA_DEP_HINTS})
-# The dev symlink is missing on a runtime-only install, so accept the versioned
-# soname too. Both resolve to the same library.
-find_library(OPENCV_CORE_LIB NAMES opencv_core libopencv_core.so.410 HINTS ${JOCASTA_LIB_HINTS})
-find_library(OPENCV_IMGPROC_LIB NAMES opencv_imgproc libopencv_imgproc.so.410 HINTS ${JOCASTA_LIB_HINTS})
-find_library(OPENCV_IMGCODECS_LIB NAMES opencv_imgcodecs libopencv_imgcodecs.so.410 HINTS ${JOCASTA_LIB_HINTS})
-find_path(LEPTONICA_INCLUDE_DIR leptonica/allheaders.h HINTS ${JOCASTA_DEP_HINTS})
-find_library(LEPTONICA_LIB NAMES lept libleptonica.so.6 HINTS ${JOCASTA_LIB_HINTS})
-if(NOT OPENCV_INCLUDE_DIR OR NOT OPENCV_CORE_LIB OR NOT OPENCV_IMGPROC_LIB OR NOT OPENCV_IMGCODECS_LIB)
-    message(FATAL_ERROR "OpenCV headers or libraries not found; install libopencv-dev "
-                        "(or set JOCASTA_OPENCV_ROOT)")
-endif()
-if(NOT LEPTONICA_INCLUDE_DIR OR NOT LEPTONICA_LIB)
-    message(FATAL_ERROR "Leptonica headers or library not found; install libleptonica-dev "
-                        "(or set JOCASTA_LEPTONICA_ROOT)")
+# MSYS2 keeps both under MINGW_PREFIX (/ucrt64), whose pkg-config files carry
+# the right include and link flags for whichever OpenCV major ships there.
+if(WIN32)
+    find_package(PkgConfig REQUIRED)
+    pkg_check_modules(OPENCV REQUIRED IMPORTED_TARGET opencv5)
+    pkg_check_modules(LEPTONICA REQUIRED IMPORTED_TARGET lept)
+    set(JOCASTA_IMAGING_LIBS PkgConfig::OPENCV PkgConfig::LEPTONICA)
+else()
+    set(JOCASTA_DEP_HINTS
+        "${JOCASTA_OPENCV_ROOT}/include/opencv4" "${JOCASTA_OPENCV_ROOT}/include"
+        "${JOCASTA_LEPTONICA_ROOT}/include"
+        "/usr/include/opencv4")
+    set(JOCASTA_LIB_HINTS
+        "${JOCASTA_OPENCV_ROOT}/lib" "${JOCASTA_OPENCV_ROOT}/lib/x86_64-linux-gnu"
+        "${JOCASTA_LEPTONICA_ROOT}/lib" "${JOCASTA_LEPTONICA_ROOT}/lib/x86_64-linux-gnu")
+    find_path(OPENCV_INCLUDE_DIR opencv2/core.hpp HINTS ${JOCASTA_DEP_HINTS})
+    # The dev symlink is missing on a runtime-only install, so accept the
+    # versioned soname too. Both resolve to the same library.
+    find_library(OPENCV_CORE_LIB NAMES opencv_core libopencv_core.so.410 HINTS ${JOCASTA_LIB_HINTS})
+    find_library(OPENCV_IMGPROC_LIB NAMES opencv_imgproc libopencv_imgproc.so.410 HINTS ${JOCASTA_LIB_HINTS})
+    find_library(OPENCV_IMGCODECS_LIB NAMES opencv_imgcodecs libopencv_imgcodecs.so.410 HINTS ${JOCASTA_LIB_HINTS})
+    find_path(LEPTONICA_INCLUDE_DIR leptonica/allheaders.h HINTS ${JOCASTA_DEP_HINTS})
+    find_library(LEPTONICA_LIB NAMES lept libleptonica.so.6 HINTS ${JOCASTA_LIB_HINTS})
+    if(NOT OPENCV_INCLUDE_DIR OR NOT OPENCV_CORE_LIB OR NOT OPENCV_IMGPROC_LIB OR NOT OPENCV_IMGCODECS_LIB)
+        message(FATAL_ERROR "OpenCV headers or libraries not found; install libopencv-dev "
+                            "(or set JOCASTA_OPENCV_ROOT)")
+    endif()
+    if(NOT LEPTONICA_INCLUDE_DIR OR NOT LEPTONICA_LIB)
+        message(FATAL_ERROR "Leptonica headers or library not found; install libleptonica-dev "
+                            "(or set JOCASTA_LEPTONICA_ROOT)")
+    endif()
+    set(JOCASTA_IMAGING_INCLUDES "${OPENCV_INCLUDE_DIR}" "${LEPTONICA_INCLUDE_DIR}")
+    set(JOCASTA_IMAGING_LIBS
+        "${OPENCV_CORE_LIB}" "${OPENCV_IMGPROC_LIB}" "${OPENCV_IMGCODECS_LIB}" "${LEPTONICA_LIB}")
 endif()
 # MuPDF is vendored as a shared library on Linux and comes from the system
 # (MSYS2 pkg-config) on Windows. Release builds point JOCASTA_MUPDF_ROOT at a
@@ -163,16 +169,13 @@ target_include_directories(jocasta_core PUBLIC
     "${CMAKE_CURRENT_SOURCE_DIR}/core"
     "${CMAKE_CURRENT_SOURCE_DIR}/include"
     "${CMAKE_CURRENT_SOURCE_DIR}/third_party/stb"
-    "${OPENCV_INCLUDE_DIR}"
-    "${LEPTONICA_INCLUDE_DIR}")
+    ${JOCASTA_IMAGING_INCLUDES})
 target_link_libraries(jocasta_core PUBLIC SQLite::SQLite3 Threads::Threads ${JOCASTA_PDF_LIBS}
-    ${OPENCV_CORE_LIB} ${OPENCV_IMGPROC_LIB} ${OPENCV_IMGCODECS_LIB} ${LEPTONICA_LIB})
+    ${JOCASTA_IMAGING_LIBS})
 # OpenCV's imgcodecs decodes a large JPEG at 1/2, 1/4 or 1/8 directly, which is
-# what makes a proxy cheap. It is already required above, so there is no second
-# JPEG dependency to go stale.
-if(OPENCV_IMGCODECS_LIB)
-    target_compile_definitions(jocasta_core PUBLIC JOCASTA_HAVE_JPEG=1)
-endif()
+# what makes a proxy cheap. It is required above, so there is no second JPEG
+# dependency to go stale.
+target_compile_definitions(jocasta_core PUBLIC JOCASTA_HAVE_JPEG=1)
 if(NOT WIN32)
     # libmupdf needs libgumbo at load time; keep it as a direct dependency.
     target_link_options(jocasta_core INTERFACE "LINKER:--no-as-needed")
