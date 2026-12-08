@@ -21,14 +21,13 @@ struct PageAnalysis {
 };
 
 struct AnalyzeOptions {
-    int proxy_side = 900;          // nothing larger is looked at
-    int shadow_side = 640;         // fixed, so preview and full agree
+    int work_side = 640;           // detection and gain map resolution, fixed
     float min_confidence = 0.45f;  // below this, no crop
     float max_skew_deg = 15.0f;
 };
 
-// Detects the page and estimates the illumination. `proxy` should already be
-// about `proxy_side` pixels on its long side; a larger one is downscaled here.
+// Detects the page and estimates the illumination. Anything larger than
+// `work_side` is downscaled once and both stages read that copy.
 PageAnalysis analyze(const Bitmap& proxy, const AnalyzeOptions& options = {});
 
 // Renders `full` through the recipe. `analysis` may come from a proxy of the

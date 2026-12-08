@@ -88,15 +88,18 @@ TEST_CASE("warp_page applies the residual rotation in the same resample") {
     REQUIRE(straight.ok());
     auto tilted = warp_page(source, quad, 4.0f);
     REQUIRE(tilted.ok());
-    // A clockwise fine rotation grows the canvas to the rotated bounding box,
-    // exactly as rotate_fine does.
+    // The fine rotation composes into the same resample. The canvas shrinks to
+    // the largest upright rectangle inside the rotated page, so the dark desk
+    // corners a rotated bounding box would expose never enter the result.
     const double rad = 4.0 * 3.14159265358979323846 / 180.0;
-    const int want_w = static_cast<int>(std::lround(std::abs(straight->width * std::cos(rad)) +
-                                                    std::abs(straight->height * std::sin(rad))));
-    const int want_h = static_cast<int>(std::lround(std::abs(straight->width * std::sin(rad)) +
-                                                    std::abs(straight->height * std::cos(rad))));
+    const double cos_a = std::cos(rad), sin_a = std::sin(rad), cos_2a = cos_a * cos_a - sin_a * sin_a;
+    const int want_w = static_cast<int>(
+        std::lround((straight->width * cos_a - straight->height * sin_a) / cos_2a));
+    const int want_h = static_cast<int>(
+        std::lround((straight->height * cos_a - straight->width * sin_a) / cos_2a));
     CHECK(tilted->width == want_w);
     CHECK(tilted->height == want_h);
+    CHECK(tilted->width < straight->width);
     CHECK(tilted->pixels != straight->pixels);
 }
 

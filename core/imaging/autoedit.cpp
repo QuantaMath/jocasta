@@ -195,8 +195,26 @@ Result<Bitmap> warp_page(const Bitmap& source, const float (&quad)[8], float des
         // rotate_fine exactly.
         const double rad = static_cast<double>(deskew_deg) * 3.14159265358979323846 / 180.0;
         const double cs = std::cos(rad), sn = std::sin(rad);
-        out_w = std::max(1, static_cast<int>(std::lround(std::abs(nw * cs) + std::abs(nh * sn))));
-        out_h = std::max(1, static_cast<int>(std::lround(std::abs(nw * sn) + std::abs(nh * cs))));
+        // A rotating canvas has to grow to hold the page, and the worst-case
+        // growth is the page's bounding box. Cropping to the largest upright
+        // rectangle inside the rotated page instead keeps the desk out of the
+        // four corners: the growth would otherwise show up as dark triangles
+        // once the border is replicated.
+        const double a = std::abs(rad), sin_a = std::sin(a), cos_a = std::cos(a);
+        const double long_side = std::max(nw, nh), short_side = std::min(nw, nh);
+        const bool wide = nw >= nh;
+        double crop_w = nw, crop_h = nh;
+        if (short_side <= 2.0 * sin_a * cos_a * long_side) {
+            const double half = 0.5 * short_side;
+            crop_w = wide ? half / sin_a : half / cos_a;
+            crop_h = wide ? half / cos_a : half / sin_a;
+        } else {
+            const double cos_2a = cos_a * cos_a - sin_a * sin_a;
+            crop_w = (nw * cos_a - nh * sin_a) / cos_2a;
+            crop_h = (nh * cos_a - nw * sin_a) / cos_2a;
+        }
+        out_w = std::max(1, static_cast<int>(std::lround(crop_w)));
+        out_h = std::max(1, static_cast<int>(std::lround(crop_h)));
         cv::Mat rotate = cv::Mat::eye(3, 3, CV_64F);
         rotate.at<double>(0, 0) = cs;
         rotate.at<double>(0, 1) = sn;
@@ -222,27 +240,25 @@ PageAnalysis analyze(const Bitmap& proxy, const AnalyzeOptions& options) {
         result.needs_review = true;
         return result;
     }
+    // Both stages work on the same fixed 640 px copy: detection normalizes the
+    // quad, so it needs no more, and the gain map is a smooth field. Sharing
+    // the copy also means the proxy is downscaled once instead of twice.
+    const int work_side = options.work_side;
     Bitmap work = proxy;
-    if (options.proxy_side > 0 && std::max(work.width, work.height) > options.proxy_side) {
-        const float scale = static_cast<float>(options.proxy_side) /
+    if (work_side > 0 && std::max(work.width, work.height) > work_side) {
+        const float scale = static_cast<float>(work_side) /
                             static_cast<float>(std::max(work.width, work.height));
         work = resize_rgba(work, std::max(32, static_cast<int>(std::lround(work.width * scale))),
                            std::max(32, static_cast<int>(std::lround(work.height * scale))));
     }
     AutoPageOptions page;
-    // Detection needs far less resolution than the proxy carries: the quad is
-    // normalized and the corners are refined on the gradient, so a 640 px copy
-    // finds the same page a 900 px one does at half the cost.
-    page.work_side = 640;
+    page.work_side = work_side;
     page.min_confidence = options.min_confidence;
     page.max_deskew_degrees = options.max_skew_deg;
     // Geometry and illumination are independent, but each already fans out
     // across the pool, so running them one after the other is faster than
     // halving the threads of both.
     const AutoPageResult detected = detect_page(work, page);
-    ShadowOptions shadow;
-    shadow.work_side = options.shadow_side;
-    result.bg = shadow_gain_map(proxy, shadow);
     std::copy(detected.quad.corners, detected.quad.corners + 8, result.quad);
     result.confidence = detected.quad.confidence;
     result.found = detected.found;
@@ -265,11 +281,19 @@ PageAnalysis analyze(const Bitmap& proxy, const AnalyzeOptions& options) {
             result.confidence = line_confidence;
             result.found = true;
             result.needs_review = false;
-            result.skew_deg = options.max_skew_deg > 0 ? detect_skew(work, options.max_skew_deg) : 0.0f;
         }
     }
-    // Deliberately no gain map work left here: the render's gain map came from
-    // the job above, which must run before `result` is used.
+    // The gain map has to share the rendered page's frame. Estimating it on the
+    // camera frame stretches the desk border into the page, which shows up as a
+    // halo along the page edge, so the working copy is warped with the same
+    // geometry first. It is a 640 px copy, so this is a couple of milliseconds.
+    Bitmap page_view = work;
+    if (result.found && !result.needs_review) {
+        if (auto warped = warp_page(work, result.quad, 0.0f)) page_view = std::move(*warped);
+    }
+    ShadowOptions shadow;
+    shadow.work_side = work_side;
+    result.bg = shadow_gain_map(page_view, shadow);
     return result;
 }
 

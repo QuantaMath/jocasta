@@ -147,95 +147,6 @@ std::vector<uint8_t> close_luma(const std::vector<uint8_t>& luma, int w, int h, 
     return out;
 }
 
-// Edge-aware smoothing of the illumination estimate (guided filter with the
-// luminance as guide). A plain blur would turn a hard shadow edge into a
-// gradient, which leaves a visible halo after division; the guided filter keeps
-// the edge sharp on the correct side.
-std::vector<uint8_t> guided_smooth(const std::vector<uint8_t>& guide, const std::vector<uint8_t>& source, int w, int h,
-                                   int radius) {
-    if (radius < 1) return source;
-    const size_t count = static_cast<size_t>(w) * h;
-    const std::vector<uint8_t>& g = guide;
-    const std::vector<uint8_t>& s = source;
-    const std::vector<uint8_t> mg = box_mean(g, w, h, radius);
-    const std::vector<uint8_t> ms = box_mean(s, w, h, radius);
-    std::vector<float> mean_g(count), mean_s(count);
-    for (size_t i = 0; i < count; i++) {
-        mean_g[i] = mg[i];
-        mean_s[i] = ms[i];
-    }
-    std::vector<uint8_t> gg(count), gs(count);
-    for (size_t i = 0; i < count; i++) {
-        gg[i] = static_cast<uint8_t>(std::min(255.0f, static_cast<float>(g[i]) * g[i] / 255.0f));
-        gs[i] = static_cast<uint8_t>(std::min(255.0f, static_cast<float>(g[i]) * s[i] / 255.0f));
-    }
-    auto mean_gg = box_mean(gg, w, h, radius);
-    auto mean_gs = box_mean(gs, w, h, radius);
-    std::vector<uint8_t> a_b(count), b_b(count);
-    for (size_t i = 0; i < count; i++) {
-        const float var_g = static_cast<float>(mean_gg[i]) - mean_g[i] * mean_g[i] / 255.0f;
-        const float cov_gs = static_cast<float>(mean_gs[i]) - mean_g[i] * mean_s[i] / 255.0f;
-        const float a = cov_gs / (var_g + 1e-3f);
-        const float b = mean_s[i] - a * mean_g[i];
-        a_b[i] = static_cast<uint8_t>(std::clamp(a * 255.0f, 0.0f, 255.0f));
-        b_b[i] = static_cast<uint8_t>(std::clamp(b, 0.0f, 255.0f));
-    }
-    auto mean_a = box_mean(a_b, w, h, radius);
-    auto mean_b = box_mean(b_b, w, h, radius);
-    std::vector<uint8_t> out(count);
-    for (size_t i = 0; i < count; i++) {
-        const float a = mean_a[i] / 255.0f;
-        const float b = mean_b[i];
-        out[i] = static_cast<uint8_t>(std::clamp(a * g[i] + b, 0.0f, 255.0f));
-    }
-    return out;
-}
-
-// 3x3 box mean followed by a 2x decimation: cheap antialiased downsample for
-// the illumination field.
-std::vector<uint8_t> downsample2(const std::vector<uint8_t>& src, int w, int h, int dw, int dh) {
-    const std::vector<uint8_t> soft = box_mean(src, w, h, 1);
-    std::vector<uint8_t> out(static_cast<size_t>(dw) * dh);
-    const float sx = static_cast<float>(w) / static_cast<float>(dw);
-    const float sy = static_cast<float>(h) / static_cast<float>(dh);
-    for (int y = 0; y < dh; y++) {
-        const int sy_i = std::min(h - 1, static_cast<int>((y + 0.5f) * sy));
-        for (int x = 0; x < dw; x++) {
-            const int sx_i = std::min(w - 1, static_cast<int>((x + 0.5f) * sx));
-            out[static_cast<size_t>(y) * dw + x] = soft[static_cast<size_t>(sy_i) * w + sx_i];
-        }
-    }
-    return out;
-}
-
-// Bilinear upsample of a small single-channel map to full resolution.
-std::vector<uint8_t> upsample(const std::vector<uint8_t>& small, int sw, int sh, int dw, int dh) {
-    std::vector<uint8_t> out(static_cast<size_t>(dw) * dh);
-    const float sx = static_cast<float>(sw) / static_cast<float>(dw);
-    const float sy = static_cast<float>(sh) / static_cast<float>(dh);
-    parallel_rows(dh, [&](int begin, int end) {
-        for (int y = begin; y < end; y++) {
-            const float fy = std::clamp((y + 0.5f) * sy - 0.5f, 0.0f, static_cast<float>(sh - 1));
-            const int y0 = static_cast<int>(fy), y1 = std::min(sh - 1, y0 + 1);
-            const float ty = fy - y0;
-            for (int x = 0; x < dw; x++) {
-                const float fx = std::clamp((x + 0.5f) * sx - 0.5f, 0.0f, static_cast<float>(sw - 1));
-                const int x0 = static_cast<int>(fx), x1 = std::min(sw - 1, x0 + 1);
-                const float tx = fx - x0;
-                const float a = small[static_cast<size_t>(y0) * sw + x0];
-                const float b = small[static_cast<size_t>(y0) * sw + x1];
-                const float c = small[static_cast<size_t>(y1) * sw + x0];
-                const float d = small[static_cast<size_t>(y1) * sw + x1];
-                const float top = a + (b - a) * tx;
-                const float bottom = c + (d - c) * tx;
-                out[static_cast<size_t>(y) * dw + x] =
-                    static_cast<uint8_t>(std::clamp(top + (bottom - top) * ty + 0.5f, 0.0f, 255.0f));
-            }
-        }
-    });
-    return out;
-}
-
 }  // namespace
 
 ShadowGainMap shadow_gain_map(const Bitmap& bitmap, const ShadowOptions& options, std::stop_token stop) {
@@ -267,7 +178,9 @@ ShadowGainMap shadow_gain_map(const Bitmap& bitmap, const ShadowOptions& options
         }
     });
     // The illumination background: ink must not pull it down, so a closing
-    // first, then a wide blur, then the edge-aware pass.
+    // first, then a wide blur. A guided filter was tried here and rejected: its
+    // guide has to be the ink-free image, and guiding on raw luma copies text
+    // back into the estimate, which shows up as blotches after division.
     // Ink is a few pixels wide on the working copy; a small closing removes it
     // from the background estimate without eroding the page edge.
     const int close_radius = std::clamp(std::min(ww, wh) / 160, 2, 12);
@@ -275,20 +188,7 @@ ShadowGainMap shadow_gain_map(const Bitmap& bitmap, const ShadowOptions& options
     const std::vector<uint8_t> closed = close_luma(luma, ww, wh, close_radius);
     const int smooth_radius = std::clamp(std::min(ww, wh) / 40, 4, 40);
     if (stop.stop_requested()) return result;
-    const std::vector<uint8_t> blurred = box_mean(closed, ww, wh, smooth_radius);
-    // The guided filter only carries a smooth illumination field, so running it
-    // on a half-size pair costs a quarter and upsamples back without visible
-    // loss. A 3x3 box mean before subsampling keeps thin ink from aliasing.
-    std::vector<uint8_t> background;
-    if (ww >= 256 && wh >= 256) {
-        const int lw = std::max(16, ww / 2), lh = std::max(16, wh / 2);
-        const std::vector<uint8_t> guide_low = downsample2(luma, ww, wh, lw, lh);
-        const std::vector<uint8_t> source_low = downsample2(blurred, ww, wh, lw, lh);
-        const int low_radius = std::max(2, smooth_radius / 2);
-        background = upsample(guided_smooth(guide_low, source_low, lw, lh, low_radius), lw, lh, ww, wh);
-    } else {
-        background = guided_smooth(luma, blurred, ww, wh, smooth_radius);
-    }
+    const std::vector<uint8_t> background = box_mean(closed, ww, wh, smooth_radius);
     std::vector<uint8_t> gain(static_cast<size_t>(ww) * wh);
     parallel_rows(wh, [&](int begin, int end) {
         for (int y = begin; y < end; y++) {

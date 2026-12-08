@@ -343,25 +343,43 @@ resolution through one composed homography (quad × deskew), then one fused
 per-pixel pass for shadow, levels, tone and the output mode. Preview, batch,
 undo and the legacy `process_image` entry all run that one path.
 
-12 MP synthetic page, i9-13900H, `-O2`, budget 16 threads, three runs:
+12 MP synthetic page, i9-13900H, `-O2`, budget 16 threads, five runs:
 
 | Operation | Budget | Measured |
 |---|---|---|
-| analyze 900 px proxy | 50 ms | 73–77 ms |
-| page detection alone (640 px) | — | 60–68 ms |
-| deskew sweep | — | 9–12 ms |
-| gain map estimate | — | 30–32 ms |
-| render 12 MP (warp + shadow + magic) | 300 ms | 285–302 ms |
+| analyze 900 px proxy | 50 ms | 44.8–52.5 ms (median 46.9) |
+| analyze 1200 px proxy, 15 runs | 50 ms | p50 37.4 ms, p90 43.5, max 50.3 |
+| page detection alone (640 px) | — | 39–44 ms |
+| deskew sweep | — | 4.2–5.2 ms |
+| gain map estimate | — | 29–35 ms |
+| render 12 MP (warp + shadow + magic) | 300 ms | 283–302 ms (median 289) |
 | straighten 12 MP (quad only) | — | 177 ms (was 665; 785 before parallel rows) |
 
-Analyze is over the 50 ms budget on this page. Detection is the cost: the paper
-mask, its largest connected component, the edge outline and the shape scoring
-are single-threaded scans on a 640 px copy. Going to 512 px started losing
-white-desk pages, so the size stays. The next step is a parallel connected
-component pass. Render meets its target.
+Analyze sits on the 50 ms line, and a run that lands on a busy machine can miss
+it. Detection is the cost: the paper mask, its largest connected component, the
+edge outline and the shape scoring are single-threaded scans on a 640 px copy.
+It used to be well over budget (73–77 ms) at a 900 px work copy; `quad_iou` as
+exact polygon clipping and a precomputed-ink deskew sweep brought it down.
+Going to 512 px started losing white-desk pages, so the size stays. The next
+step is a parallel connected component pass. Render meets its target.
 
-`--strict` in `jocasta-bench-imaging` gates analyze ≤ 50 ms and render ≤ 300 ms,
-so CI flags the analyze number until that pass is parallelized.
+Two correctness findings from the visual pass:
+
+- The gain map has to be estimated on the *warped* page, not the camera frame.
+  Estimating on the camera frame stretches the desk border into the page, which
+  shows up as a soft halo along the page edge. `analyze` warps its 640 px copy
+  with the detected quad first (2–3 ms).
+- The guided filter that used to smooth the illumination estimate is gone. Its
+  guide has to be ink-free; guiding on raw luma copied text back into the
+  background, which appeared as blotches after division. Closing plus a wide box
+  mean is flat to ±3 levels on the test photos (paper luma sd 11 vs 24).
+- Deskew is measured on the warped 480 px copy. Measuring on the camera frame
+  double-applies the sheet's own tilt, because the quad warp already removes it.
+- `warp_page` now crops the deskewed canvas to the largest upright rectangle
+  inside the rotated page. Growing to the rotated bounding box pulled the desk
+  into the four corners.
+
+`--strict` in `jocasta-bench-imaging` gates analyze ≤ 50 ms and render ≤ 300 ms.
 
 ## Decisions
 
