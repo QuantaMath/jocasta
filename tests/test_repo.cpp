@@ -435,7 +435,8 @@ TEST_CASE("a failed category delete leaves everything in place") {
     // A trigger on the row delete makes the last step fail after the
     // document and child moves have already run inside the transaction.
     sqlite3* other = nullptr;
-    REQUIRE(sqlite3_open((dir.path / "library.db").c_str(), &other) == SQLITE_OK);
+    const std::string db_utf8 = path_to_utf8(dir.path / "library.db");
+    REQUIRE(sqlite3_open(db_utf8.c_str(), &other) == SQLITE_OK);
     REQUIRE(sqlite3_exec(other,
                          "CREATE TRIGGER block_category_delete BEFORE DELETE ON categories "
                          "BEGIN SELECT RAISE(ABORT, 'blocked'); END",
@@ -541,7 +542,7 @@ TEST_CASE("legacy tags are backfilled and duplicate identities merge") {
     }
     {
         sqlite3* db = nullptr;
-        REQUIRE(sqlite3_open(db_path.string().c_str(), &db) == SQLITE_OK);
+        REQUIRE(sqlite3_open(path_to_utf8(db_path).c_str(), &db) == SQLITE_OK);
         // A pre-migration row has no normalized key. The unique index permits
         // several NULLs, exactly the state a crash between migration and
         // backfill leaves behind.
