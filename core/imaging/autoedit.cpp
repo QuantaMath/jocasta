@@ -5,8 +5,14 @@
 #include <cstring>
 #include <exception>
 #include <future>
-// fitLine and getPerspectiveTransform both live in imgproc; OpenCV 5 moved the
-// latter there from calib3d, so imgproc alone builds on either major.
+// fitLine and getPerspectiveTransform sit in imgproc for OpenCV 4 and moved to
+// the geometry/calib3d modules in OpenCV 5, so pull in whichever exists.
+#if __has_include(<opencv2/geometry.hpp>)
+#include <opencv2/geometry.hpp>
+#endif
+#if __has_include(<opencv2/calib3d.hpp>)
+#include <opencv2/calib3d.hpp>
+#endif
 #include <opencv2/imgproc.hpp>
 
 #include "imaging/autopage.h"

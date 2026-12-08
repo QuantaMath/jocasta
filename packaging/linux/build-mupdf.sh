@@ -16,16 +16,18 @@ if [ ! -d "$src" ]; then
     tar -xzf "$archive" -C "$work"
 fi
 
-# MuPDF folds its bundled libjpeg (v90) into libmupdf.so and exports the
-# unversioned jpeg_* symbols. Any other libjpeg caller in the process then binds
-# to those and fails at the first call, so only the MuPDF API may stay visible.
-# The switch has to reach the final link, which is why it goes through LDFLAGS
-# rather than a second pass over the finished library.
+# MuPDF folds bundled third-party decoders into libmupdf.so and exports their
+# symbols. libjpeg is the damaging one: its unversioned jpeg_* entry points take
+# over any other libjpeg caller in the process, and a v80 caller then fails at
+# the first call. Hide the bundled decoders and keep everything else, which is
+# MuPDF's own API plus its font blobs.
 exports="$work/mupdf-exports.map"
 {
     echo "{"
-    echo "  global: fz_*; pdf_*; html_*; epub_*; svg_*; xps_*; cbz_*; ocg_*;"
-    echo "  local: *;"
+    echo "  local:"
+    echo "    jpeg_*; jinit_*; jcopy_*; jdiv_round_up; jround_up;"
+    echo "    opj_*; png_*; inflate*; deflate*; crc32*; adler32*; zlib*;"
+    echo "    jbig2_*; lcms2_*; cms*; hb_*; FT_*; xml*; fz_*_internal;"
     echo "};"
 } > "$exports"
 
