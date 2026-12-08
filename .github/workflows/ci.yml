@@ -32,7 +32,7 @@ jobs:
         uses: actions/cache@v4
         with:
           path: build-ci/mupdf
-          key: mupdf-1.27.0-ubuntu-24.04
+          key: mupdf-1.27.0-ubuntu-24.04-exports-v2
 
       - name: Build MuPDF
         run: |

@@ -42,7 +42,7 @@ jobs:
         uses: actions/cache@v4
         with:
           path: build/appimage/mupdf
-          key: mupdf-1.27.0-ubuntu-22.04
+          key: mupdf-1.27.0-ubuntu-22.04-exports-v2
 
       - name: Build AppImage
         run: bash packaging/linux/build-appimage.sh "${{ steps.version.outputs.value }}"
