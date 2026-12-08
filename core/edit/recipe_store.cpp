@@ -145,11 +145,14 @@ Result<EditRecipe> recipe_from_json(std::string_view json) {
         EditStage stage;
         stage.name = *name_field;
         if (auto enabled = json_field(object, "enabled")) stage.enabled = *enabled == "false" ? "false" : "true";
-        // Keep every parameter pair except the name and enabled flags. The
-        // body is an object body without its braces, matching params_json.
+        // Keep every parameter pair except the stage's own name and enabled
+        // flags. Only the first occurrence of each is the header: a stage may
+        // carry its own `name` parameter (the output mode does), and dropping
+        // every one of them silently lost the filter on the way back in.
         std::string& body = stage.params_json;
         body.clear();
         bool first = true;
+        bool seen_name = false, seen_enabled = false;
         size_t at = 0;
         while (at < object.size()) {
             const auto key_open = object.find('"', at);
@@ -175,7 +178,10 @@ Result<EditRecipe> recipe_from_json(std::string_view json) {
                 else if (c == ']' || c == '}') inner--;
                 else if (c == ',' && inner == 0) break;
             }
-            if (key != "name" && key != "enabled") {
+            const bool header = (key == "name" && !seen_name) || (key == "enabled" && !seen_enabled);
+            if (key == "name") seen_name = true;
+            if (key == "enabled") seen_enabled = true;
+            if (!header) {
                 if (!first) body += ',';
                 first = false;
                 body += '"' + escape(key) + "\":" + trim_copy(object.substr(value_colon + 1, value_end - value_colon - 1));

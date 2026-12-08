@@ -109,6 +109,19 @@ TEST_CASE("recipe JSON round trips and keeps stage order") {
     CHECK(recipe_to_json(*parsed) == json);
 }
 
+TEST_CASE("recipe JSON keeps a stage's own name parameter") {
+    // The output mode is serialized as `"name":"magic"`, which is also the key
+    // the stage header uses. Reading it back used to drop every `name` field,
+    // so the filter survived the preview and vanished on apply.
+    ImageOps ops;
+    ops.output_mode = OutputMode::magic_color;
+    const std::string json = recipe_to_json(recipe_from_image_ops(ops));
+    auto parsed = recipe_from_json(json);
+    REQUIRE(parsed);
+    CHECK(image_ops_from_recipe(*parsed).output_mode == OutputMode::magic_color);
+    CHECK(recipe_to_json(*parsed) == json);
+}
+
 TEST_CASE("recipe JSON rejects malformed input") {
     CHECK_FALSE(recipe_from_json("").ok());
     CHECK_FALSE(recipe_from_json("{}").ok());
