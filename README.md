@@ -17,12 +17,13 @@ plain C facade (`include/jocasta_api.h`). Data lives in SQLite with FTS5.
 
 ## Build
 
-Requirements: CMake 3.20+, a C++20 compiler, a C99 compiler, SQLite3
-development files. CUI, stb and doctest are vendored under `third_party/`;
-Linux uses the vendored MuPDF, Windows uses the MSYS2 `libmupdf` package, and
-release builds compile MuPDF from source.
+Requirements: CMake 3.20+, a C++20 compiler, a C99 compiler, SQLite3, OpenCV
+(core, imgproc, imgcodecs) and Leptonica development files. CUI, stb and doctest
+are vendored under `third_party/`; Linux uses the vendored MuPDF, Windows uses
+the MSYS2 `libmupdf` package, and release builds compile MuPDF from source.
 
 ```
+sudo apt install libsqlite3-dev libopencv-dev libleptonica-dev libx11-dev libxext-dev
 cmake -S . -B build -DCMAKE_BUILD_TYPE=RelWithDebInfo
 cmake --build build -j
 ```
@@ -37,7 +38,7 @@ cmake --build build-asan -j && ASAN_OPTIONS=detect_leaks=1 ./build-asan/jocasta_
 Windows (MSYS2 UCRT64; MuPDF comes from the package manager):
 
 ```
-pacman -S --needed mingw-w64-ucrt-x86_64-{gcc,cmake,ninja,pkgconf,sqlite3,libmupdf}
+pacman -S --needed mingw-w64-ucrt-x86_64-{gcc,cmake,ninja,pkgconf,sqlite3,libmupdf,opencv,leptonica}
 cmake -S . -B build-win -G Ninja
 cmake --build build-win -j
 ./build-win/jocasta_tests.exe

@@ -330,12 +330,18 @@ Search bench: insert 100k docs 31.0 s; `invoice` 48.9 ms avg.
 
 ## Phase 6 — optimization (CamScanner-grade path)
 
-OpenCV 4.10 (core, imgproc) and Leptonica 1.86 are linked into `jocasta_core` for
-detection and the single-resample warp; `libjpeg-turbo` decodes a large JPEG at
-1/2, 1/4 or 1/8 scale with EXIF orientation applied. Leptonica supplies text
-skew (`pixFindSkew`, sweep-and-search beyond its ±5° range) and B&W (background
-normalization + Sauvola, adaptive Otsu fallback). `cv::Mat` ↔ `PIX` conversions
-live only in `core/imaging/lept.cpp`.
+OpenCV (core, imgproc, imgcodecs) and Leptonica are linked into `jocasta_core`
+for detection and the single-resample warp; OpenCV's imgcodecs decodes a large
+JPEG at 1/2, 1/4 or 1/8 scale with EXIF orientation applied. Leptonica supplies
+text skew (`pixFindSkew`, sweep-and-search beyond its ±5° range) and B&W
+(background normalization + Sauvola, adaptive Otsu fallback). `cv::Mat` ↔ `PIX`
+conversions live only in `core/imaging/lept.cpp`.
+
+JPEG decoding goes through OpenCV rather than binding libjpeg directly. A
+release-build MuPDF folds its bundled libjpeg (v90) into `libmupdf.so` and
+exports unversioned `jpeg_*`, which would take over a second libjpeg caller in
+the process; `packaging/linux/build-mupdf.sh` hides those symbols and fails the
+build if any escape.
 
 Pipeline: `analyze()` on a 900 px proxy caches the page quad, the residual text
 angle and the illumination gain map; `render()` applies the recipe once at full

@@ -35,7 +35,9 @@ comply with the AGPL for the whole combined work.** The code confines MuPDF to
 CMake, Ninja, GCC/Clang and the system X11 development headers are build tools,
 not shipped inside the application.
 
-OpenCV and Leptonica are found by CMake at configure time (`libopencv-dev`,
-`libleptonica-dev`, or `-DJOCASTA_OPENCV_ROOT=` / `-DJOCASTA_LEPTONICA_ROOT=`).
-They are optional at runtime only in the sense that the build fails loudly when
-they are missing; nothing else in the app depends on them.
+OpenCV and Leptonica are found by CMake at configure time. On Linux that is
+`libopencv-dev` and `libleptonica-dev`, or `-DJOCASTA_OPENCV_ROOT=` /
+`-DJOCASTA_LEPTONICA_ROOT=` for a local prefix. On Windows (MSYS2) they come
+from pkg-config as `opencv5` and `lept`, because MSYS2 ships OpenCV 5 with its
+headers under `include/opencv5`. The build fails loudly when either is missing;
+nothing else in the app depends on them.
