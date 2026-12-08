@@ -257,13 +257,17 @@ TEST_CASE("the streaming PDF writer keeps page order and abandons cleanly") {
     REQUIRE(writer.finish());
     CHECK_FALSE(writer.finish());   // already closed
 
-    PdfEngine engine;
-    REQUIRE(engine.open(path));
-    CHECK(engine.pageCount() == 3);
-    Bitmap page;
-    REQUIRE(engine.render(1, 0.5f, page));
-    CHECK(pixel_at(page, page.width / 2, page.height / 2, 1) > 150);
-    CHECK(pixel_at(page, page.width / 2, page.height / 2, 0) < 100);
+    {
+        // Windows locks an open file, so the reader must close before the
+        // writer reopens the same path below.
+        PdfEngine engine;
+        REQUIRE(engine.open(path));
+        CHECK(engine.pageCount() == 3);
+        Bitmap page;
+        REQUIRE(engine.render(1, 0.5f, page));
+        CHECK(pixel_at(page, page.width / 2, page.height / 2, 1) > 150);
+        CHECK(pixel_at(page, page.width / 2, page.height / 2, 0) < 100);
+    }
 
     // Abandon removes the partial file, so a cancelled batch leaves nothing.
     const auto partial = tmp.path / "partial.pdf";
