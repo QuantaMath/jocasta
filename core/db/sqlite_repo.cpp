@@ -3,6 +3,7 @@
 #include <sqlite3.h>
 
 #include <algorithm>
+#include <charconv>
 #include <cstring>
 #include <filesystem>
 #include <map>
@@ -11,6 +12,7 @@
 #include <set>
 #include <cstdio>
 #include <sstream>
+#include <system_error>
 
 #include "db/migrations.h"
 #include "platform.h"
@@ -152,16 +154,34 @@ Binding bi(int64_t v) { Binding b; b.kind = Binding::Kind::integer; b.i = v; ret
 // the FROM clause, so every condition references the document alias d.
 void append_search_filters(const ParsedQuery& q, std::string& where, std::vector<Binding>& filters) {
     int sub = 0;
-    auto add_category_filter = [&](std::string value) {
+    auto add_placeholders = [](std::string& out, size_t count) {
+        for (size_t i = 0; i < count; ++i) {
+            if (i) out += ',';
+            out += '?';
+        }
+    };
+    auto add_category_filter = [&](std::string value, bool negated) {
         std::string alias = "cat" + std::to_string(++sub);
-        where += " AND EXISTS (WITH RECURSIVE " + alias + "(id) AS ("
+        where += negated ? " AND NOT EXISTS (WITH RECURSIVE " : " AND EXISTS (WITH RECURSIVE ";
+        where += alias + "(id) AS ("
                  "SELECT id FROM categories WHERE name=? COLLATE NOCASE "
                  "UNION ALL SELECT c2.id FROM categories c2 JOIN " + alias + " ON c2.parent_id=" + alias + ".id) "
                  "SELECT 1 FROM " + alias + " WHERE " + alias + ".id=d.category_id)";
         filters.push_back(bt(std::move(value)));
     };
-    for (const auto& name : q.categories) add_category_filter(name);
-    if (q.category_id) {
+    for (const auto& name : q.categories) add_category_filter(name, false);
+    for (const auto& name : q.excluded_categories) add_category_filter(name, true);
+    if (!q.category_ids.empty()) {
+        // Any selected category matches, and a category matches its descendants.
+        std::string alias = "cat" + std::to_string(++sub);
+        std::string marks;
+        add_placeholders(marks, q.category_ids.size());
+        where += " AND EXISTS (WITH RECURSIVE " + alias + "(id) AS ("
+                 "SELECT id FROM categories WHERE id IN (" + marks + ") "
+                 "UNION ALL SELECT c2.id FROM categories c2 JOIN " + alias + " ON c2.parent_id=" + alias + ".id) "
+                 "SELECT 1 FROM " + alias + " WHERE " + alias + ".id=d.category_id)";
+        for (int64_t id : q.category_ids) filters.push_back(bi(id));
+    } else if (q.category_id) {
         std::string alias = "cat" + std::to_string(++sub);
         where += " AND EXISTS (WITH RECURSIVE " + alias + "(id) AS ("
                  "SELECT id FROM categories WHERE id=? "
@@ -178,7 +198,21 @@ void append_search_filters(const ParsedQuery& q, std::string& where, std::vector
                  "WHERE t.normalized_name=?)";
         filters.push_back(bt(std::move(normalized)));
     }
-    if (q.tag_id) {
+    for (const auto& tag : q.excluded_tags) {
+        std::string normalized = normalize_tag(tag);
+        if (normalized.empty()) continue;
+        where += " AND d.id NOT IN (SELECT dt.document_id FROM document_tags dt JOIN tags t ON t.id=dt.tag_id "
+                 "WHERE t.normalized_name=?)";
+        filters.push_back(bt(std::move(normalized)));
+    }
+    if (!q.tag_ids.empty()) {
+        // Any selected tag matches; the whole facet is one membership test.
+        std::string marks;
+        add_placeholders(marks, q.tag_ids.size());
+        where += " AND d.id IN (SELECT dt.document_id FROM document_tags dt WHERE dt.tag_id IN (" +
+                 marks + "))";
+        for (int64_t id : q.tag_ids) filters.push_back(bi(id));
+    } else if (q.tag_id) {
         where += " AND EXISTS (SELECT 1 FROM document_tags dt WHERE dt.document_id=d.id AND dt.tag_id=?)";
         filters.push_back(bi(q.tag_id));
     }
@@ -186,34 +220,43 @@ void append_search_filters(const ParsedQuery& q, std::string& where, std::vector
         where += " AND d.mime LIKE ?";
         filters.push_back(bt(mime));
     }
+    for (const auto& mime : q.excluded_mimes) {
+        where += " AND d.mime NOT LIKE ?";
+        filters.push_back(bt(mime));
+    }
     // Written as an OR over the indexed columns so SQLite can use a
     // multi-index OR; COALESCE(NULLIF(...)) forced a full scan.
-    if (q.before) {
-        const std::string bound = normalize_doc_date(*q.before).value_or(*q.before);
-        where += " AND ((d.doc_date IS NOT NULL AND d.doc_date<>'' AND d.doc_date < ?)"
-                 " OR ((d.doc_date IS NULL OR d.doc_date='') AND d.added_at < ?))";
+    auto add_date_filter = [&](const std::string& raw, bool after, bool negated) {
+        const std::string bound = normalize_doc_date(raw).value_or(raw);
+        where += negated ? " AND NOT " : " AND ";
+        where += after
+            ? "((d.doc_date IS NOT NULL AND d.doc_date<>'' AND d.doc_date >= ?)"
+              " OR ((d.doc_date IS NULL OR d.doc_date='') AND d.added_at >= ?))"
+            : "((d.doc_date IS NOT NULL AND d.doc_date<>'' AND d.doc_date < ?)"
+              " OR ((d.doc_date IS NULL OR d.doc_date='') AND d.added_at < ?))";
         filters.push_back(bt(bound));
         filters.push_back(bt(bound));
-    }
-    if (q.after) {
-        const std::string bound = normalize_doc_date(*q.after).value_or(*q.after);
-        where += " AND ((d.doc_date IS NOT NULL AND d.doc_date<>'' AND d.doc_date >= ?)"
-                 " OR ((d.doc_date IS NULL OR d.doc_date='') AND d.added_at >= ?))";
-        filters.push_back(bt(bound));
-        filters.push_back(bt(bound));
-    }
-    if (q.size) {
+    };
+    if (q.before) add_date_filter(*q.before, false, false);
+    if (q.excluded_before) add_date_filter(*q.excluded_before, false, true);
+    if (q.after) add_date_filter(*q.after, true, false);
+    if (q.excluded_after) add_date_filter(*q.excluded_after, true, true);
+
+    auto add_size_filter = [&](const SizeConstraint& size, bool negated) {
         const char* op = "=";
-        switch (q.size->op) {
+        switch (size.op) {
             case SizeConstraint::Op::lt: op = "<"; break;
             case SizeConstraint::Op::lte: op = "<="; break;
             case SizeConstraint::Op::gt: op = ">"; break;
             case SizeConstraint::Op::gte: op = ">="; break;
             case SizeConstraint::Op::eq: op = "="; break;
         }
-        where += std::string(" AND d.size_bytes ") + op + " ?";
-        filters.push_back(bi(static_cast<int64_t>(q.size->bytes)));
-    }
+        if (negated) where += std::string(" AND NOT (d.size_bytes ") + op + " ?)";
+        else where += std::string(" AND d.size_bytes ") + op + " ?";
+        filters.push_back(bi(static_cast<int64_t>(size.bytes)));
+    };
+    if (q.size) add_size_filter(*q.size, false);
+    if (q.excluded_size) add_size_filter(*q.excluded_size, true);
     if (q.inbox) {
         where += " AND d.category_id IS NULL AND NOT EXISTS "
                  "(SELECT 1 FROM document_tags dt WHERE dt.document_id=d.id)";
@@ -1161,7 +1204,14 @@ public:
         }
         {
             Stmt st(read_, "SELECT COALESCE(value,'0') FROM meta WHERE key='duplicates_avoided'");
-            if (st.step() == SQLITE_ROW) s.duplicates_avoided = std::stoll(col_text(st.get(), 0));
+            if (st.step() == SQLITE_ROW) {
+                std::string value = col_text(st.get(), 0);
+                int64_t parsed = 0;
+                const char* begin = value.data();
+                const char* end = begin + value.size();
+                auto [ptr, ec] = std::from_chars(begin, end, parsed);
+                if (ec == std::errc{} && ptr == end) s.duplicates_avoided = parsed;
+            }
         }
         {
             Stmt st(read_, "SELECT count(*) FROM jobs WHERE state IN ('queued','running')");
@@ -1179,7 +1229,7 @@ public:
             Stmt st(read_,
                     "SELECT COALESCE(c.name,'Uncategorized'),count(*),COALESCE(sum(d.size_bytes),0) "
                     "FROM documents d LEFT JOIN categories c ON c.id=d.category_id "
-                    "WHERE d.status='active' GROUP BY c.name ORDER BY count(*) DESC");
+                    "WHERE d.status='active' GROUP BY d.category_id ORDER BY count(*) DESC");
             while (st.step() == SQLITE_ROW)
                 s.by_category.push_back({col_text(st.get(), 0), sqlite3_column_int64(st.get(), 1),
                                          sqlite3_column_int64(st.get(), 2)});
@@ -1323,9 +1373,12 @@ private:
                    : sqlite_status(db_, "begin");
     }
     Status commit() {
-        return sqlite3_exec(db_, "COMMIT", nullptr, nullptr, nullptr) == SQLITE_OK
-                   ? Status{}
-                   : sqlite_status(db_, "commit");
+        if (sqlite3_exec(db_, "COMMIT", nullptr, nullptr, nullptr) == SQLITE_OK) return {};
+        Status status = sqlite_status(db_, "commit");
+        // A failed COMMIT leaves the transaction open; without this every
+        // later BEGIN fails until the library is reopened.
+        sqlite3_exec(db_, "ROLLBACK", nullptr, nullptr, nullptr);
+        return status;
     }
     Status rollback(std::string message) {
         sqlite3_exec(db_, "ROLLBACK", nullptr, nullptr, nullptr);
@@ -1361,13 +1414,19 @@ private:
         if (count.step() == SQLITE_ROW && sqlite3_column_int(count.get(), 0) == 0) return {};
         if (auto st = begin(); !st) return st;
         const std::string now = now_iso8601();
-        Stmt all(db_, "SELECT id,name FROM tags ORDER BY id");
-        if (!all) return rollback(all.error());
+        // Materialize the rows first: mutating tags while this SELECT is
+        // stepping leaves SQLite's scan order undefined.
+        std::vector<std::pair<int64_t, std::string>> rows;
+        {
+            Stmt all(db_, "SELECT id,name FROM tags ORDER BY id");
+            if (!all) return rollback(all.error());
+            while (all.step() == SQLITE_ROW)
+                rows.emplace_back(sqlite3_column_int64(all.get(), 0), col_text(all.get(), 1));
+        }
         std::map<std::string, int64_t> canonical;
         std::set<int64_t> touched;
-        while (all.step() == SQLITE_ROW) {
-            int64_t id = sqlite3_column_int64(all.get(), 0);
-            std::string display = clean_tag_display(col_text(all.get(), 1));
+        for (const auto& [id, raw_name] : rows) {
+            std::string display = clean_tag_display(raw_name);
             std::string normalized = normalize_tag(display);
             if (normalized.empty()) {
                 Stmt docs(db_, "SELECT document_id FROM document_tags WHERE tag_id=?");
@@ -1487,14 +1546,8 @@ private:
         std::string title = fold(col_text(row.get(), 0));
         std::string notes = fold(col_text(row.get(), 1));
         std::string name = fold(col_text(row.get(), 2));
-        std::string path = col_text(row.get(), 3);
         std::string body = fold(col_text(row.get(), 4));
         std::string tags = fold(col_text(row.get(), 5));
-        // Folder names are searchable through the filename column as well.
-        std::string folder = path;
-        size_t last_slash = folder.find_last_of('/');
-        if (last_slash != std::string::npos) folder = folder.substr(0, last_slash);
-        if (!folder.empty()) name += " " + fold(folder);
 
         Stmt del_fts(db_, "DELETE FROM doc_fts WHERE rowid=?");
         del_fts.integer(1, id);

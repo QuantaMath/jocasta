@@ -624,3 +624,26 @@ TEST_CASE("C facade: locale, tag identity and the shared category assignment") {
     CHECK(std::string(jn_calendar(lib)) == "jalali");
     jn_close(lib);
 }
+
+TEST_CASE("C facade: filtered search validates its facet counts") {
+    TempDir dir;
+    jn_lib* lib = nullptr;
+    REQUIRE(jn_open(jocasta::path_to_utf8(dir.path / "lib").c_str(), &lib).code == JN_OK);
+
+    uint64_t generation = 0;
+    jn_search_filter bad{};
+    bad.category_count = -1;
+    CHECK(jn_search_filtered(lib, "", 0, 10, &bad, nullptr, &generation).code == JN_ERR_INVALID);
+
+    bad = {};
+    bad.tag_count = 1;   // count without an array
+    CHECK(jn_search_filtered(lib, "", 0, 10, &bad, nullptr, &generation).code == JN_ERR_INVALID);
+
+    jn_search_filter empty{};
+    CHECK(jn_search_filtered(lib, "", 0, 10, &empty, nullptr, &generation).code == JN_OK);
+    CHECK(generation > 0);
+    CHECK(jn_search_filtered(lib, "", 0, 10, nullptr, nullptr, &generation).code == JN_OK);
+    CHECK(generation > 0);
+
+    jn_close(lib);
+}

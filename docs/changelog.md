@@ -300,6 +300,36 @@ with FTS5 (`packaging/linux/build-sqlite.sh`) and links it statically. The
 Windows build uses the MSYS2 `libmupdf` package, bundles the runtime DLLs with
 `packaging/windows/collect-dlls.sh`, and NSIS writes the installer.
 
+## M13 Multi-select facets and the Windows crash
+
+Filtering accepts any number of categories and tags. Ids are stored as lists
+(`jn_search_filter` / `jn_search_filtered`); a document matches when it carries
+any selected category (descendants included) or any selected tag, and the two
+facets are ANDed. Category and tag popovers gained a search field, Select all
+and Clear; the sidebar sets one id and clears the other facet. Facet checkboxes
+stretch to the popover width so the whole row is clickable, and `pad_y` spaces
+the rows.
+
+Fixed: deleting a category crashed the app. The Persian catalog carried
+`٪d` (U+066A) in the two delete-dialog strings, so `snprintf` read the document
+count as a `char *`. Both entries use `%d`, and `test_i18n` now fails when a
+translation drops a printf conversion.
+
+Other fixes in this release: rule evaluation skips text rules at import when no
+text exists yet, and a timed-out rule pass leaves the import unclassified;
+PDF deadlines are polled by the rendering thread instead of a watchdog thread
+writing MuPDF's cookie; page text extraction reports cancellation and size caps
+as incomplete instead of a valid short body; edit and revert jobs are ordered by
+a per-document epoch so a stale job cannot publish over a newer one; page-cache
+keys include the editor/original view; print previews use unique temp names.
+
+Verified: 273 test cases / 89626 assertions pass in `build` and `build-asan`.
+On Xvfb with the library locale set to `fa`, deleting a category renders
+"1 سند به «بدون دسته» منتقل می‌شود", removes the row, moves documents to
+Uncategorized, and leaves the process running; a parent with two children
+promotes both to root. Removing a file from a category (context menu → Category
+→ Uncategorized) clears `category_id` without a crash.
+
 ## Known gaps
 
 - Drag and drop from a file manager is unverified; Xvfb has no drag source.

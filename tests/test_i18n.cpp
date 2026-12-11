@@ -1,7 +1,13 @@
 #include "doctest.h"
 
 #include <cstdint>
+#include <cstring>
+#include <cctype>
+#include <filesystem>
+#include <fstream>
+#include <sstream>
 #include <string>
+#include <vector>
 
 #include "i18n/jalali.h"
 #include "i18n/locale.h"
@@ -346,3 +352,60 @@ TEST_CASE("localized integer parsing rejects overflow at the int64 limits") {
     CHECK_FALSE(parse_localized_int("99999999999999999999999999", &value));
 }
 
+
+// The Persian catalog is handed to snprintf in a few places, so a stray
+// non-ASCII percent sign that hides a conversion reads a pointer-sized value
+// from an int and crashes. Every pair must carry the same conversions.
+TEST_CASE("catalog translations keep the printf conversions of their source") {
+    std::ifstream in(std::filesystem::path(JOCASTA_SOURCE_DIR) / "ui" / "i18n.c");
+    REQUIRE(in);
+    std::ostringstream text;
+    text << in.rdbuf();
+    const std::string src = text.str();
+
+    auto conversions = [](const std::string& s) {
+        std::vector<char> out;
+        for (size_t i = 0; i + 1 < s.size(); i++) {
+            if (s[i] != '%') continue;
+            size_t j = i + 1;
+            while (j < s.size() && std::strchr("-+ #0", s[j])) j++;
+            while (j < s.size() && std::isdigit(static_cast<unsigned char>(s[j]))) j++;
+            if (j < s.size() && s[j] == '.') {
+                j++;
+                while (j < s.size() && std::isdigit(static_cast<unsigned char>(s[j]))) j++;
+            }
+            // "100%" and "Scale (%)" hold a literal percent with no conversion.
+            if (j < s.size() && s[j] != ')' && std::strchr("diouxXeEfgGaAcspn%", s[j]))
+                out.push_back(s[j]);
+            i = j;
+        }
+        return out;
+    };
+
+    const char* key = "kCatalog[] = {";
+    size_t at = src.find(key);
+    REQUIRE(at != std::string::npos);
+    size_t end = src.find("\n};", at);
+    REQUIRE(end != std::string::npos);
+
+    int pairs = 0;
+    size_t p = at;
+    while ((p = src.find('{', p)) != std::string::npos && p < end) {
+        size_t q = src.find('}', p);
+        if (q == std::string::npos || q > end) break;
+        std::string entry = src.substr(p + 1, q - p - 1);
+        // Split on the comma between the two quoted strings.
+        size_t first = entry.find('"'), close_first = entry.find("\",", first);
+        p = q + 1;
+        if (first == std::string::npos || close_first == std::string::npos) continue;
+        size_t second = entry.find('"', close_first + 2);
+        size_t close_second = entry.rfind('"');
+        if (second == std::string::npos || close_second <= second) continue;
+        std::string en = entry.substr(first + 1, close_first - first - 1);
+        std::string fa = entry.substr(second + 1, close_second - second - 1);
+        pairs++;
+        INFO("entry: " << en);
+        CHECK(conversions(en) == conversions(fa));
+    }
+    CHECK(pairs > 400);
+}

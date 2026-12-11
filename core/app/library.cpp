@@ -40,6 +40,48 @@ std::string json_string(std::string_view json, std::string_view key, std::string
     return std::string(json.substr(q1 + 1, q2 - q1 - 1));
 }
 
+// Reads a string member of a flat JSON object. Unlike json_string above this
+// accepts whitespace around the colon and decodes the escapes json_escape()
+// writes, so a folder containing a backslash or quote survives the round trip.
+std::string json_object_string(std::string_view json, std::string_view key) {
+    std::string needle = "\"" + std::string(key) + "\"";
+    size_t at = json.find(needle);
+    if (at == std::string_view::npos) return {};
+    size_t p = at + needle.size();
+    auto skip_ws = [&] {
+        while (p < json.size() &&
+               (json[p] == ' ' || json[p] == '\t' || json[p] == '\n' || json[p] == '\r'))
+            p++;
+    };
+    skip_ws();
+    if (p >= json.size() || json[p] != ':') return {};
+    skip_ws();
+    if (p >= json.size() || json[p] != '"') return {};
+    p++;
+    std::string out;
+    while (p < json.size()) {
+        char ch = json[p++];
+        if (ch == '"') return out;
+        if (ch != '\\') {
+            out.push_back(ch);
+            continue;
+        }
+        if (p >= json.size()) return {};
+        switch (json[p++]) {
+            case '"': out.push_back('"'); break;
+            case '\\': out.push_back('\\'); break;
+            case '/': out.push_back('/'); break;
+            case 'b': out.push_back('\b'); break;
+            case 'f': out.push_back('\f'); break;
+            case 'n': out.push_back('\n'); break;
+            case 'r': out.push_back('\r'); break;
+            case 't': out.push_back('\t'); break;
+            default: return {};
+        }
+    }
+    return {};
+}
+
 // Distinct per process, generation and call: printing and scanning share tmp/.
 std::string temp_token() {
     static thread_local std::mt19937_64 rng{std::random_device{}()};
@@ -237,11 +279,12 @@ Status Library::open(const fs::path& root, LibraryConfig config) {
                     if (!png) { repo_->fail_job(job_id, png.status().message); return; }
                     std::string bytes(reinterpret_cast<const char*>(png->data()), png->size());
                     auto written = store_->write_thumbnail(d->sha256, bytes);
-                    repo_->finish_job(job_id);
                     if (!written) {
+                        repo_->fail_job(job_id, written.status().message);
                         events_.push(make_event(EventType::job_error, id, 0, 0, 0, 1, written.status().message));
                         return;
                     }
+                    repo_->finish_job(job_id);
                     events_.push(make_event(EventType::thumb_ready, id, 0, 0, 0, 0, {}));
                 });
             } else if (job.kind == "extract" && job.document_id) {
@@ -253,8 +296,17 @@ Status Library::open(const fs::path& root, LibraryConfig config) {
                     fs::path abs = store_->absolute(d->rel_path);
                     auto text = extract_text(d->mime, abs, limits, stop);
                     if (!text) { repo_->fail_job(job_id, text.status().message); return; }
-                    repo_->set_text(id, text->body, text->has_text_layer);
-                    if (text->page_count) repo_->set_page_count(id, text->page_count);
+                    if (text->incomplete) {
+                        repo_->fail_job(job_id, "interrupted");
+                        return;
+                    }
+                    Status stored = repo_->set_text(id, text->body, text->has_text_layer);
+                    if (stored && text->page_count) stored = repo_->set_page_count(id, text->page_count);
+                    if (!stored) {
+                        repo_->fail_job(job_id, stored.message);
+                        events_.push(make_event(EventType::job_error, id, 0, 0, 0, 1, stored.message));
+                        return;
+                    }
                     apply_text_rules(id, text->body);
                     repo_->finish_job(job_id);
                     events_.push(make_event(EventType::index_done, id, 0, 0, 0, 0, {}));
@@ -273,6 +325,13 @@ void Library::close() {
     if (jobs_) {
         jobs_->cancel_all();
         jobs_.reset();
+    }
+    // Nothing pushes after the workers are gone. Drop their queued events so a
+    // reopened handle does not deliver the previous library's results.
+    {
+        Event drained;
+        while (events_.pop(drained)) {
+        }
     }
     if (repo_) repo_->close();
     repo_.reset();
@@ -299,6 +358,10 @@ void Library::close() {
         rules_preview_.reset();
         print_preview_.reset();
         print_preview_gen_ = 0;
+        preview_generation_ = 0;
+        preview_done_generation_ = 0;
+        preview_result_.reset();
+        preview_error_.clear();
         last_error_.clear();
     }
     open_ = false;
@@ -322,11 +385,9 @@ uint64_t Library::import_paths(const std::vector<std::string>& paths, std::optio
     // than in each caller.
     std::vector<std::string> files;
     files.reserve(paths.size());
-    bool expanded = false;
     for (const auto& path : paths) {
         std::error_code ec;
         if (fs::is_directory(path, ec) && !ec) {
-            expanded = true;
             for (auto it = fs::recursive_directory_iterator(
                      path, fs::directory_options::skip_permission_denied, ec);
                  it != fs::recursive_directory_iterator(); it.increment(ec)) {
@@ -339,12 +400,18 @@ uint64_t Library::import_paths(const std::vector<std::string>& paths, std::optio
         }
     }
     if (files.empty()) return 0;
-    if (expanded) std::sort(files.begin(), files.end());
+    // A file can arrive both on its own and through its folder; ingest it once.
+    std::sort(files.begin(), files.end());
+    files.erase(std::unique(files.begin(), files.end()), files.end());
     const LibraryConfig cfg = config_snapshot();
     bool do_move = move.value_or(cfg.import_mode == "move");
     const uint64_t max_bytes = static_cast<uint64_t>(cfg.max_file_mb) * 1024 * 1024;
     const RenderLimits limits = cfg.limits;
-    jobs_->post("batch:" + std::to_string(gen), [this, files = std::move(files), gen, do_move, max_bytes, limits](std::stop_token stop) {
+    // A cancel can land before a worker picks the job up; the cleanup then
+    // emits the terminal event so the UI does not wait on a run that never was.
+    auto started = std::make_shared<std::atomic<bool>>(false);
+    jobs_->post("batch:" + std::to_string(gen), [this, files = std::move(files), gen, do_move, max_bytes, limits, started](std::stop_token stop) {
+        started->store(true);
         IngestOptions options;
         options.move = do_move;
         options.max_bytes = max_bytes;
@@ -386,6 +453,9 @@ uint64_t Library::import_paths(const std::vector<std::string>& paths, std::optio
         done.code = cancelled ? 2 : (failed ? 1 : 0);
         done.message = summary;
         events_.push(std::move(done));
+    }, [this, gen, started] {
+        if (started->load()) return;
+        events_.push(make_event(EventType::ingest_done, 0, gen, 0, 0, 2, "Import cancelled"));
     });
     return gen;
 }
@@ -418,11 +488,12 @@ void Library::queue_followups(int64_t document_id, std::string_view mime) {
             }
             std::string bytes(reinterpret_cast<const char*>(png->data()), png->size());
             auto written = store_->write_thumbnail(d->sha256, bytes);
-            if (job_id) repo_->finish_job(job_id);
             if (!written) {
+                if (job_id) repo_->fail_job(job_id, written.status().message);
                 events_.push(make_event(EventType::job_error, document_id, 0, 0, 0, 1, written.status().message));
                 return;
             }
+            if (job_id) repo_->finish_job(job_id);
             events_.push(make_event(EventType::thumb_ready, document_id, 0, 0, 0, 0, {}));
         });
     }
@@ -441,8 +512,17 @@ void Library::queue_followups(int64_t document_id, std::string_view mime) {
                 events_.push(make_event(EventType::job_error, document_id, 0, 0, 0, 1, text.status().message));
                 return;
             }
-            repo_->set_text(document_id, text->body, text->has_text_layer);
-            if (text->page_count) repo_->set_page_count(document_id, text->page_count);
+            if (text->incomplete) {
+                if (job_id) repo_->fail_job(job_id, "interrupted");
+                return;
+            }
+            Status stored = repo_->set_text(document_id, text->body, text->has_text_layer);
+            if (stored && text->page_count) stored = repo_->set_page_count(document_id, text->page_count);
+            if (!stored) {
+                if (job_id) repo_->fail_job(job_id, stored.message);
+                events_.push(make_event(EventType::job_error, document_id, 0, 0, 0, 1, stored.message));
+                return;
+            }
             apply_text_rules(document_id, text->body);
             if (job_id) repo_->finish_job(job_id);
             events_.push(make_event(EventType::index_done, document_id, 0, 0, 0, 0, {}));
@@ -460,16 +540,11 @@ void Library::apply_text_rules(int64_t document_id, std::string_view body) {
     input.mime = doc->mime;
     input.extension = extension_of_path(doc->rel_path);
     input.text = std::string(body);
-    // Source folder from extra_json.
-    std::string extra = doc->extra_json;
-    size_t at = extra.find("\"source_folder\":\"");
-    if (at != std::string::npos) {
-        size_t start = at + 17;
-        size_t end = extra.find('"', start);
-        if (end != std::string::npos) input.folder = extra.substr(start, end - start);
-    }
+    input.folder = json_object_string(doc->extra_json, "source_folder");
     const int budget_ms = config_snapshot().limits.text_timeout_ms;
     RuleDecision decision = RuleEngine{}.evaluate(*rules, input, nullptr, budget_ms);
+    // A deadline cut the pass short; applying half a decision would persist it.
+    if (decision.timed_out) return;
     if (!decision.category_id && decision.tag_ids.empty()) return;
     std::optional<int64_t> category;
     if (decision.category_id && !doc->category_id) category = decision.category_id;
@@ -478,12 +553,24 @@ void Library::apply_text_rules(int64_t document_id, std::string_view body) {
 
 uint64_t Library::search(std::string raw, int offset, int limit, int64_t category_id, int64_t tag_id,
                          std::string sort) {
+    std::vector<int64_t> category_ids;
+    std::vector<int64_t> tag_ids;
+    if (category_id) category_ids.push_back(category_id);
+    if (tag_id) tag_ids.push_back(tag_id);
+    return search_filtered(std::move(raw), offset, limit, std::move(category_ids), std::move(tag_ids),
+                           std::move(sort));
+}
+
+uint64_t Library::search_filtered(std::string raw, int offset, int limit,
+                                  std::vector<int64_t> category_ids, std::vector<int64_t> tag_ids,
+                                  std::string sort) {
     uint64_t gen = next_generation_.fetch_add(1);
     if (!open_ || !jobs_ || !search_) return 0;
-    jobs_->post("search", [this, raw = std::move(raw), offset, limit, gen, category_id, tag_id,
+    jobs_->post("search", [this, raw = std::move(raw), offset, limit, gen,
+                           category_ids = std::move(category_ids), tag_ids = std::move(tag_ids),
                            sort = std::move(sort)](std::stop_token stop) {
         if (stop.stop_requested()) return;
-        auto result = search_->search(raw, offset, limit, category_id, tag_id, sort);
+        auto result = search_->search_filtered(raw, offset, limit, category_ids, tag_ids, sort);
         if (stop.stop_requested()) return;
         if (!result) {
             set_last_error(result.status().message);
@@ -618,12 +705,18 @@ Status Library::purge_document(int64_t id) {
     if (!doc) return doc.status();
     if (doc->status != "trashed") return Status::error(Error::invalid_argument, "only trashed documents can be purged");
     if (auto st = repo_->delete_document(id); !st) return st;   // row first: no row points at a missing file
-    fs::path rel = doc->rel_path;
-    fs::path trash = store_->files_root() / "trash" / store_->absolute(doc->rel_path).filename();
+    if (!BlobStore::is_valid_rel_path(doc->rel_path)) {
+        // The row is gone; a path that cannot resolve must not be joined with
+        // trash/, which would target the directory itself.
+        repo_->audit("purge", id, doc->title);
+        return {};
+    }
+    std::string_view rel = doc->rel_path;
+    fs::path trash = store_->files_root() / "trash" / store_->absolute(rel).filename();
     std::error_code ec;
     fs::remove(trash, ec);
-    fs::remove(store_->absolute(doc->rel_path), ec);
-    fs::remove(store_->thumbnail_path(doc->sha256), ec);
+    store_->purge_file(rel);
+    store_->purge_file(store_->thumbnail_rel(doc->sha256));
     if (derived_) derived_->remove_document(id);
     pyramid_.erase(static_cast<uint64_t>(id));
     repo_->audit("purge", 0, doc->title);
@@ -724,8 +817,8 @@ std::shared_ptr<LibraryStats> Library::stats() {
     return stats_;
 }
 
-void Library::start_integrity(bool full_hash) {
-    if (!open_ || !jobs_ || !repo_ || !store_ || integrity_running_.exchange(true)) return;
+bool Library::start_integrity(bool full_hash) {
+    if (!open_ || !jobs_ || !repo_ || !store_ || integrity_running_.exchange(true)) return false;
     jobs_->post("integrity", [this, full_hash](std::stop_token stop) {
         IntegrityChecker checker(*repo_, *store_);
         IntegrityReport report = checker.check(full_hash, stop);
@@ -736,6 +829,7 @@ void Library::start_integrity(bool full_hash) {
         integrity_running_ = false;
         events_.push(make_event(EventType::integrity_done, 0, 0, 0, 0, report.cancelled ? 2 : 0, {}));
     });
+    return true;
 }
 
 std::shared_ptr<IntegrityReport> Library::integrity() {
@@ -813,8 +907,10 @@ void Library::start_rules(bool dry_run, const std::vector<int64_t>& document_ids
             input.filename = doc->orig_name;
             input.mime = doc->mime;
             input.extension = extension_of_path(doc->rel_path);
+            input.folder = json_object_string(doc->extra_json, "source_folder");
             input.text = std::move(body);
             RuleDecision decision = RuleEngine{}.evaluate(*rules, input, nullptr, budget_ms);
+            if (decision.timed_out) continue;
             preview->scanned++;
             if (decision.matched_rule_ids.empty()) continue;
             preview->matched++;
@@ -832,13 +928,14 @@ void Library::start_rules(bool dry_run, const std::vector<int64_t>& document_ids
             for (int64_t rid : decision.matched_rule_ids)
                 for (const auto& r : *rules)
                     if (r.id == rid) row.rules.push_back(r.name);
-            preview->rows.push_back(std::move(row));
+            if (dry_run) preview->rows.push_back(std::move(row));
             if (!dry_run) {
                 std::optional<int64_t> category;
                 if (decision.category_id && !doc->category_id) category = decision.category_id;
                 repo_->apply_classification(id, category, decision.tag_ids);
             }
-            if (preview->rows.size() >= 500) break;
+            // The row list is only for the preview; an apply run keeps going.
+            if (dry_run && preview->rows.size() >= 500) break;
         }
         preview->done = true;
         {
@@ -908,14 +1005,16 @@ void Library::close_view(const std::shared_ptr<ViewHandle>& view) {
         // The open job is keyed by this view's serial: another view of the
         // same document (the Original toggle) has its own key and survives.
         jobs_->cancel("viewopen:" + std::to_string(view->document_id) + ":" + std::to_string(view->serial));
-        jobs_->cancel_prefix("render:" + std::to_string(view->document_id) + ":");
+        jobs_->cancel_prefix("render:" + std::to_string(view->document_id) + ":" +
+                             std::to_string(view->serial) + ":");
         jobs_->cancel("find:" + std::to_string(view->document_id));
         jobs_->cancel_prefix("copytext:" + std::to_string(view->document_id) + ":");
     }
     cache_.erase_document(view->document_id);
     {
         std::lock_guard lock(inflight_mu_);
-        std::string prefix = "render:" + std::to_string(view->document_id) + ":";
+        std::string prefix = "render:" + std::to_string(view->document_id) + ":" +
+                             std::to_string(view->serial) + ":";
         for (auto it = inflight_.begin(); it != inflight_.end();) {
             if (it->first.rfind(prefix, 0) == 0) it = inflight_.erase(it);
             else ++it;
@@ -950,7 +1049,9 @@ std::shared_ptr<const Bitmap> Library::get_page(const std::shared_ptr<ViewHandle
     }
     if (scale <= 0) scale = 1;
     int bucket = std::max(1, static_cast<int>(std::lround(scale * 20.0f)));
-    PageKey key{view->document_id, page, bucket, 0};
+    // The key carries the view so the edited and Original views of one
+    // document never share a cache slot.
+    PageKey key{view->document_id, page, bucket, 0, view->serial};
     if (auto hit = cache_.get(key)) return hit;
     if (!jobs_) {
         if (failed) *failed = true;
@@ -958,7 +1059,8 @@ std::shared_ptr<const Bitmap> Library::get_page(const std::shared_ptr<ViewHandle
         return {};
     }
 
-    std::string job_key = "render:" + std::to_string(view->document_id) + ":" + std::to_string(page) + ":" +
+    std::string job_key = "render:" + std::to_string(view->document_id) + ":" +
+                          std::to_string(view->serial) + ":" + std::to_string(page) + ":" +
                           std::to_string(bucket);
     bool post = false;
     uint64_t token = 0;
@@ -995,6 +1097,15 @@ std::shared_ptr<const Bitmap> Library::get_page(const std::shared_ptr<ViewHandle
                     else st = view->engine->render(page, scale, bitmap);
                 }
                 if (st) {
+                    bool owned = false;
+                    {
+                        std::lock_guard lock(inflight_mu_);
+                        auto it = inflight_.find(job_key);
+                        owned = it != inflight_.end() && it->second == token;
+                    }
+                    // A render superseded by an edit or a close must not put the
+                    // old bitmap back into the cache.
+                    if (!owned || view->closed) return;
                     auto bmp = std::make_shared<const Bitmap>(std::move(bitmap));
                     cache_.put(key, bmp);
                     events_.push(make_event(EventType::render_done, view->document_id, 0, page, 0, 0, {}));
@@ -1068,9 +1179,27 @@ uint64_t Library::request_page_text(const std::shared_ptr<ViewHandle>& view, int
     const std::string key = "copytext:" + std::to_string(view->document_id) + ":" + std::to_string(page);
     // Only the latest page matters; a superseded extraction must not overwrite
     // the result the UI is waiting for.
+    {
+        std::lock_guard lock(view->text_mu);
+        view->copy_text_requested_gen = gen;
+    }
     jobs_->cancel_prefix("copytext:" + std::to_string(view->document_id) + ":");
     const uint64_t job = jobs_->post(key, [this, view, page, gen](std::stop_token stop) {
-        if (stop.stop_requested() || view->closed) return;
+        // A cancelled extraction still publishes its status, so a caller cannot
+        // wait on "Copying..." for a result that will never arrive.
+        auto publish_cancel = [&] {
+            {
+                std::lock_guard lock(view->text_mu);
+                if (view->copy_text_requested_gen != gen) return;
+                view->copy_text.clear();
+                view->copy_text_error = "page text extraction was cancelled";
+                view->copy_text_gen = gen;
+            }
+            events_.push(make_event(EventType::copy_text_done, view->document_id, gen, page, 0, 2,
+                                    "Page text extraction was cancelled"));
+        };
+        if (stop.stop_requested()) { publish_cancel(); return; }
+        if (view->closed) return;
         std::string text;
         std::string error;
         {
@@ -1078,7 +1207,8 @@ uint64_t Library::request_page_text(const std::shared_ptr<ViewHandle>& view, int
             if (!view->engine) error = "view engine is not open";
             else text = view->engine->pageText(page);
         }
-        if (stop.stop_requested() || view->closed) return;
+        if (stop.stop_requested()) { publish_cancel(); return; }
+        if (view->closed) return;
         int code = 0;
         std::string message;
         if (!error.empty()) {
@@ -1090,6 +1220,7 @@ uint64_t Library::request_page_text(const std::shared_ptr<ViewHandle>& view, int
         }
         {
             std::lock_guard lock(view->text_mu);
+            if (view->copy_text_requested_gen != gen) return;
             view->copy_text = std::move(text);
             view->copy_text_error = error;
             view->copy_text_gen = gen;

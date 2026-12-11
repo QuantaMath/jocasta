@@ -710,7 +710,7 @@ CUI_API bool cui_segmented_ex(cui_ctx *ui, const char *id, const char *const *it
 /* Selection controls                                                       */
 /* ------------------------------------------------------------------------ */
 
-typedef struct cui_check_opts { int _; const char *description; bool disabled; bool indeterminate; } cui_check_opts;
+typedef struct cui_check_opts { int _; const char *description; bool disabled; bool indeterminate; bool full_width; float pad_y; } cui_check_opts;
 CUI_API bool cui_checkbox_ex(cui_ctx *ui, const char *label, bool *value, const cui_check_opts *opts);
 CUI_API bool cui_switch_ex(cui_ctx *ui, const char *label, bool *value, const cui_check_opts *opts);
 CUI_API bool cui_radio_ex(cui_ctx *ui, const char *label, int *value, int option, const cui_check_opts *opts);

@@ -115,11 +115,14 @@ typedef struct app {
 
     bool dark;
     int view_mode;        /* 0 all, 1 inbox, 2 recent, 3 trash */
-    jn_id cat_filter;
-    jn_id tag_filter;
+    jn_id cat_filters[JN_MAX_CATS];  /* any selected category matches */
+    int ncat_filters;
+    jn_id tag_filters[JN_MAX_TAGS];  /* any selected tag matches */
+    int ntag_filters;
     int type_filter;      /* 0 any, 1 PDF, 2 image, 3 text, 4 video, 5 audio */
     int date_filter;      /* 0 any, 1 today, 2 last 7 days, 3 this month, 4 this year */
-    uint32_t filter_mask[4]; /* chips: type, category, tag, date */
+    char cat_facet_search[64];
+    char tag_facet_search[64];
     int ctx_row;          /* list row owning the context menu, -1 for none */
     int ctx_index;        /* grid card owning the context menu, -1 for none */
 
@@ -398,10 +401,22 @@ void app_save_view_prefs(app *a);
 int app_page_count(app *a);
 void app_go_page(app *a, int page);
 void app_set_page_size(app *a, int size);
-/* Masks mirror the four filter fields; applying keeps only the lowest bit so
- * the bar and the backend stay single-select. */
-void app_sync_filter_masks(app *a);
-void app_apply_filter_masks(app *a);
+/* Multi-select facets store ids, so a list reload cannot re-map a filter. */
+bool app_cat_selected(const app *a, jn_id id);
+bool app_tag_selected(const app *a, jn_id id);
+void app_add_cat_filter(app *a, jn_id id);
+void app_add_tag_filter(app *a, jn_id id);
+void app_remove_cat_filter(app *a, jn_id id);
+void app_remove_tag_filter(app *a, jn_id id);
+void app_toggle_cat_filter(app *a, jn_id id);
+void app_toggle_tag_filter(app *a, jn_id id);
+/* Sidebar shortcut: replace a facet with one id and clear the other facet. */
+void app_set_cat_filter(app *a, jn_id id);
+void app_set_tag_filter(app *a, jn_id id);
+void app_clear_cat_filters(app *a);
+void app_clear_tag_filters(app *a);
+/* Clears type, date, category and tag but keeps the text query and view mode. */
+void app_clear_facet_filters(app *a);
 void app_clear_filters(app *a);
 void app_copy_path(app *a, jn_id id);
 /* One path per line, in selection order. */
@@ -424,7 +439,7 @@ void app_switch_library(app *a, const char *root);
 void app_open_doc(app *a, jn_id id);
 int app_nav_index(app *a, jn_id id);
 void app_nav_doc(app *a, int step);
-void app_split_tags(const char *csv, const char **out, int *count);
+void app_split_tags(const char *csv, const char **out, int cap, int *count);
 void app_close_tab(app *a, int index);
 void app_drain_textures(cui_ctx *ui, app *a);
 cui_texture app_thumb_texture(cui_ctx *ui, app *a, jn_id id, int box, int *out_w, int *out_h);
@@ -452,6 +467,7 @@ void library_draw(cui_ctx *ui, app *a);
 /* screen_viewer.c ---------------------------------------------------------- */
 void viewer_draw(cui_ctx *ui, app *a, doc_tab *tab);
 void viewer_poll(doc_tab *tab, app *a);
+void set_page(app *a, doc_tab *tab, int page);
 
 /* screen_storage.c --------------------------------------------------------- */
 void storage_draw(cui_ctx *ui, app *a);

@@ -24,6 +24,7 @@ struct RuleDecision {
     std::optional<int64_t> category_id;
     std::vector<int64_t> tag_ids;
     std::vector<int64_t> matched_rule_ids;
+    bool timed_out = false;
 };
 
 class RuleEngine {

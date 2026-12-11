@@ -29,14 +29,24 @@ int index_of_id(const jn_id *ids, int count, jn_id id) {
     return 0;
 }
 
-static void split_csv(const char *csv, const char **out, int *count) {
-    static char buffers[8][1024];
-    (void)buffers;
-    static char buffer[1024];
-    snprintf(buffer, sizeof buffer, "%s", csv ? csv : "");
+static void split_csv(const char *csv, const char **out, int cap, int *count) {
+    static char *buffer;
+    static size_t buffer_cap;
+    size_t len = csv ? strlen(csv) : 0;
+    if (len + 1 > buffer_cap) {
+        char *grown = (char *)realloc(buffer, len + 1);
+        if (!grown) {
+            *count = 0;
+            return;
+        }
+        buffer = grown;
+        buffer_cap = len + 1;
+    }
+    if (len) memcpy(buffer, csv, len);
+    buffer[len] = '\0';
     int n = 0;
     char *save = NULL;
-    for (char *p = strtok_r(buffer, ",", &save); p && n < 32; p = strtok_r(NULL, ",", &save)) {
+    for (char *p = strtok_r(buffer, ",", &save); p && n < cap; p = strtok_r(NULL, ",", &save)) {
         while (*p == ' ') p++;
         if (*p) out[n++] = p;
     }
@@ -130,10 +140,10 @@ static void edit_dialog(cui_ctx *ui, app *a) {
         patch.doc_date = a->e_date;
         jn_status st = jn_update_doc(a->lib, a->edit_id, &patch);
         if (st.code == JN_OK) {
-            const char *tags[32];
+            const char *tags[JN_MAX_TAGS];
             int n = 0;
             commit_pending_tag(a, a->e_tags, sizeof a->e_tags);
-            split_csv(a->e_tags, tags, &n);
+            split_csv(a->e_tags, tags, JN_MAX_TAGS, &n);
             st = jn_set_tags(a->lib, a->edit_id, tags, n);
         }
         if (st.code == JN_OK) st = jn_assign_category(a->lib, a->edit_id, a->e_cat);
@@ -182,9 +192,9 @@ static void bulk_dialog(cui_ctx *ui, app *a) {
             if (!a->selected[i]) continue;
             jn_id id = a->hits[i].id;
             if (a->bulk_tags[0]) {
-                const char *tags[32];
+                const char *tags[JN_MAX_TAGS];
                 int tn = 0;
-                split_csv(a->bulk_tags, tags, &tn);
+                split_csv(a->bulk_tags, tags, JN_MAX_TAGS, &tn);
                 if (jn_set_tags(a->lib, id, tags, tn).code != JN_OK) failures++;
             }
             if (a->bulk_cat != 0) {
@@ -269,7 +279,7 @@ static void category_delete_dialog(cui_ctx *ui, app *a) {
     if (cui_button(ui, "Delete", .variant = CUI_BUTTON_DANGER)) {
         jn_status st = jn_delete_category(a->lib, a->cat_delete_id);
         if (st.code == JN_OK) {
-            if (a->cat_filter == a->cat_delete_id) a->cat_filter = 0;
+            app_remove_cat_filter(a, a->cat_delete_id);
             app_notify(a, T("Category deleted"), CUI_TONE_SUCCESS);
             a->dlg_cat_delete = false;
             app_refresh_lists(a);
@@ -482,6 +492,14 @@ static void rules_dialog(cui_ctx *ui, app *a) {
                     a->rule_edit.enabled = 1;
                     a->rule_edit.set_category_id = 0;
                     a->rule_edit.add_tag_id = 0;
+                    snprintf(a->rule_name, sizeof a->rule_name, "%s", T("New rule"));
+                    a->rule_pattern[0] = '\0';
+                    snprintf(a->rule_priority, sizeof a->rule_priority, "%d", 100);
+                    a->rule_field = 0;
+                    a->rule_type = 0;
+                    a->rule_category = 0;
+                    a->rule_tag = 0;
+                    a->rule_enabled = true;
                     a->rule_edit_new = true;
                     a->rule_edit_id = 0;
                 }
@@ -663,12 +681,14 @@ static void integrity_dialog(cui_ctx *ui, app *a) {
     }
     cui_dialog_footer_begin(ui);
     if (cui_button(ui, "Check", .icon = CUI_ICON_REFRESH_CW)) {
-        jn_start_integrity(a->lib, 0);
-        a->integrity_loaded = false;
+        jn_status st = jn_start_integrity(a->lib, 0);
+        if (st.code == JN_OK) a->integrity_loaded = false;
+        else app_status(a, st.msg);
     }
     if (cui_button(ui, "Full hash")) {
-        jn_start_integrity(a->lib, 1);
-        a->integrity_loaded = false;
+        jn_status st = jn_start_integrity(a->lib, 1);
+        if (st.code == JN_OK) a->integrity_loaded = false;
+        else app_status(a, st.msg);
     }
     if (cui_button(ui, "Close###integrity-close")) a->dlg_integrity = false;
     cui_dialog_footer_end(ui);

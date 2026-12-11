@@ -42,6 +42,32 @@ std::vector<std::string> hit_titles(const SearchPage& page) {
 }
 }
 
+TEST_CASE("trigram index does not expose the internal storage folder") {
+    TempDir dir;
+    auto repo = make_sqlite_repo();
+    REQUIRE(repo->open(dir.path / "library.db"));
+    Document d = make_doc(std::string(64, 'e'), "Scan", "application/octet-stream");
+    d.orig_name = "notes.pdf";
+    DocText t;
+    t.body = "no keywords here";
+    REQUIRE(repo->insert_document(d, t, {}));
+    SearchService service(*repo);
+    // The stored path is files/aa/bb/<sha>.txt; that layout must not be searchable.
+    CHECK(service.search("file", 0, 10)->total == 0);
+    auto page = service.search("note", 0, 10);
+    REQUIRE(page);
+    CHECK(page->total == 1);
+}
+
+TEST_CASE("negated field filters exclude instead of being ignored") {
+    Corpus c;
+    SearchService service(*c.repo);
+    CHECK(service.search("-tag:Finance", 0, 10)->total == 2);
+    CHECK(service.search("-type:pdf", 0, 10)->total == 2);
+    // -in:trash keeps the active status instead of selecting trash.
+    CHECK(service.search("-in:trash", 0, 10)->total == 4);
+}
+
 TEST_CASE("search ranking prefers a title match over body matches") {
     Corpus c;
     SearchService service(*c.repo);
@@ -132,6 +158,71 @@ TEST_CASE("field filters: tag, category, type, date and size") {
     CHECK(service.search("after:2026-01-01", 0, 10)->total == 2);
     CHECK(service.search("before:2025-06-01", 0, 10)->total == 2);
     CHECK(service.search("size:>1mb", 0, 10)->total == 2);
+}
+
+TEST_CASE("multi-select facets match any id and combine the facets with AND") {
+    TempDir dir;
+    auto repo = make_sqlite_repo();
+    REQUIRE(repo->open(dir.path / "library.db"));
+    auto work = repo->create_category("Work", std::nullopt);
+    auto archive = repo->create_category("Archive", std::nullopt);
+    auto child = repo->create_category("Child", *work);
+    REQUIRE(work);
+    REQUIRE(archive);
+    REQUIRE(child);
+
+    auto add = [&](char c, const char* title, const std::vector<std::string>& tags,
+                   std::optional<int64_t> category) {
+        Document d = make_doc(std::string(64, c), title);
+        DocText t;
+        t.body = "shared body";
+        auto id = repo->insert_document(d, t, tags);
+        REQUIRE(id);
+        if (category) REQUIRE(repo->set_category(*id, *category));
+        return *id;
+    };
+    const int64_t alpha = add('a', "Alpha", {"Red"}, *work);
+    const int64_t bravo = add('b', "Bravo", {"Blue"}, *archive);
+    const int64_t charlie = add('c', "Charlie", {"Red", "Blue"}, *child);
+
+    auto tags = repo->tags();
+    REQUIRE(tags);
+    int64_t red = 0;
+    int64_t blue = 0;
+    for (const auto& tag : *tags) {
+        if (tag.name == "Red") red = tag.id;
+        if (tag.name == "Blue") blue = tag.id;
+    }
+    REQUIRE(red);
+    REQUIRE(blue);
+
+    SearchService service(*repo);
+    auto either_tag = service.search_filtered("shared", 0, 10, {}, {red, blue});
+    REQUIRE(either_tag);
+    CHECK(either_tag->total == 3);
+
+    auto red_only = service.search_filtered("shared", 0, 10, {}, {red});
+    REQUIRE(red_only);
+    CHECK(red_only->total == 2);
+
+    // Any selected category matches, and a parent matches its descendants.
+    auto categories = service.search_filtered("shared", 0, 10, {*work, *archive}, {});
+    REQUIRE(categories);
+    CHECK(categories->total == 3);
+
+    // The category and tag facets are ANDed.
+    auto narrowed = service.search_filtered("shared", 0, 10, {*work}, {blue});
+    REQUIRE(narrowed);
+    CHECK(narrowed->total == 1);
+    REQUIRE(narrowed->hits.size() == 1);
+    CHECK(narrowed->hits[0].id == charlie);
+
+    auto text_miss = service.search_filtered("missing", 0, 10, {*work}, {blue});
+    REQUIRE(text_miss);
+    CHECK(text_miss->total == 0);
+
+    (void)alpha;
+    (void)bravo;
 }
 
 TEST_CASE("simple token also searches the filename trigram index") {

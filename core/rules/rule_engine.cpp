@@ -45,7 +45,16 @@ bool contains_ci(std::string_view haystack, std::string_view needle) {
 
 bool equals_ci(std::string_view a, std::string_view b) { return fold(a) == fold(b); }
 
-std::string field_value(const RuleInput& in, std::string_view field) {
+bool contains_folded(std::string_view folded_haystack, std::string_view needle) {
+    if (needle.empty()) return true;
+    return folded_haystack.find(fold(needle)) != std::string::npos;
+}
+
+bool equals_folded(std::string_view folded_haystack, std::string_view value) {
+    return folded_haystack == fold(value);
+}
+
+std::string_view field_value(const RuleInput& in, std::string_view field) {
     if (field == "filename") return in.filename;
     if (field == "text") return in.text;
     if (field == "mime") return in.mime;
@@ -63,7 +72,7 @@ Status RuleEngine::validate(const Rule& rule) {
     if (rule.match_type != "contains" && rule.match_type != "regex" && rule.match_type != "ext" &&
         rule.match_type != "equals")
         return Status::error(Error::invalid_argument, "unknown match type: " + rule.match_type);
-    if (rule.pattern.empty() && rule.match_type != "regex")
+    if (rule.pattern.empty())
         return Status::error(Error::invalid_argument, "rule pattern is empty");
     if (rule.match_type == "regex") {
         auto compiled = Regex::compile(rule.pattern, true);
@@ -82,18 +91,22 @@ RuleDecision RuleEngine::evaluate(const std::vector<Rule>& rules, const RuleInpu
     thread_local RegexCache regex_cache;
     const auto deadline = std::chrono::steady_clock::now() +
                           std::chrono::milliseconds(std::max(0, budget_ms));
+    const std::string folded_text = fold(input.text);
+    bool truncation_reported = false;
     for (const Rule& rule : sorted) {
         if (!rule.enabled) continue;
         if (std::chrono::steady_clock::now() >= deadline) {
             if (errors) errors->push_back("rule evaluation timed out");
+            decision.timed_out = true;
             break;
         }
-        std::string value = field_value(input, rule.match_field);
+        std::string_view value = field_value(input, rule.match_field);
+        const bool text_field = rule.match_field == "text";
         bool matched = false;
         if (rule.match_type == "contains") {
-            matched = contains_ci(value, rule.pattern);
+            matched = text_field ? contains_folded(folded_text, rule.pattern) : contains_ci(value, rule.pattern);
         } else if (rule.match_type == "equals") {
-            matched = equals_ci(value, rule.pattern);
+            matched = text_field ? equals_folded(folded_text, rule.pattern) : equals_ci(value, rule.pattern);
         } else if (rule.match_type == "ext") {
             std::string want = rule.pattern;
             if (!want.empty() && want.front() == '.') want.erase(want.begin());
@@ -104,8 +117,22 @@ RuleDecision RuleEngine::evaluate(const std::vector<Rule>& rules, const RuleInpu
                 if (errors) errors->push_back(rule.name + ": " + compiled.status().message);
                 continue;
             }
-            if (value.size() > kRegexTextCap) value.resize(kRegexTextCap);
-            matched = compiled->search(value, deadline);
+            std::string_view regex_value = value;
+            if (regex_value.size() > kRegexTextCap) {
+                size_t cut = kRegexTextCap;
+                while (cut > 0 && (static_cast<unsigned char>(regex_value[cut]) & 0xC0) == 0x80) --cut;
+                regex_value = regex_value.substr(0, cut);
+                if (!truncation_reported) {
+                    if (errors) errors->push_back(rule.name + ": text truncated to 1 MiB");
+                    truncation_reported = true;
+                }
+            }
+            matched = compiled->search(regex_value, deadline);
+            if (!matched && std::chrono::steady_clock::now() >= deadline) {
+                if (errors) errors->push_back("rule evaluation timed out");
+                decision.timed_out = true;
+                break;
+            }
         }
         if (!matched) continue;
         decision.matched_rule_ids.push_back(rule.id);

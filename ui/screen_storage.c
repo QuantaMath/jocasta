@@ -52,8 +52,9 @@ void storage_draw(cui_ctx *ui, app *a) {
             if (cui_button(ui, "Refresh", .icon = CUI_ICON_REFRESH_CW, .size = CUI_SIZE_SM)) app_reload_storage(a);
             if (cui_button(ui, "Rules", .icon = CUI_ICON_FILTER, .size = CUI_SIZE_SM)) dialog_open_rules(a);
             if (cui_button(ui, "Integrity", .icon = CUI_ICON_SHIELD, .size = CUI_SIZE_SM)) {
-                jn_start_integrity(a->lib, 0);
-                a->integrity_loaded = false;
+                jn_status st = jn_start_integrity(a->lib, 0);
+                if (st.code == JN_OK) a->integrity_loaded = false;
+                else app_status(a, st.msg);
                 a->dlg_integrity = true;
             }
             if (cui_button(ui, "Backup", .icon = CUI_ICON_SAVE, .size = CUI_SIZE_SM)) {

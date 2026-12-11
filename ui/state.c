@@ -100,6 +100,24 @@ void app_refresh_lists(app *a) {
     if (jn_list_categories(a->lib, a->cats, JN_MAX_CATS, &n).code == JN_OK) a->ncats = n;
     n = 0;
     if (jn_list_tags(a->lib, a->tags, JN_MAX_TAGS, &n).code == JN_OK) a->ntags = n;
+    /* Drop ids that no longer exist so a deleted category or tag cannot keep
+       filtering the library by a stale rowid. */
+    int keep = 0;
+    for (int i = 0; i < a->ncat_filters; i++)
+        for (int k = 0; k < a->ncats; k++)
+            if (a->cat_filters[i] == a->cats[k].id) {
+                a->cat_filters[keep++] = a->cat_filters[i];
+                break;
+            }
+    a->ncat_filters = keep;
+    keep = 0;
+    for (int i = 0; i < a->ntag_filters; i++)
+        for (int k = 0; k < a->ntags; k++)
+            if (a->tag_filters[i] == a->tags[k].id) {
+                a->tag_filters[keep++] = a->tag_filters[i];
+                break;
+            }
+    a->ntag_filters = keep;
 }
 
 void app_refresh_preview(app *a, jn_id id) {
@@ -194,68 +212,81 @@ void app_set_page_size(app *a, int size) {
     app_trigger_search(a);
 }
 
-static int first_set_bit(uint32_t mask) {
-    int bit = 0;
-    while (mask && !(mask & 1u)) {
-        mask >>= 1;
-        bit++;
-    }
-    return mask ? bit : -1;
+static bool id_selected(const jn_id *ids, int n, jn_id id) {
+    for (int i = 0; i < n; i++)
+        if (ids[i] == id) return true;
+    return false;
 }
 
-void app_sync_filter_masks(app *a) {
-    memset(a->filter_mask, 0, sizeof a->filter_mask);
-    if (a->type_filter >= 1 && a->type_filter <= 5)
-        a->filter_mask[0] = 1u << (a->type_filter - 1);
-    if (a->cat_filter) {
-        for (int i = 0; i < a->ncats && i < 32; i++) {
-            if (a->cats[i].id == a->cat_filter) {
-                a->filter_mask[1] = 1u << i;
-                break;
-            }
-        }
-    }
-    if (a->tag_filter) {
-        for (int i = 0; i < a->ntags && i < 32; i++) {
-            if (a->tags[i].id == a->tag_filter) {
-                a->filter_mask[2] = 1u << i;
-                break;
-            }
-        }
-    }
-    if (a->date_filter >= 1 && a->date_filter <= 4)
-        a->filter_mask[3] = 1u << (a->date_filter - 1);
+static void id_add(jn_id *ids, int *n, int cap, jn_id id) {
+    if (!id || *n >= cap || id_selected(ids, *n, id)) return;
+    ids[(*n)++] = id;
 }
 
-void app_apply_filter_masks(app *a) {
-    int bit = first_set_bit(a->filter_mask[0]);
-    a->type_filter = bit >= 0 && bit < 5 ? bit + 1 : 0;
-    a->filter_mask[0] = bit >= 0 && bit < 5 ? 1u << bit : 0;
+static void id_remove(jn_id *ids, int *n, jn_id id) {
+    int keep = 0;
+    for (int i = 0; i < *n; i++)
+        if (ids[i] != id) ids[keep++] = ids[i];
+    *n = keep;
+}
 
-    bit = first_set_bit(a->filter_mask[1]);
-    a->cat_filter = bit >= 0 && bit < a->ncats ? a->cats[bit].id : 0;
-    a->filter_mask[1] = a->cat_filter ? 1u << bit : 0;
+bool app_cat_selected(const app *a, jn_id id) {
+    return id_selected(a->cat_filters, a->ncat_filters, id);
+}
 
-    bit = first_set_bit(a->filter_mask[2]);
-    a->tag_filter = bit >= 0 && bit < a->ntags ? a->tags[bit].id : 0;
-    a->filter_mask[2] = a->tag_filter ? 1u << bit : 0;
+bool app_tag_selected(const app *a, jn_id id) {
+    return id_selected(a->tag_filters, a->ntag_filters, id);
+}
 
-    bit = first_set_bit(a->filter_mask[3]);
-    a->date_filter = bit >= 0 && bit < 4 ? bit + 1 : 0;
-    a->filter_mask[3] = a->date_filter ? 1u << (a->date_filter - 1) : 0;
+void app_add_cat_filter(app *a, jn_id id) { id_add(a->cat_filters, &a->ncat_filters, JN_MAX_CATS, id); }
+void app_add_tag_filter(app *a, jn_id id) { id_add(a->tag_filters, &a->ntag_filters, JN_MAX_TAGS, id); }
+void app_remove_cat_filter(app *a, jn_id id) { id_remove(a->cat_filters, &a->ncat_filters, id); }
+void app_remove_tag_filter(app *a, jn_id id) { id_remove(a->tag_filters, &a->ntag_filters, id); }
 
+void app_toggle_cat_filter(app *a, jn_id id) {
+    if (app_cat_selected(a, id)) app_remove_cat_filter(a, id);
+    else app_add_cat_filter(a, id);
+}
+
+void app_toggle_tag_filter(app *a, jn_id id) {
+    if (app_tag_selected(a, id)) app_remove_tag_filter(a, id);
+    else app_add_tag_filter(a, id);
+}
+
+void app_set_cat_filter(app *a, jn_id id) {
+    a->ncat_filters = 0;
+    a->ntag_filters = 0;
+    id_add(a->cat_filters, &a->ncat_filters, JN_MAX_CATS, id);
+}
+
+void app_set_tag_filter(app *a, jn_id id) {
+    a->ntag_filters = 0;
+    a->ncat_filters = 0;
+    id_add(a->tag_filters, &a->ntag_filters, JN_MAX_TAGS, id);
+}
+
+void app_clear_cat_filters(app *a) { a->ncat_filters = 0; }
+void app_clear_tag_filters(app *a) { a->ntag_filters = 0; }
+
+void app_clear_facet_filters(app *a) {
+    a->ncat_filters = 0;
+    a->ntag_filters = 0;
+    a->type_filter = 0;
+    a->date_filter = 0;
     a->offset = 0;
+    app_request_search(a, a->search_text);
 }
 
 void app_clear_filters(app *a) {
     a->q[0] = '\0';
     a->search_text[0] = '\0';
     a->pending_q[0] = '\0';
-    a->cat_filter = 0;
-    a->tag_filter = 0;
+    a->ncat_filters = 0;
+    a->ntag_filters = 0;
     a->type_filter = 0;
     a->date_filter = 0;
-    memset(a->filter_mask, 0, sizeof a->filter_mask);
+    a->cat_facet_search[0] = '\0';
+    a->tag_facet_search[0] = '\0';
     a->view_mode = 0;
     a->search_waiting = false;
     a->offset = 0;
@@ -266,8 +297,14 @@ void app_trigger_search(app *a) {
     char buf[512];
     app_query_with_filters(a, buf, sizeof buf);
     uint64_t gen = 0;
-    jn_status st = jn_search_ex(a->lib, buf, a->offset, a->limit, a->cat_filter, a->tag_filter,
-                                app_sort_name(a), &gen);
+    jn_search_filter filter = {
+        .category_ids = a->cat_filters,
+        .category_count = a->ncat_filters,
+        .tag_ids = a->tag_filters,
+        .tag_count = a->ntag_filters,
+    };
+    jn_status st = jn_search_filtered(a->lib, buf, a->offset, a->limit, &filter, app_sort_name(a),
+                                      &gen);
     if (st.code == JN_OK) a->gen = gen;
     else app_status(a, st.msg);
 }
@@ -587,12 +624,24 @@ int app_restore_selected(app *a) {
     return app_restore_ids(a, ids, count);
 }
 
-void app_split_tags(const char *csv, const char **out, int *count) {
-    static char buffer[1024];
-    copy(buffer, sizeof buffer, csv);
+void app_split_tags(const char *csv, const char **out, int cap, int *count) {
+    static char *buffer;
+    static size_t buffer_cap;
+    size_t len = csv ? strlen(csv) : 0;
+    if (len + 1 > buffer_cap) {
+        char *grown = (char *)realloc(buffer, len + 1);
+        if (!grown) {
+            *count = 0;
+            return;
+        }
+        buffer = grown;
+        buffer_cap = len + 1;
+    }
+    if (len) memcpy(buffer, csv, len);
+    buffer[len] = '\0';
     int n = 0;
     char *p = buffer;
-    while (p && *p && n < 32) {
+    while (p && *p && n < cap) {
         while (*p == ' ') p++;
         char *comma = strchr(p, ',');
         if (comma) *comma = '\0';
@@ -618,9 +667,9 @@ void app_undo(app *a) {
             app_notify(a, msg, CUI_TONE_SUCCESS);
         } else st = jn_restore_doc(a->lib, a->undo.doc);
     } else if (a->undo.kind == 2) {
-        const char *tags[32];
+        const char *tags[JN_MAX_TAGS];
         int count = 0;
-        app_split_tags(a->undo.prev_tags, tags, &count);
+        app_split_tags(a->undo.prev_tags, tags, JN_MAX_TAGS, &count);
         st = jn_set_tags(a->lib, a->undo.doc, tags, count);
         if (st.code == JN_OK) app_notify(a, "Tags restored", CUI_TONE_SUCCESS);
     } else if (a->undo.kind == 3) {
@@ -653,6 +702,12 @@ void app_open_settings(app *a) {
 
 void app_switch_library(app *a, const char *root) {
     if (!root || !root[0]) return;
+    jn_status st = jn_switch_library(a->lib, root);
+    if (st.code != JN_OK) {
+        app_notify(a, st.msg, CUI_TONE_DANGER);
+        app_status(a, st.msg);
+        return;
+    }
     app_free(a);   // viewer tabs and textures belong to the old library
     a->nthumbs = 0;
     app_thumb_reset(a);
@@ -663,12 +718,51 @@ void app_switch_library(app *a, const char *root) {
     a->cursor = -1;
     a->undo.valid = false;
     a->edit_image_id = 0;
-    jn_status st = jn_switch_library(a->lib, root);
-    if (st.code != JN_OK) {
-        app_notify(a, st.msg, CUI_TONE_DANGER);
-        app_status(a, st.msg);
-        return;
-    }
+
+    /* Filters, page offset and results refer to the previous database's ids. */
+    a->ncat_filters = 0;
+    a->ntag_filters = 0;
+    a->cat_facet_search[0] = '\0';
+    a->tag_facet_search[0] = '\0';
+    a->offset = 0;
+    a->nhits = 0;
+    memset(a->hits, 0, sizeof a->hits);
+    memset(a->selected, 0, sizeof a->selected);
+    a->sel_anchor = -1;
+    a->total = 0;
+    a->total_capped = false;
+
+    /* Dialogs whose ids and pending work belong to the old library. */
+    a->dlg_edit = false;
+    a->edit_id = 0;
+    a->dlg_bulk = false;
+    a->dlg_newcat = false;
+    a->newcat_parent = 0;
+    a->cat_ctx = 0;
+    a->dlg_cat_rename = false;
+    a->cat_rename_id = 0;
+    a->dlg_cat_delete = false;
+    a->cat_delete_id = 0;
+    a->dlg_settings = false;
+    a->dlg_help = false;
+    a->dlg_rules = false;
+    a->rule_edit_new = false;
+    a->rule_edit_id = 0;
+    a->dlg_integrity = false;
+    a->dlg_audit = false;
+    a->dlg_about = false;
+    a->palette_open = false;
+    a->dlg_print = false;
+    a->dlg_scan = false;
+
+    /* Cached storage and rule results belong to the old library. */
+    a->stats_loaded = false;
+    a->integrity_loaded = false;
+    memset(&a->integrity, 0, sizeof a->integrity);
+    a->rule_preview_ready = false;
+    a->rule_apply = false;
+    memset(&a->rule_preview, 0, sizeof a->rule_preview);
+
     char msg[1200];
     snprintf(msg, sizeof msg, "%s %s", T("Library switched to"), root);
     app_notify(a, msg, CUI_TONE_SUCCESS);
@@ -676,7 +770,6 @@ void app_switch_library(app *a, const char *root) {
     app_refresh_lists(a);
     app_load_rules(a);
     app_trigger_search(a);
-    a->stats_loaded = false;
 }
 
 void app_set_theme(app *a, bool dark) {

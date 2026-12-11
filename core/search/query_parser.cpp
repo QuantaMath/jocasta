@@ -53,7 +53,7 @@ std::string fts_prefix(std::string_view token) {
         if (!(std::isalnum(static_cast<unsigned char>(c)) || static_cast<unsigned char>(c) >= 0x80 || c == '_'))
             simple = false;
     if (simple) return std::string(token) + "*";
-    return fts_quote(token);
+    return fts_quote(token) + "*";
 }
 
 std::string mime_pattern_for_type(std::string_view type) {
@@ -116,9 +116,34 @@ ParsedQuery parse_query(std::string_view raw) {
             }
             if (i < s.size()) i++;
         } else {
+            // A leading field name may be followed by a quoted value that
+            // contains spaces (tag:"Book 2024").
             size_t start = i;
-            while (i < s.size() && !std::isspace(static_cast<unsigned char>(s[i]))) i++;
-            tok.text = std::string(s.substr(start, i - start));
+            while (i < s.size() && !std::isspace(static_cast<unsigned char>(s[i])) && s[i] != ':') i++;
+            if (i < s.size() && s[i] == ':') {
+                tok.text.assign(s.substr(start, i - start));
+                tok.text.push_back(':');
+                i++;
+                if (i < s.size() && s[i] == '"') {
+                    i++;
+                    while (i < s.size() && s[i] != '"') {
+                        tok.text.push_back(s[i]);
+                        i++;
+                    }
+                    if (i < s.size()) i++;
+                } else {
+                    while (i < s.size() && !std::isspace(static_cast<unsigned char>(s[i]))) {
+                        tok.text.push_back(s[i]);
+                        i++;
+                    }
+                }
+            } else {
+                i = start;
+                while (i < s.size() && !std::isspace(static_cast<unsigned char>(s[i]))) {
+                    tok.text.push_back(s[i]);
+                    i++;
+                }
+            }
         }
         if (!tok.text.empty()) tokens.push_back(std::move(tok));
     }
@@ -130,24 +155,34 @@ ParsedQuery parse_query(std::string_view raw) {
         size_t colon = text.find(':');
         if (!tok.phrase && colon != std::string::npos && colon > 0) {
             std::string field = ascii_lower(text.substr(0, colon));
-            std::string value = text.substr(colon + 1);
+            std::string value = unquote(text.substr(colon + 1));
             if (!value.empty()) {
-                if (field == "tag") { if (!tok.negated) q.tags.push_back(value); continue; }
-                if (field == "cat" || field == "category") { if (!tok.negated) q.categories.push_back(value); continue; }
+                if (field == "tag") {
+                    (tok.negated ? q.excluded_tags : q.tags).push_back(value);
+                    continue;
+                }
+                if (field == "cat" || field == "category") {
+                    (tok.negated ? q.excluded_categories : q.categories).push_back(value);
+                    continue;
+                }
                 if (field == "type" || field == "mime") {
                     std::string pattern = mime_pattern_for_type(value);
-                    if (!pattern.empty() && !tok.negated) q.mimes.push_back(pattern);
+                    if (!pattern.empty()) (tok.negated ? q.excluded_mimes : q.mimes).push_back(pattern);
                     continue;
                 }
                 if (field == "in") {
                     std::string v = ascii_lower(value);
-                    if (v == "trash" || v == "trashed") { q.trash = true; continue; }
-                    if (v == "inbox") { q.inbox = true; continue; }
+                    if (v == "trash" || v == "trashed") { q.trash = !tok.negated; continue; }
+                    if (v == "inbox") { q.inbox = !tok.negated; continue; }
                     if (v == "recent") { q.sort = "added"; continue; }
                     if (v == "all") continue;
                 }
-                if (field == "before") { if (is_date(value)) { q.before = value; continue; } }
-                if (field == "after") { if (is_date(value)) { q.after = value; continue; } }
+                if (field == "before") {
+                    if (is_date(value)) { (tok.negated ? q.excluded_before : q.before) = value; continue; }
+                }
+                if (field == "after") {
+                    if (is_date(value)) { (tok.negated ? q.excluded_after : q.after) = value; continue; }
+                }
                 if (field == "size") {
                     std::string v = value;
                     SizeConstraint c;
@@ -156,7 +191,11 @@ ParsedQuery parse_query(std::string_view raw) {
                     else if (v.rfind(">", 0) == 0) { c.op = SizeConstraint::Op::gt; v = v.substr(1); }
                     else if (v.rfind("<", 0) == 0) { c.op = SizeConstraint::Op::lt; v = v.substr(1); }
                     else if (v.rfind("=", 0) == 0) { c.op = SizeConstraint::Op::eq; v = v.substr(1); }
-                    if (auto bytes = parse_size(v)) { c.bytes = *bytes; if (!tok.negated) q.size = c; continue; }
+                    if (auto bytes = parse_size(v)) {
+                        c.bytes = *bytes;
+                        (tok.negated ? q.excluded_size : q.size) = c;
+                        continue;
+                    }
                 }
             }
         }
@@ -188,7 +227,9 @@ ParsedQuery parse_query(std::string_view raw) {
     if (q.terms.size() == 1 && q.excluded.empty()) {
         const std::string& t = q.terms.front();
         if (t.find(' ') == std::string::npos && t.size() >= 3 && t.size() <= 48 &&
-            q.tags.empty() && q.categories.empty() && q.mimes.empty() && !q.before && !q.after && !q.size) {
+            q.tags.empty() && q.categories.empty() && q.mimes.empty() && !q.before && !q.after && !q.size &&
+            q.excluded_tags.empty() && q.excluded_categories.empty() && q.excluded_mimes.empty() &&
+            !q.excluded_before && !q.excluded_after && !q.excluded_size) {
             q.simple_token = true;
             q.name_fragment = t;
         }

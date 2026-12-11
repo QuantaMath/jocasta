@@ -1,6 +1,32 @@
 #include "ui.h"
 
+#include <ctype.h>
 #include <math.h>
+
+static const char *cat_filter_name(const app *a, jn_id id) {
+    for (int i = 0; i < a->ncats; i++)
+        if (a->cats[i].id == id) return a->cats[i].name;
+    return NULL;
+}
+
+static const char *tag_filter_name(const app *a, jn_id id) {
+    for (int i = 0; i < a->ntags; i++)
+        if (a->tags[i].id == id) return a->tags[i].name;
+    return NULL;
+}
+
+static bool text_contains_ci(const char *haystack, const char *needle) {
+    if (!needle || !needle[0]) return true;
+    size_t n = strlen(needle);
+    for (const char *p = haystack; *p; p++) {
+        size_t i = 0;
+        while (i < n && p[i] &&
+               tolower((unsigned char)p[i]) == tolower((unsigned char)needle[i]))
+            i++;
+        if (i == n) return true;
+    }
+    return false;
+}
 
 static const char *mode_name(int mode) {
     switch (mode) {
@@ -159,12 +185,12 @@ static void sidebar_draw(cui_ctx *ui, app *a) {
                .bg = CUI_COLOR_SURFACE_MUTED, .pad = 10, .gap = 2, .scroll_y = true) {
         cui_nav_section(ui, "Library");
         if (cui_nav_item(ui, "All documents", .icon = CUI_ICON_LAYERS,
-                         .selected = a->screen == 0 && a->view_mode == 0 && !a->cat_filter && !a->tag_filter)) {
+                         .selected = a->screen == 0 && a->view_mode == 0 && !a->ncat_filters && !a->ntag_filters)) {
             a->screen = 0;
             a->active_tab = -1;
             a->view_mode = 0;
-            a->cat_filter = 0;
-            a->tag_filter = 0;
+            app_clear_cat_filters(a);
+            app_clear_tag_filters(a);
             a->offset = 0;
             app_trigger_search(a);
         }
@@ -173,8 +199,8 @@ static void sidebar_draw(cui_ctx *ui, app *a) {
             a->screen = 0;
             a->active_tab = -1;
             a->view_mode = 1;
-            a->cat_filter = 0;
-            a->tag_filter = 0;
+            app_clear_cat_filters(a);
+            app_clear_tag_filters(a);
             a->offset = 0;
             app_trigger_search(a);
         }
@@ -183,8 +209,8 @@ static void sidebar_draw(cui_ctx *ui, app *a) {
             a->screen = 0;
             a->active_tab = -1;
             a->view_mode = 2;
-            a->cat_filter = 0;
-            a->tag_filter = 0;
+            app_clear_cat_filters(a);
+            app_clear_tag_filters(a);
             a->offset = 0;
             app_trigger_search(a);
         }
@@ -193,8 +219,8 @@ static void sidebar_draw(cui_ctx *ui, app *a) {
             a->screen = 0;
             a->active_tab = -1;
             a->view_mode = 3;
-            a->cat_filter = 0;
-            a->tag_filter = 0;
+            app_clear_cat_filters(a);
+            app_clear_tag_filters(a);
             a->offset = 0;
             app_trigger_search(a);
         }
@@ -225,11 +251,10 @@ static void sidebar_draw(cui_ctx *ui, app *a) {
                                                             (char[32]){0}, 32));
             if (cui_nav_item(ui, label, .icon = depth ? CUI_ICON_FOLDER_OPEN : CUI_ICON_FOLDER,
                              .badge = badge,
-                             .selected = a->cat_filter == a->cats[i].id && a->view_mode == 0)) {
+                             .selected = app_cat_selected(a, a->cats[i].id) && a->view_mode == 0)) {
                 a->screen = 0;
                 a->active_tab = -1;
-                a->cat_filter = a->cats[i].id;
-                a->tag_filter = 0;
+                app_set_cat_filter(a, a->cats[i].id);
                 a->view_mode = 0;
                 a->offset = 0;
                 app_trigger_search(a);
@@ -268,11 +293,10 @@ static void sidebar_draw(cui_ctx *ui, app *a) {
             snprintf(badge, sizeof badge, "%s", i18n_number(a->tags[i].document_count,
                                                             (char[32]){0}, 32));
             if (cui_nav_item(ui, a->tags[i].name, .icon = CUI_ICON_TAG, .badge = badge,
-                             .selected = a->tag_filter == a->tags[i].id && a->view_mode == 0)) {
+                             .selected = app_tag_selected(a, a->tags[i].id) && a->view_mode == 0)) {
                 a->screen = 0;
                 a->active_tab = -1;
-                a->tag_filter = a->tags[i].id;
-                a->cat_filter = 0;
+                app_set_tag_filter(a, a->tags[i].id);
                 a->view_mode = 0;
                 a->offset = 0;
                 app_trigger_search(a);
@@ -482,22 +506,261 @@ static void grid_cell(cui_ctx *ui, app *a, int index, int width) {
     cui_pop_id(ui);
 }
 
+static void facet_button_label(char *buf, size_t cap, const char *field, const char *single, int count,
+                               const char *suffix) {
+    char summary[96];
+    if (count == 1 && single)
+        snprintf(summary, sizeof summary, "%s", single);
+    else if (count > 0)
+        snprintf(summary, sizeof summary, T("%s selected"),
+                 i18n_number(count, (char[32]){0}, 32));
+    else
+        snprintf(summary, sizeof summary, "%s", T("Any"));
+    snprintf(buf, cap, "%s: %s###%s", field, summary, suffix);
+}
+
+static bool facet_type(cui_ctx *ui, app *a) {
+    const char *const names[] = {T("PDF"), T("Image"), T("Text"), T("Video"), T("Audio")};
+    int current = a->type_filter >= 1 && a->type_filter <= 5 ? a->type_filter - 1 : -1;
+    char label[128];
+    facet_button_label(label, sizeof label, T("Type"), current >= 0 ? names[current] : NULL,
+                       current >= 0 ? 1 : 0, "type-facet");
+    bool changed = false;
+    if (cui_button(ui, label, .icon = CUI_ICON_FILE, .size = CUI_SIZE_SM,
+                   .variant = current >= 0 ? CUI_BUTTON_SECONDARY : CUI_BUTTON_GHOST))
+        cui_popover_toggle(ui, "type-facet");
+    if (cui_popover_begin(ui, "type-facet",
+                          &(cui_popover_opts){.width = 200, .pad = 8, .gap = 4})) {
+        cui_menu_label(ui, T("Type"));
+        for (int i = 0; i < 5; i++) {
+            char item[96];
+            snprintf(item, sizeof item, "%s###type-%d", names[i], i);
+            if (cui_button(ui, item, .full_width = true, .size = CUI_SIZE_SM,
+                           .variant = i == current ? CUI_BUTTON_SECONDARY : CUI_BUTTON_GHOST)) {
+                a->type_filter = i + 1;
+                changed = true;
+                cui_popover_close(ui, "type-facet");
+            }
+        }
+        cui_popover_end(ui);
+    }
+    return changed;
+}
+
+static bool facet_date(cui_ctx *ui, app *a) {
+    const char *const names[] = {T("Today"), T("This week"), T("This month"), T("This year")};
+    int current = a->date_filter >= 1 && a->date_filter <= 4 ? a->date_filter - 1 : -1;
+    char label[128];
+    facet_button_label(label, sizeof label, T("Date"), current >= 0 ? names[current] : NULL,
+                       current >= 0 ? 1 : 0, "date-facet");
+    bool changed = false;
+    if (cui_button(ui, label, .icon = CUI_ICON_CLOCK, .size = CUI_SIZE_SM,
+                   .variant = current >= 0 ? CUI_BUTTON_SECONDARY : CUI_BUTTON_GHOST))
+        cui_popover_toggle(ui, "date-facet");
+    if (cui_popover_begin(ui, "date-facet",
+                          &(cui_popover_opts){.width = 200, .pad = 8, .gap = 4})) {
+        cui_menu_label(ui, T("Date"));
+        for (int i = 0; i < 4; i++) {
+            char item[96];
+            snprintf(item, sizeof item, "%s###date-%d", names[i], i);
+            if (cui_button(ui, item, .full_width = true, .size = CUI_SIZE_SM,
+                           .variant = i == current ? CUI_BUTTON_SECONDARY : CUI_BUTTON_GHOST)) {
+                a->date_filter = i + 1;
+                changed = true;
+                cui_popover_close(ui, "date-facet");
+            }
+        }
+        cui_popover_end(ui);
+    }
+    return changed;
+}
+
+static bool facet_category(cui_ctx *ui, app *a) {
+    const char *single = a->ncat_filters == 1 ? cat_filter_name(a, a->cat_filters[0]) : NULL;
+    char label[160];
+    facet_button_label(label, sizeof label, T("Category"), single, a->ncat_filters, "cat-facet");
+    bool changed = false;
+    if (cui_button(ui, label, .icon = CUI_ICON_FOLDER, .size = CUI_SIZE_SM,
+                   .variant = a->ncat_filters ? CUI_BUTTON_SECONDARY : CUI_BUTTON_GHOST))
+        cui_popover_toggle(ui, "cat-facet");
+    if (cui_popover_begin(ui, "cat-facet",
+                          &(cui_popover_opts){.width = 300, .pad = 10, .gap = 8})) {
+        cui_input(ui, "cat-facet-search", a->cat_facet_search, sizeof a->cat_facet_search,
+                  .placeholder = T("Search categories"), .size = CUI_SIZE_SM, .clearable = true);
+        char select_label[96];
+        char clear_label[96];
+        snprintf(select_label, sizeof select_label, "%s###cat-select-all", T("Select all"));
+        snprintf(clear_label, sizeof clear_label, "%s###cat-clear-all", T("Clear"));
+        cui_row(ui, .gap = 8) {
+            if (cui_button(ui, select_label, .variant = CUI_BUTTON_LINK, .size = CUI_SIZE_SM)) {
+                for (int i = 0; i < a->ncats; i++)
+                    if (text_contains_ci(a->cats[i].name, a->cat_facet_search))
+                        app_add_cat_filter(a, a->cats[i].id);
+                changed = true;
+            }
+            if (cui_button(ui, clear_label, .variant = CUI_BUTTON_LINK, .size = CUI_SIZE_SM)) {
+                app_clear_cat_filters(a);
+                changed = true;
+            }
+        }
+        cui_scroll(ui, .id = "cat-facet-list", .height = CUI_PX(280), .width = CUI_FILL) {
+            cui_column(ui, .gap = 0, .width = CUI_FILL) {
+                bool any = false;
+                for (int i = 0; i < a->ncats; i++) {
+                    if (!text_contains_ci(a->cats[i].name, a->cat_facet_search)) continue;
+                    any = true;
+                    bool on = app_cat_selected(a, a->cats[i].id);
+                    cui_push_id_int(ui, (int)a->cats[i].id);
+                    if (cui_checkbox(ui, a->cats[i].name, &on, .full_width = true, .pad_y = 5)) {
+                        app_toggle_cat_filter(a, a->cats[i].id);
+                        changed = true;
+                    }
+                    cui_pop_id(ui);
+                }
+                if (!any) cui_muted(ui, T("No matches"));
+            }
+        }
+        cui_popover_end(ui);
+    }
+    return changed;
+}
+
+static bool facet_tag(cui_ctx *ui, app *a) {
+    const char *single = a->ntag_filters == 1 ? tag_filter_name(a, a->tag_filters[0]) : NULL;
+    char label[160];
+    facet_button_label(label, sizeof label, T("Tag"), single, a->ntag_filters, "tag-facet");
+    bool changed = false;
+    if (cui_button(ui, label, .icon = CUI_ICON_TAG, .size = CUI_SIZE_SM,
+                   .variant = a->ntag_filters ? CUI_BUTTON_SECONDARY : CUI_BUTTON_GHOST))
+        cui_popover_toggle(ui, "tag-facet");
+    if (cui_popover_begin(ui, "tag-facet",
+                          &(cui_popover_opts){.width = 300, .pad = 10, .gap = 8})) {
+        cui_input(ui, "tag-facet-search", a->tag_facet_search, sizeof a->tag_facet_search,
+                  .placeholder = T("Search tags"), .size = CUI_SIZE_SM, .clearable = true);
+        char select_label[96];
+        char clear_label[96];
+        snprintf(select_label, sizeof select_label, "%s###tag-select-all", T("Select all"));
+        snprintf(clear_label, sizeof clear_label, "%s###tag-clear-all", T("Clear"));
+        cui_row(ui, .gap = 8) {
+            if (cui_button(ui, select_label, .variant = CUI_BUTTON_LINK, .size = CUI_SIZE_SM)) {
+                for (int i = 0; i < a->ntags; i++)
+                    if (text_contains_ci(a->tags[i].name, a->tag_facet_search))
+                        app_add_tag_filter(a, a->tags[i].id);
+                changed = true;
+            }
+            if (cui_button(ui, clear_label, .variant = CUI_BUTTON_LINK, .size = CUI_SIZE_SM)) {
+                app_clear_tag_filters(a);
+                changed = true;
+            }
+        }
+        cui_scroll(ui, .id = "tag-facet-list", .height = CUI_PX(280), .width = CUI_FILL) {
+            cui_column(ui, .gap = 0, .width = CUI_FILL) {
+                bool any = false;
+                for (int i = 0; i < a->ntags; i++) {
+                    if (!text_contains_ci(a->tags[i].name, a->tag_facet_search)) continue;
+                    any = true;
+                    bool on = app_tag_selected(a, a->tags[i].id);
+                    cui_push_id_int(ui, (int)a->tags[i].id);
+                    if (cui_checkbox(ui, a->tags[i].name, &on, .full_width = true, .pad_y = 5)) {
+                        app_toggle_tag_filter(a, a->tags[i].id);
+                        changed = true;
+                    }
+                    cui_pop_id(ui);
+                }
+                if (!any) cui_muted(ui, T("No matches"));
+            }
+        }
+        cui_popover_end(ui);
+    }
+    return changed;
+}
+
+static void filter_bar_draw(cui_ctx *ui, app *a) {
+    bool changed = false;
+    bool clear_all = false;
+    char clear_label[96];
+    snprintf(clear_label, sizeof clear_label, "%s###clear-filters", T("Clear filters"));
+    cui_row(ui, .gap = 8, .wrap = true, .width = CUI_FILL) {
+        changed |= facet_type(ui, a);
+        changed |= facet_category(ui, a);
+        changed |= facet_tag(ui, a);
+        changed |= facet_date(ui, a);
+        if (a->ncat_filters || a->ntag_filters || a->type_filter || a->date_filter) {
+            if (cui_button(ui, clear_label, .variant = CUI_BUTTON_LINK, .size = CUI_SIZE_SM))
+                clear_all = true;
+        }
+    }
+    jn_id remove_cat = 0;
+    jn_id remove_tag = 0;
+    if (a->ncat_filters || a->ntag_filters || a->view_mode != 0) {
+        cui_row(ui, .gap = 6, .wrap = true, .width = CUI_FILL) {
+            for (int i = a->ncat_filters - 1; i >= 0; i--) {
+                const char *name = cat_filter_name(a, a->cat_filters[i]);
+                if (!name) continue;
+                bool selected = true;
+                cui_push_id_int(ui, (int)a->cat_filters[i]);
+                if (cui_chip(ui, name, &selected, .icon = CUI_ICON_FOLDER))
+                    remove_cat = a->cat_filters[i];
+                cui_pop_id(ui);
+            }
+            for (int i = a->ntag_filters - 1; i >= 0; i--) {
+                const char *name = tag_filter_name(a, a->tag_filters[i]);
+                if (!name) continue;
+                bool selected = true;
+                cui_push_id_int(ui, (int)a->tag_filters[i]);
+                if (cui_chip(ui, name, &selected, .icon = CUI_ICON_TAG))
+                    remove_tag = a->tag_filters[i];
+                cui_pop_id(ui);
+            }
+            if (a->view_mode != 0) {
+                bool selected = true;
+                if (cui_chip(ui, mode_name(a->view_mode), &selected, .icon = CUI_ICON_LAYERS)) {
+                    a->view_mode = 0;
+                    changed = true;
+                }
+            }
+        }
+    }
+    if (remove_cat) {
+        app_remove_cat_filter(a, remove_cat);
+        changed = true;
+    }
+    if (remove_tag) {
+        app_remove_tag_filter(a, remove_tag);
+        changed = true;
+    }
+    if (clear_all) app_clear_facet_filters(a);
+    else if (changed) {
+        a->offset = 0;
+        app_request_search(a, a->search_text);
+    }
+}
+
 static void center_draw(cui_ctx *ui, app *a) {
     if (a->ctx_row >= a->nhits) a->ctx_row = -1;
     if (a->ctx_index >= a->nhits) a->ctx_index = -1;
     cui_column(ui, .width = CUI_FILL, .height = CUI_FILL, .pad = 14, .gap = 10) {
         cui_row(ui, .gap = 10) {
             char heading[300];
-            if (a->tag_filter) {
-                const char *name = "Tag";
-                for (int i = 0; i < a->ntags; i++)
-                    if (a->tags[i].id == a->tag_filter) name = a->tags[i].name;
-                snprintf(heading, sizeof heading, "Tag: %s", name);
-            } else if (a->cat_filter) {
-                const char *name = "Category";
-                for (int i = 0; i < a->ncats; i++)
-                    if (a->cats[i].id == a->cat_filter) name = a->cats[i].name;
-                snprintf(heading, sizeof heading, "%s", name);
+            if (a->ntag_filters || a->ncat_filters) {
+                char cat_part[160] = "";
+                char tag_part[160] = "";
+                if (a->ncat_filters == 1) {
+                    const char *name = cat_filter_name(a, a->cat_filters[0]);
+                    snprintf(cat_part, sizeof cat_part, "%s", name ? name : T("Category"));
+                } else if (a->ncat_filters > 1) {
+                    snprintf(cat_part, sizeof cat_part, T("%s categories"),
+                             i18n_number(a->ncat_filters, (char[32]){0}, 32));
+                }
+                if (a->ntag_filters == 1) {
+                    const char *name = tag_filter_name(a, a->tag_filters[0]);
+                    snprintf(tag_part, sizeof tag_part, T("Tag: %s"), name ? name : T("Tag"));
+                } else if (a->ntag_filters > 1) {
+                    snprintf(tag_part, sizeof tag_part, T("%s tags"),
+                             i18n_number(a->ntag_filters, (char[32]){0}, 32));
+                }
+                snprintf(heading, sizeof heading, "%s%s%s", cat_part, cat_part[0] && tag_part[0] ? " · " : "",
+                         tag_part);
             } else {
                 snprintf(heading, sizeof heading, "%s", mode_name(a->view_mode));
             }
@@ -563,57 +826,7 @@ static void center_draw(cui_ctx *ui, app *a) {
                 app_save_view_prefs(a);
             }
         }
-        {
-            const char *const type_opts[] = {T("PDF"), T("Image"), T("Text"), T("Video"), T("Audio")};
-            const char *const date_opts[] = {T("Today"), T("This week"), T("This month"), T("This year")};
-            const char *cat_opts[32];
-            const char *tag_opts[32];
-            int ncat_opts = a->ncats < 32 ? a->ncats : 32;
-            int ntag_opts = a->ntags < 32 ? a->ntags : 32;
-            for (int i = 0; i < ncat_opts; i++) cat_opts[i] = a->cats[i].name;
-            for (int i = 0; i < ntag_opts; i++) tag_opts[i] = a->tags[i].name;
-            const cui_filter_field fields[4] = {
-                {T("Type"), CUI_ICON_FILE, type_opts, 5},
-                {T("Category"), CUI_ICON_FOLDER, cat_opts, ncat_opts},
-                {T("Tag"), CUI_ICON_TAG, tag_opts, ntag_opts},
-                {T("Date"), CUI_ICON_CLOCK, date_opts, 4},
-            };
-            app_sync_filter_masks(a);
-            /* sync is void; the bar reports the change that has to be applied. */
-            if (cui_filter_bar(ui, "filters", fields, 4, a->filter_mask, NULL, 0)) {
-                app_apply_filter_masks(a);
-                a->offset = 0;
-                app_request_search(a, a->search_text);
-            }
-        }
-        if (a->cat_filter || a->tag_filter || a->view_mode != 0) {
-            cui_row(ui, .gap = 6) {
-                if (a->cat_filter) {
-                    bool selected = true;
-                    if (cui_chip(ui, "Category filter", &selected, .icon = CUI_ICON_FOLDER)) {
-                        a->cat_filter = 0;
-                        a->offset = 0;
-                        app_trigger_search(a);
-                    }
-                }
-                if (a->tag_filter) {
-                    bool selected = true;
-                    if (cui_chip(ui, "Tag filter", &selected, .icon = CUI_ICON_TAG)) {
-                        a->tag_filter = 0;
-                        a->offset = 0;
-                        app_trigger_search(a);
-                    }
-                }
-                if (a->view_mode != 0) {
-                    bool selected = true;
-                    if (cui_chip(ui, mode_name(a->view_mode), &selected)) {
-                        a->view_mode = 0;
-                        a->offset = 0;
-                        app_trigger_search(a);
-                    }
-                }
-            }
-        }
+        filter_bar_draw(ui, a);
         /* Grid geometry: cards shrink with the panes instead of a fixed column count. */
         cui_vec2 win = cui_app_size(a->window);
         float avail = win.x - (a->show_sidebar ? 226.0f : 0.0f) -
@@ -655,7 +868,7 @@ static void center_draw(cui_ctx *ui, app *a) {
                 }
             }
         } else if (a->nhits == 0 && !a->importing) {
-            if (a->q[0] || a->search_text[0] || a->cat_filter || a->tag_filter ||
+            if (a->q[0] || a->search_text[0] || a->ncat_filters || a->ntag_filters ||
                 a->type_filter || a->date_filter || a->view_mode != 0) {
                 cui_spacer(ui);
                 cui_column(ui, .width = CUI_FILL, .gap = 8, .align = CUI_ALIGN_CENTER) {

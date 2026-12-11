@@ -25,10 +25,18 @@ struct ParsedQuery {
     std::optional<std::string> before;    // ISO date, exclusive upper bound
     std::optional<std::string> after;     // ISO date, inclusive lower bound
     std::optional<SizeConstraint> size;
+    std::vector<std::string> excluded_tags;
+    std::vector<std::string> excluded_categories;
+    std::vector<std::string> excluded_mimes;
+    std::optional<std::string> excluded_before;
+    std::optional<std::string> excluded_after;
+    std::optional<SizeConstraint> excluded_size;
     std::string name_fragment;            // folded token for the trigram table
     std::string sort = "relevance";       // relevance | added | title | size | date
     int64_t category_id = 0;              // sidebar selection, 0 = unset
     int64_t tag_id = 0;                   // sidebar selection, 0 = unset
+    std::vector<int64_t> category_ids;    // multi-select facet; any id matches
+    std::vector<int64_t> tag_ids;         // multi-select facet; any id matches
     bool simple_token = false;            // one short token, no operators
     bool trash = false;
     bool inbox = false;

@@ -25,11 +25,13 @@ public:
     std::string pageText(int page) override;
     std::string documentText() override;
     // Stops between pages once `stop` is requested and returns what it has.
-    std::string documentText(std::stop_token stop);
+    // `incomplete` (when given) is set if the loop stopped on `stop` or a cap.
+    std::string documentText(std::stop_token stop, bool* incomplete = nullptr);
 
 private:
     Status open_nolock(const std::filesystem::path& path);
     void close();
+    std::string page_text_impl(int page, bool* incomplete);
 
     fz_context* ctx_ = nullptr;
     fz_document* doc_ = nullptr;

@@ -9,6 +9,9 @@
 #include <algorithm>
 #include <exception>
 #include <fstream>
+#include <map>
+#include <mutex>
+#include <utility>
 
 #include "imaging/load.h"
 #include "ingest/mime_sniff.h"
@@ -27,16 +30,39 @@ std::string sha256_hex(const std::vector<uint8_t>& bytes) {
     return Sha256::hex(hash.finish());
 }
 
+// The newest edit request per document owns publication, so an older job that
+// finishes late cannot commit or announce over its replacement.
+std::mutex edit_epoch_mu;
+std::map<std::pair<const Library*, int64_t>, uint64_t> edit_epochs;
+
+uint64_t begin_edit_epoch(const Library* library, int64_t document_id) {
+    std::lock_guard lock(edit_epoch_mu);
+    return ++edit_epochs[{library, document_id}];
+}
+
+template <typename Fn>
+bool with_current_edit_epoch(const Library* library, int64_t document_id, uint64_t epoch, Fn&& fn) {
+    std::lock_guard lock(edit_epoch_mu);
+    auto it = edit_epochs.find({library, document_id});
+    if (it == edit_epochs.end() || it->second != epoch) return false;
+    fn();
+    return true;
+}
+
 }  // namespace
 
 uint64_t Library::apply_edit(int64_t document_id, EditRecipe recipe) {
     uint64_t gen = next_generation_.fetch_add(1);
     if (!open_ || !jobs_ || !repo_ || !store_ || !derived_) return 0;
     const LibraryConfig cfg = config_snapshot();
+    const uint64_t epoch = begin_edit_epoch(this, document_id);
     jobs_->post("edit:" + std::to_string(document_id),
-                [this, document_id, recipe = std::move(recipe), gen, cfg](std::stop_token stop) {
+                [this, document_id, recipe = std::move(recipe), gen, epoch, cfg](std::stop_token stop) {
         auto fail = [&](int code, std::string message) {
-            events_.push(make_event(EventType::edit_done, document_id, gen, 0, 0, code, std::move(message)));
+            with_current_edit_epoch(this, document_id, epoch, [&] {
+                events_.push(make_event(EventType::edit_done, document_id, gen, 0, 0, code,
+                                        std::move(message)));
+            });
         };
         try {
             auto doc = repo_->get_document(document_id);
@@ -77,9 +103,15 @@ uint64_t Library::apply_edit(int64_t document_id, EditRecipe recipe) {
                 if (in) bytes.assign(std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>());
             }
             const std::string render_sha = sha256_hex(bytes);
-            if (auto st = repo_->set_edit(document_id, revision, recipe_json, render_sha, "image/png"); !st) {
+            if (stop.stop_requested()) { fail(2, "Edit cancelled"); return; }
+            Status edited;
+            const bool current = with_current_edit_epoch(this, document_id, epoch, [&] {
+                edited = repo_->set_edit(document_id, revision, recipe_json, render_sha, "image/png");
+            });
+            if (!current) return;
+            if (!edited) {
                 derived_->remove_render(document_id, revision);
-                fail(1, "Could not record the edit: " + st.message);
+                fail(1, "Could not record the edit: " + edited.message);
                 return;
             }
             derived_->push_history(document_id, EditRevision{revision, recipe_json});
@@ -90,8 +122,8 @@ uint64_t Library::apply_edit(int64_t document_id, EditRecipe recipe) {
             // Thumbnails and text now come from the current version. Failures
             // here are reported but never roll the edit back.
             std::string warning;
-            fs::path current = derived_->render_path(document_id, revision);
-            auto png = render_thumbnail_png("image/png", current, cfg.thumbnail_size, cfg.limits);
+            fs::path render = derived_->render_path(document_id, revision);
+            auto png = render_thumbnail_png("image/png", render, cfg.thumbnail_size, cfg.limits);
             if (png) {
                 std::string body(reinterpret_cast<const char*>(png->data()), png->size());
                 if (auto written = store_->write_thumbnail(doc->sha256, body); !written)
@@ -104,8 +136,10 @@ uint64_t Library::apply_edit(int64_t document_id, EditRecipe recipe) {
                 return;
             }
             repo_->checkpoint();
-            events_.push(make_event(EventType::edit_done, document_id, gen, 0, 0, 0, "Edit applied"));
-            events_.push(make_event(EventType::thumb_ready, document_id, 0, 0, 0, 0, {}));
+            with_current_edit_epoch(this, document_id, epoch, [&] {
+                events_.push(make_event(EventType::edit_done, document_id, gen, 0, 0, 0, "Edit applied"));
+                events_.push(make_event(EventType::thumb_ready, document_id, 0, 0, 0, 0, {}));
+            });
         } catch (const std::exception& e) {
             fail(1, std::string("The edit failed: ") + e.what());
         } catch (...) {
@@ -119,21 +153,33 @@ uint64_t Library::revert_edit(int64_t document_id) {
     uint64_t gen = next_generation_.fetch_add(1);
     if (!open_ || !jobs_ || !repo_ || !store_ || !derived_) return 0;
     const LibraryConfig cfg = config_snapshot();
+    const uint64_t epoch = begin_edit_epoch(this, document_id);
     jobs_->post("edit:" + std::to_string(document_id),
-                [this, document_id, gen, cfg](std::stop_token) {
+                [this, document_id, gen, epoch, cfg](std::stop_token stop) {
         auto fail = [&](int code, std::string message) {
-            events_.push(make_event(EventType::edit_done, document_id, gen, 0, 0, code, std::move(message)));
+            with_current_edit_epoch(this, document_id, epoch, [&] {
+                events_.push(make_event(EventType::edit_done, document_id, gen, 0, 0, code,
+                                        std::move(message)));
+            });
         };
         try {
             auto doc = repo_->get_document(document_id);
             if (!doc) { fail(1, "The document is gone"); return; }
             if (doc->edit_revision == 0) {
-                events_.push(make_event(EventType::edit_done, document_id, gen, 0, 0, 3,
-                                        "This document shows its original"));
+                with_current_edit_epoch(this, document_id, epoch, [&] {
+                    events_.push(make_event(EventType::edit_done, document_id, gen, 0, 0, 3,
+                                            "This document shows its original"));
+                });
                 return;
             }
-            if (auto st = repo_->clear_edit(document_id); !st) {
-                fail(1, "Could not revert: " + st.message);
+            if (stop.stop_requested()) { fail(2, "Revert cancelled"); return; }
+            Status cleared;
+            const bool current = with_current_edit_epoch(this, document_id, epoch, [&] {
+                cleared = repo_->clear_edit(document_id);
+            });
+            if (!current) return;
+            if (!cleared) {
+                fail(1, "Could not revert: " + cleared.message);
                 return;
             }
             // The rendered files stay for the history; only the pointer moves.
@@ -146,11 +192,17 @@ uint64_t Library::revert_edit(int64_t document_id) {
                     fail(1, "Reverted, but the thumbnail failed: " + written.status().message);
                     return;
                 }
+            } else {
+                fail(1, "Reverted, but the thumbnail failed: " + png.status().message);
+                return;
             }
             repo_->audit("revert", document_id, doc->title);
             repo_->checkpoint();
-            events_.push(make_event(EventType::edit_done, document_id, gen, 0, 0, 0, "Reverted to the original"));
-            events_.push(make_event(EventType::thumb_ready, document_id, 0, 0, 0, 0, {}));
+            with_current_edit_epoch(this, document_id, epoch, [&] {
+                events_.push(make_event(EventType::edit_done, document_id, gen, 0, 0, 0,
+                                        "Reverted to the original"));
+                events_.push(make_event(EventType::thumb_ready, document_id, 0, 0, 0, 0, {}));
+            });
         } catch (const std::exception& e) {
             fail(1, std::string("The revert failed: ") + e.what());
         } catch (...) {
@@ -261,15 +313,34 @@ int Library::poll_preview(uint64_t generation, std::shared_ptr<const Bitmap>* ou
 }
 
 Result<std::shared_ptr<const Bitmap>> Library::pyramid_source(const fs::path& path, int target_long_side) {
-    const std::string key_text = path_to_utf8(path);
-    const uint64_t key = static_cast<uint64_t>(std::hash<std::string>{}(key_text));
-    const int level = pyramid_level_for(4096, 4096, target_long_side);
-    if (auto cached = pyramid_.level(key, level)) return cached;
+    // The pyramid is invalidated by document id, so it must be keyed by one.
+    // A path that is not a stored document is decoded without the shared cache.
+    uint64_t key = 0;
+    if (repo_ && store_) {
+        if (auto files = repo_->document_files()) {
+            for (const FileRecord& file : *files) {
+                if (!file.rel_path.empty() && store_->absolute(file.rel_path) == path) {
+                    key = static_cast<uint64_t>(file.id);
+                    break;
+                }
+                if (derived_ && path.parent_path() == derived_->document_dir(file.id)) {
+                    key = static_cast<uint64_t>(file.id);
+                    break;
+                }
+            }
+        }
+    }
+    ImagePyramid transient;
+    ImagePyramid& pyramid = key != 0 ? pyramid_ : transient;
+    if (key != 0) {
+        const int level = pyramid_level_for(4096, 4096, target_long_side);
+        if (auto cached = pyramid_.level(key, level)) return cached;
+    }
     auto bitmap = load_image_rgba(path, config_snapshot().limits.max_image_megapixels);
     if (!bitmap) return bitmap.status();
     const int want = pyramid_level_for(bitmap->width, bitmap->height, target_long_side);
-    pyramid_.set(key, std::move(*bitmap));
-    auto level_bitmap = pyramid_.level(key, want);
+    pyramid.set(key, std::move(*bitmap));
+    auto level_bitmap = pyramid.level(key, want);
     if (!level_bitmap) return Status::error(Error::internal, "the image pyramid could not be built");
     return level_bitmap;
 }

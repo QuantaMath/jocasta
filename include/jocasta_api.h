@@ -36,8 +36,11 @@ typedef struct jn_result_page jn_result_page;
  *    and JN_EVENT_EDIT_DONE. Source compatible with version 5 callers.
  * 7: added jn_category_impact and jn_category_delete_impact; rename and
  *    delete now reject the reserved "Uncategorized" name. Source compatible
- *    with version 6 callers. */
-#define JN_API_VERSION 7
+ *    with version 6 callers.
+ * 8: added jn_search_filtered with per-facet id lists, and made
+ *    jn_start_integrity report whether a check was already running. Source
+ *    compatible with version 7 callers. */
+#define JN_API_VERSION 8
 
 enum {
     JN_OK = 0,
@@ -548,6 +551,19 @@ void jn_cancel_batch(jn_lib *lib, uint64_t batch);
 jn_status jn_search(jn_lib *lib, const char *query, int offset, int limit, uint64_t *generation);
 jn_status jn_search_ex(jn_lib *lib, const char *query, int offset, int limit, jn_id category_id,
                        jn_id tag_id, const char *sort, uint64_t *generation);
+/* Multi-select facets. `category_ids` and `tag_ids` each match a document that
+ * carries any one of their ids; the two facets are ANDed. A null array or a
+ * zero count leaves that facet unset. */
+#define JN_MAX_SEARCH_FILTER_IDS 4096
+typedef struct jn_search_filter {
+    const jn_id *category_ids;
+    int category_count;
+    const jn_id *tag_ids;
+    int tag_count;
+} jn_search_filter;
+jn_status jn_search_filtered(jn_lib *lib, const char *query, int offset, int limit,
+                             const jn_search_filter *filter, const char *sort,
+                             uint64_t *generation);
 jn_status jn_search_page(jn_lib *lib, uint64_t generation, jn_result_page **out);
 int jn_result_count(const jn_result_page *page);
 int jn_result_total(const jn_result_page *page);

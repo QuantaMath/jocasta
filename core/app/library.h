@@ -75,6 +75,7 @@ struct ViewHandle {
     uint64_t find_generation = 0;
     std::string copy_text;
     uint64_t copy_text_gen = 0;
+    uint64_t copy_text_requested_gen = 0;
     std::string copy_text_error;
 };
 
@@ -127,6 +128,9 @@ public:
     // Search: queue and poll. The last result for a generation is cached.
     uint64_t search(std::string raw, int offset, int limit, int64_t category_id = 0, int64_t tag_id = 0,
                     std::string sort = {});
+    uint64_t search_filtered(std::string raw, int offset, int limit,
+                             std::vector<int64_t> category_ids, std::vector<int64_t> tag_ids,
+                             std::string sort = {});
     bool search_result(uint64_t generation, std::shared_ptr<SearchPage>& out);
     std::string last_error() const;
 
@@ -163,7 +167,7 @@ public:
     // Long-running operations, run on workers and reported by events.
     void refresh_stats();
     std::shared_ptr<LibraryStats> stats();
-    void start_integrity(bool full_hash);
+    bool start_integrity(bool full_hash);
     std::shared_ptr<IntegrityReport> integrity();
     void start_backup(const std::filesystem::path& destination);
     void reindex_search();

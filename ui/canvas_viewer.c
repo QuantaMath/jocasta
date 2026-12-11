@@ -22,7 +22,10 @@ static int bucket_of(float scale) {
 page_tex *viewer_find_texture(doc_tab *tab, int page, int bucket, int rotation) {
     for (int i = 0; i < tab->ntex; i++) {
         page_tex *t = &tab->texs[i];
-        if (t->page == page && t->bucket == bucket && t->rotation == rotation) return t;
+        if (t->page == page && t->bucket == bucket && t->rotation == rotation) {
+            t->used = ++tab->stamp;
+            return t;
+        }
     }
     return NULL;
 }
@@ -34,6 +37,7 @@ static page_tex *closest_texture(doc_tab *tab, int page) {
         if (t->page != page) continue;
         if (!best || t->used > best->used) best = t;
     }
+    if (best) best->used = ++tab->stamp;
     return best;
 }
 
@@ -324,7 +328,7 @@ void viewer_canvas_continuous(cui_ctx *ui, app *a, doc_tab *t) {
                                               sizeof args);
             t->last_rect = (cui_rect){cr.rect.x, cr.rect.y, cr.rect.w, cr.rect.h};
             if (cr.clicked) {
-                t->page = p;
+                set_page(a, t, p);
                 t->fit = 0;
             }
             cui_pop_id(ui);

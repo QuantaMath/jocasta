@@ -247,8 +247,26 @@ Result<std::string> BlobStore::to_trash(std::string_view rel_path) {
     fs::create_directories(files_root_ / "trash", ec);
     if (!fs::exists(src, ec)) return Status::error(Error::not_found, "file is missing: " + src.string());
     if (fs::exists(dest, ec)) {
-        // Same content already in trash; the source copy is redundant.
-        fs::remove(src, ec);
+        // A trash entry only proves the content is stored when its size and
+        // digest match; otherwise the good source copy replaces it.
+        std::error_code src_size_ec, dest_size_ec;
+        std::string src_hash_error, dest_hash_error;
+        uint64_t src_size = fs::file_size(src, src_size_ec);
+        uint64_t dest_size = fs::file_size(dest, dest_size_ec);
+        std::string src_sha = sha256_file(src, &src_hash_error);
+        std::string dest_sha = dest_size_ec ? std::string() : sha256_file(dest, &dest_hash_error);
+        const bool same = !src_size_ec && !dest_size_ec && src_hash_error.empty() &&
+                          dest_hash_error.empty() && src_size == dest_size && src_sha.size() == 64 &&
+                          dest_sha == src_sha;
+        if (same) {
+            fs::remove(src, ec);
+        } else {
+            std::error_code rm_ec;
+            fs::remove(dest, rm_ec);
+            if (rm_ec) return Status::error(Error::io, "cannot replace bad trash file: " + rm_ec.message());
+            fs::rename(src, dest, ec);
+            if (ec) return Status::error(Error::io, "cannot move to trash: " + ec.message());
+        }
     } else {
         fs::rename(src, dest, ec);
         if (ec) return Status::error(Error::io, "cannot move to trash: " + ec.message());

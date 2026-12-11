@@ -83,3 +83,20 @@ TEST_CASE("empty query is not an FTS query") {
     CHECK_FALSE(q.has_positive);
     CHECK(q.fts_expr.empty());
 }
+
+TEST_CASE("field values may be quoted and negated") {
+    auto q = parse_query("tag:\"Book 2024\" -cat:Archive");
+    REQUIRE(q.tags.size() == 1);
+    CHECK(q.tags[0] == "Book 2024");
+    REQUIRE(q.excluded_categories.size() == 1);
+    CHECK(q.excluded_categories[0] == "Archive");
+
+    auto trash = parse_query("-in:trash");
+    CHECK_FALSE(trash.trash);
+}
+
+TEST_CASE("a prefix operator survives punctuation") {
+    auto q = parse_query("node.js*");
+    REQUIRE(q.terms.size() == 1);
+    CHECK(q.fts_expr == "\"node.js\"*");
+}

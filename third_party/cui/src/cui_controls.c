@@ -104,7 +104,9 @@ static cui_interact cui__toggle_row(cui_ctx *ui, cui_id id, int kind, bool check
     rn->dir = CUI_ROW;
     rn->gap = kind == 1 ? 12 : 10;
     rn->align = has_desc ? CUI_ALIGN_START : CUI_ALIGN_CENTER;
-    rn->self_align = CUI__ALIGN_NOSTRETCH;
+    rn->self_align = o && o->full_width ? CUI_ALIGN_STRETCH : CUI__ALIGN_NOSTRETCH;
+    if (o && o->full_width) rn->w = CUI_FILL;
+    if (o && o->pad_y > 0) rn->pad[0] = rn->pad[2] = o->pad_y;
     rn->opacity = disabled ? CUI__DISABLED : 1.0f;
     cui__mark_interactive(ui, row, CUI_IF_FOCUSABLE);
     if (r.hovered) cui__set_cursor(ui, CUI_CURSOR_HAND);

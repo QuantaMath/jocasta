@@ -136,7 +136,7 @@ static void handle_events(app *a) {
                     }
                 }
                 if (!tab || !tab->view || tab->copy_gen != ev->generation) break;
-                static char text[1 << 20];
+                static char text[(4 << 20) + 1];
                 jn_status st = jn_view_take_page_text(tab->view, ev->generation, text, sizeof text);
                 if (st.code == JN_PENDING) break;
                 if (st.code != JN_OK) {
@@ -155,6 +155,8 @@ static void handle_events(app *a) {
                 break;
         }
     }
+    if (count == (int)(sizeof events / sizeof events[0]))
+        cui_request_wakeup(cui_app_ui(a->window), 0.0f);
 }
 
 static bool any_dialog_open(const app *a) {
@@ -228,7 +230,7 @@ static void handle_shortcuts(cui_ctx *ui, app *a) {
             app_trash_ids(a, ids, n);
         }
         if (cui_key_pressed(ui, CUI_KEY_ESCAPE) && a->screen == 0 && !any_dialog_open(a) &&
-            (a->q[0] || a->search_text[0] || a->cat_filter || a->tag_filter ||
+            (a->q[0] || a->search_text[0] || a->ncat_filters || a->ntag_filters ||
              a->type_filter || a->date_filter || a->view_mode != 0)) {
             app_clear_filters(a);
             app_search_now(a);

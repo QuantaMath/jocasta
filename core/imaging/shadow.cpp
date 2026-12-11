@@ -399,11 +399,9 @@ void ink_saver(Bitmap& bitmap) {
                 // Paper (light) is forced to white; ink keeps a grey level so
                 // thin strokes survive a 600 dpi print.
                 int out = 255;
-                if (l < 150) out = std::clamp(l - 6, 0, 255);
-                else if (l < 215) out = static_cast<int>(150 + (l - 150) * 105.0f / 65.0f);
-                // Never brighter than the source: ink saver removes ink, it
-                // does not wash the page.
-                out = std::min(out, l);
+                if (l < 150) out = std::min(std::clamp(l - 6, 0, 255), l);
+                else if (l < 215) out = l;
+                else out = 255;
                 p[0] = p[1] = p[2] = static_cast<uint8_t>(out);
             }
         }

@@ -67,6 +67,17 @@ jn_result_page* search_page(jn_lib* lib, const char* query, jn_id category_id, j
     return nullptr;
 }
 
+jn_result_page* filtered_search_page(jn_lib* lib, const char* query, const jn_search_filter* filter) {
+    uint64_t generation = 0;
+    if (jn_search_filtered(lib, query, 0, 50, filter, nullptr, &generation).code != JN_OK) return nullptr;
+    for (int i = 0; i < kPollAttempts; i++) {
+        jn_result_page* page = nullptr;
+        if (jn_search_page(lib, generation, &page).code == JN_OK) return page;
+        std::this_thread::sleep_for(std::chrono::milliseconds(kPollSleepMs));
+    }
+    return nullptr;
+}
+
 const jn_hit* page_find(const jn_result_page* page, jn_id id) {
     for (int i = 0; i < jn_result_count(page); i++) {
         const jn_hit* hit = jn_result_hit(page, i);
@@ -223,6 +234,74 @@ TEST_CASE("integration: Persian tag search matches Persian and Arabic spellings"
     page = search_page(lib, "", 0, arabic_yeh_id, "");
     REQUIRE(page);
     REQUIRE(page_find(page, document_id));
+    jn_result_free(page);
+
+    jn_close(lib);
+}
+
+TEST_CASE("integration: multi-select search facets OR their ids and AND the facets") {
+    TempDir dir;
+    jn_lib* lib = nullptr;
+    REQUIRE(jn_open(jocasta::path_to_utf8(dir.path / "library").c_str(), &lib).code == JN_OK);
+
+    const jn_id pdf = import_document(lib, data_path("sample.pdf"));
+    const jn_id png = import_document(lib, data_path("photo.png"));
+    const jn_id txt = import_document(lib, data_path("notes.txt"));
+    REQUIRE(pdf != 0);
+    REQUIRE(png != 0);
+    REQUIRE(txt != 0);
+
+    jn_id red = 0;
+    jn_id blue = 0;
+    REQUIRE(jn_ensure_tag(lib, "Red", &red).code == JN_OK);
+    REQUIRE(jn_ensure_tag(lib, "Blue", &blue).code == JN_OK);
+    const char* red_names[] = {"Red"};
+    const char* blue_names[] = {"Blue"};
+    REQUIRE(jn_set_tags(lib, pdf, red_names, 1).code == JN_OK);
+    REQUIRE(jn_set_tags(lib, png, blue_names, 1).code == JN_OK);
+
+    jn_id work = 0;
+    jn_id other = 0;
+    REQUIRE(jn_create_category(lib, "Work", 0, &work).code == JN_OK);
+    REQUIRE(jn_create_category(lib, "Other", 0, &other).code == JN_OK);
+    REQUIRE(jn_assign_category(lib, pdf, work).code == JN_OK);
+    REQUIRE(jn_assign_category(lib, png, other).code == JN_OK);
+
+    jn_id tag_ids[] = {red, blue};
+    jn_search_filter filter{};
+    filter.tag_ids = tag_ids;
+    filter.tag_count = 2;
+    jn_result_page* page = filtered_search_page(lib, "", &filter);
+    REQUIRE(page);
+    CHECK(jn_result_count(page) == 2);
+    CHECK(page_find(page, pdf) != nullptr);
+    CHECK(page_find(page, png) != nullptr);
+    CHECK(page_find(page, txt) == nullptr);
+    jn_result_free(page);
+
+    jn_id work_id[] = {work};
+    filter.category_ids = work_id;
+    filter.category_count = 1;
+    tag_ids[0] = red;
+    tag_ids[1] = blue;
+    page = filtered_search_page(lib, "", &filter);
+    REQUIRE(page);
+    CHECK(jn_result_count(page) == 1);
+    CHECK(page_find(page, pdf) != nullptr);
+    CHECK(page_find(page, png) == nullptr);
+    jn_result_free(page);
+
+    jn_id both_categories[] = {work, other};
+    filter.category_ids = both_categories;
+    filter.category_count = 2;
+    jn_id only_blue[] = {blue};
+    filter.tag_ids = only_blue;
+    filter.tag_count = 1;
+    page = filtered_search_page(lib, "", &filter);
+    REQUIRE(page);
+    CHECK(jn_result_count(page) == 1);
+    CHECK(page_find(page, png) != nullptr);
+    CHECK(page_find(page, pdf) == nullptr);
     jn_result_free(page);
 
     jn_close(lib);

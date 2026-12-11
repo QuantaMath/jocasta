@@ -16,16 +16,18 @@ Result<ExtractedText> extract_text(std::string_view mime, const std::filesystem:
         engine.set_limits(limits);
         if (auto st = engine.open(path); !st) return st;
         out.page_count = engine.pageCount();
-        out.body = engine.documentText(stop);
+        out.body = engine.documentText(stop, &out.incomplete);
         out.has_text_layer = !out.body.empty();
         return out;
     }
     if (mime_is_text(mime)) {
+        constexpr uint64_t kMaxText = 32ull * 1024 * 1024;
         std::error_code ec;
         uint64_t size = std::filesystem::file_size(path, ec);
         if (ec) return Status::error(Error::io, "cannot stat text file");
-        if (size > 32ull * 1024 * 1024) {
-            size = 32ull * 1024 * 1024;
+        if (size > kMaxText) {
+            size = kMaxText;
+            out.incomplete = true;
         }
         std::ifstream in(path, std::ios::binary);
         if (!in) return Status::error(Error::io, "cannot read text file");
@@ -35,7 +37,10 @@ Result<ExtractedText> extract_text(std::string_view mime, const std::filesystem:
         std::string chunk(kChunk, '\0');
         out.body.reserve(static_cast<size_t>(size));
         while (out.body.size() < static_cast<size_t>(size)) {
-            if (stop.stop_requested()) break;
+            if (stop.stop_requested()) {
+                out.incomplete = true;
+                break;
+            }
             const size_t want = std::min(kChunk, static_cast<size_t>(size) - out.body.size());
             in.read(chunk.data(), static_cast<std::streamsize>(want));
             const std::streamsize got = in.gcount();
@@ -44,6 +49,8 @@ Result<ExtractedText> extract_text(std::string_view mime, const std::filesystem:
             if (static_cast<size_t>(got) < want) break;
         }
         out.body.erase(std::remove(out.body.begin(), out.body.end(), '\0'), out.body.end());
+        // A text file has a text layer by definition, even when a cancel
+        // leaves the body empty; the worker discards incomplete results.
         out.has_text_layer = true;
         return out;
     }

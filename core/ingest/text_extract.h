@@ -12,6 +12,9 @@ namespace jocasta {
 struct ExtractedText {
     std::string body;
     bool has_text_layer = false;
+    // Set when extraction stopped early (cancellation or a size cap) and the
+    // body is therefore only a fragment.
+    bool incomplete = false;
     int page_count = 0;
 };
 

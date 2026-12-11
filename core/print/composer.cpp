@@ -5,6 +5,7 @@
 #include "platform.h"
 
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
@@ -215,8 +216,10 @@ Result<Bitmap> render_sheet(const ComposeInput& input, const std::vector<SourceP
     std::error_code ec;
     fs::path temp = fs::temp_directory_path(ec);
     if (ec) return Status::error(Error::io, "no temporary folder: " + ec.message());
-    char name[64];
-    std::snprintf(name, sizeof name, "jocasta-preview-%d.pdf", process_id());
+    static std::atomic<unsigned> preview_counter{0};
+    char name[96];
+    std::snprintf(name, sizeof name, "jocasta-preview-%d-%d-%u.pdf", process_id(), sheet_index,
+                  preview_counter.fetch_add(1, std::memory_order_relaxed));
     fs::path pdf_path = temp / name;
     if (auto st = write_pdf(input, pages, pdf_path); !st) return st;
 

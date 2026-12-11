@@ -87,6 +87,7 @@ jn_status pending_status() {
 void copy_str(char* dst, size_t cap, std::string_view src) {
     if (!dst || cap == 0) return;
     size_t n = std::min(cap - 1, src.size());
+    while (n > 0 && n < src.size() && (static_cast<unsigned char>(src[n]) & 0xC0) == 0x80) --n;
     std::memcpy(dst, src.data(), n);
     dst[n] = '\0';
 }
@@ -671,8 +672,7 @@ jn_status jn_export_original(jn_lib* lib, jn_id id, const char* path) {
 
 const char* jn_last_error(jn_lib* lib) {
     if (!lib) return "no library";
-    std::strncpy(lib->error, lib->lib.last_error().c_str(), sizeof(lib->error) - 1);
-    lib->error[sizeof(lib->error) - 1] = '\0';
+    copy_str(lib->error, sizeof(lib->error), lib->lib.last_error());
     return lib->error;
 }
 
@@ -789,6 +789,30 @@ jn_status jn_search_ex(jn_lib* lib, const char* query, int offset, int limit, jn
     if (!lib) return make_status(Status::error(Error::conflict, "library is not open"));
     uint64_t gen = lib->lib.search(query ? query : "", offset, limit, category_id, tag_id,
                                    sort ? std::string(sort) : std::string());
+    if (generation) *generation = gen;
+    return gen ? ok_status() : make_status(Status::error(Error::conflict, "library is not open"));
+}
+
+jn_status jn_search_filtered(jn_lib* lib, const char* query, int offset, int limit,
+                             const jn_search_filter* filter, const char* sort, uint64_t* generation) {
+    if (!lib) return make_status(Status::error(Error::conflict, "library is not open"));
+    std::vector<int64_t> category_ids;
+    std::vector<int64_t> tag_ids;
+    if (filter) {
+        if (filter->category_count < 0 || filter->tag_count < 0 ||
+            (filter->category_count > 0 && !filter->category_ids) ||
+            (filter->tag_count > 0 && !filter->tag_ids))
+            return make_status(Status::error(Error::invalid_argument, "bad search filter"));
+        if (filter->category_count > JN_MAX_SEARCH_FILTER_IDS ||
+            filter->tag_count > JN_MAX_SEARCH_FILTER_IDS)
+            return make_status(Status::error(Error::limit_exceeded, "too many search filter ids"));
+        if (filter->category_count > 0)
+            category_ids.assign(filter->category_ids, filter->category_ids + filter->category_count);
+        if (filter->tag_count > 0)
+            tag_ids.assign(filter->tag_ids, filter->tag_ids + filter->tag_count);
+    }
+    uint64_t gen = lib->lib.search_filtered(query ? query : "", offset, limit, std::move(category_ids),
+                                            std::move(tag_ids), sort ? std::string(sort) : std::string());
     if (generation) *generation = gen;
     return gen ? ok_status() : make_status(Status::error(Error::conflict, "library is not open"));
 }
@@ -1185,6 +1209,7 @@ jn_status jn_refresh_stats(jn_lib* lib) {
 
 jn_status jn_get_stats(jn_lib* lib, jn_stats* out) {
     if (!lib || !out) return make_status(Status::error(Error::invalid_argument, "bad stats request"));
+    if (!lib->lib.is_open()) return make_status(Status::error(Error::conflict, "library is not open"));
     auto stats = lib->lib.stats();
     if (!stats) return pending_status();
     std::memset(out, 0, sizeof *out);
@@ -1225,12 +1250,14 @@ jn_status jn_get_stats(jn_lib* lib, jn_stats* out) {
 
 jn_status jn_start_integrity(jn_lib* lib, int full_hash) {
     if (!lib) return make_status(Status::error(Error::conflict, "library is not open"));
-    lib->lib.start_integrity(full_hash != 0);
+    if (!lib->lib.start_integrity(full_hash != 0))
+        return make_status(Status::error(Error::conflict, "an integrity check is already running"));
     return ok_status();
 }
 
 jn_status jn_get_integrity(jn_lib* lib, jn_integrity* out) {
     if (!lib || !out) return make_status(Status::error(Error::invalid_argument, "bad integrity request"));
+    if (!lib->lib.is_open()) return make_status(Status::error(Error::conflict, "library is not open"));
     auto report = lib->lib.integrity();
     if (!report) return pending_status();
     std::memset(out, 0, sizeof *out);
@@ -1270,14 +1297,20 @@ jn_status jn_reindex(jn_lib* lib) {
 jn_status jn_thumb_path(jn_lib* lib, jn_id id, char* out, int cap) {
     if (!lib || !out || cap <= 0) return make_status(Status::error(Error::invalid_argument, "bad path request"));
     auto path = lib->lib.thumbnail_path(id);
-    copy_str(out, static_cast<size_t>(cap), path.string());
+    std::string text = path.string();
+    if (text.size() >= static_cast<size_t>(cap))
+        return make_status(Status::error(Error::limit_exceeded, "path does not fit the buffer"));
+    copy_str(out, static_cast<size_t>(cap), text);
     return path.empty() ? make_status(Status::error(Error::not_found, "document not found")) : ok_status();
 }
 
 jn_status jn_doc_path(jn_lib* lib, jn_id id, char* out, int cap) {
     if (!lib || !out || cap <= 0) return make_status(Status::error(Error::invalid_argument, "bad path request"));
     auto path = lib->lib.original_path(id);
-    copy_str(out, static_cast<size_t>(cap), path.string());
+    std::string text = path.string();
+    if (text.size() >= static_cast<size_t>(cap))
+        return make_status(Status::error(Error::limit_exceeded, "path does not fit the buffer"));
+    copy_str(out, static_cast<size_t>(cap), text);
     return path.empty() ? make_status(Status::error(Error::not_found, "document not found")) : ok_status();
 }
 

@@ -151,7 +151,6 @@ struct ListSpec {
     std::optional<int64_t> tag_id;
     bool inbox_only = false;
     std::string sort = "added";      // added | title | size | date
-    bool descending = true;
     int offset = 0;
     int limit = 100;
 };

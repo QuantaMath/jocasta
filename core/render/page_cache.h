@@ -17,10 +17,11 @@ struct PageKey {
     int page = 0;
     int scale_bucket = 0;
     int rotation = 0;
+    uint64_t view = 0;   // editor vs Original view of the same document
 
     bool operator==(const PageKey& other) const {
         return document == other.document && page == other.page && scale_bucket == other.scale_bucket &&
-               rotation == other.rotation;
+               rotation == other.rotation && view == other.view;
     }
 };
 
@@ -30,6 +31,7 @@ struct PageKeyHash {
         h ^= static_cast<size_t>(k.page + 0x9e3779b9) + (h << 6) + (h >> 2);
         h ^= static_cast<size_t>(k.scale_bucket + 0x85ebca6b) + (h << 6) + (h >> 2);
         h ^= static_cast<size_t>(k.rotation + 0xc2b2ae35) + (h << 6) + (h >> 2);
+        h ^= static_cast<size_t>(k.view) + (h << 6) + (h >> 2);
         return h;
     }
 };

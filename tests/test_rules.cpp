@@ -95,4 +95,6 @@ TEST_CASE("rule validation reports bad fields and patterns") {
     CHECK_FALSE(RuleEngine::validate(r));
     r.pattern = "^x$";
     CHECK(RuleEngine::validate(r));
+    r.pattern = "";
+    CHECK_FALSE(RuleEngine::validate(r));
 }

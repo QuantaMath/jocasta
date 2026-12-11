@@ -145,16 +145,27 @@ ImportOutcome IngestService::import_one(const std::filesystem::path& path, const
         input.mime = doc.mime;
         input.extension = sniff.extension;
         input.folder = folder;
+        // This pass has no body yet; a text rule would match the empty string
+        // and its category could never be replaced after extraction.
+        std::vector<Rule> import_rules;
+        import_rules.reserve(rules->size());
+        for (const Rule& rule : *rules) {
+            if (rule.match_field != "text") import_rules.push_back(rule);
+        }
         std::vector<std::string> errors;
-        RuleDecision decision = RuleEngine{}.evaluate(*rules, input, &errors);
-        category = decision.category_id;
-        if (!decision.tag_ids.empty()) {
-            auto all_tags = repo_.tags();
-            if (all_tags) {
-                std::map<int64_t, std::string> names;
-                for (const auto& t : *all_tags) names[t.id] = t.name;
-                for (int64_t id : decision.tag_ids)
-                    if (auto it = names.find(id); it != names.end()) tags.push_back(it->second);
+        RuleDecision decision = RuleEngine{}.evaluate(import_rules, input, &errors);
+        // A timed-out pass is partial: leave the import unclassified so the
+        // later text pass can decide.
+        if (!decision.timed_out) {
+            category = decision.category_id;
+            if (!decision.tag_ids.empty()) {
+                auto all_tags = repo_.tags();
+                if (all_tags) {
+                    std::map<int64_t, std::string> names;
+                    for (const auto& t : *all_tags) names[t.id] = t.name;
+                    for (int64_t id : decision.tag_ids)
+                        if (auto it = names.find(id); it != names.end()) tags.push_back(it->second);
+                }
             }
         }
     }

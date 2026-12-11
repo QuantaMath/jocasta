@@ -28,6 +28,13 @@ void viewer_poll(doc_tab *tab, app *a) {
             tab->cy = h / 2;
         }
     }
+    if (tab->ready && tab->find[0] && tab->find_gen == 0) {
+        // A reopen (or an Enter pressed before the view was ready) leaves the
+        // query without a request; start it now that the view can serve it.
+        tab->find_count = 0;
+        tab->find_gen = jn_view_find_text(tab->view, tab->page, tab->find);
+        tab->find_done = tab->find_gen == 0;
+    }
     if (!tab->find_done) {
         jn_rect hits[JN_FIND_HITS];
         int n = jn_view_find_hits(tab->view, hits, JN_FIND_HITS);
@@ -55,12 +62,13 @@ static void viewer_reopen(cui_ctx *ui, app *a, doc_tab *t) {
     t->ready = 0;
     t->failed = 0;
     t->size_known = 0;
-    t->ntex = 0;
     viewer_drop_textures(ui, t);
+    t->find_count = 0;
+    t->find_gen = 0;
     t->find_done = true;
 }
 
-static void set_page(app *a, doc_tab *t, int page) {
+void set_page(app *a, doc_tab *t, int page) {
     (void)a;
     if (page < 0) page = 0;
     if (t->pages > 0 && page >= t->pages) page = t->pages - 1;
@@ -174,9 +182,9 @@ static void viewer_details_draw(cui_ctx *ui, app *a, doc_tab *t) {
              * Enter, and the suggestions come from the library tag list. */
             if (tag_autocomplete_draw(ui, a, "vd", &t->tag_auto, t->m_tags, sizeof t->m_tags,
                                       "Tags")) {
-                const char *tags[32];
+                const char *tags[JN_MAX_TAGS];
                 int n = 0;
-                app_split_tags(t->m_tags, tags, &n);
+                app_split_tags(t->m_tags, tags, JN_MAX_TAGS, &n);
                 jn_status st = jn_set_tags(a->lib, t->doc_id, tags, n);
                 if (st.code == JN_OK) {
                     t->meta_dirty &= ~8u;
@@ -251,10 +259,8 @@ void viewer_draw(cui_ctx *ui, app *a, doc_tab *t) {
                 cui_label(ui, t->title);
                 cui_spacer(ui);
                 if (cui_button(ui, "Fit width", .size = CUI_SIZE_SM, .selected = t->fit == 0,
-                               .tooltip = T("Fit the page width"))) {
+                               .tooltip = T("Fit the page width")))
                     t->fit = 0;
-                    t->size_known = 1;
-                }
                 if (cui_button(ui, "Fit page", .size = CUI_SIZE_SM, .selected = t->fit == 1,
                                .tooltip = T("Fit the whole page"))) {
                     t->fit = 1;
@@ -341,9 +347,14 @@ void viewer_draw(cui_ctx *ui, app *a, doc_tab *t) {
                 int changed = cui_search(ui, "find", t->find, sizeof t->find, .width = CUI_PX(240),
                                          .placeholder = T("Find in document"), .size = CUI_SIZE_SM);
                 if ((changed & CUI_SUBMITTED) && t->find[0] && t->page >= 0) {
-                    t->find_gen = jn_view_find_text(t->view, t->page, t->find);
-                    t->find_done = false;
                     t->find_count = 0;
+                    t->find_gen = jn_view_find_text(t->view, t->page, t->find);
+                    if (t->find_gen) {
+                        t->find_done = false;
+                    } else {
+                        t->find_done = true;
+                        app_status(a, T("Search is not ready yet"));
+                    }
                 }
                 if (t->find[0]) {
                     if (t->find_done) {
