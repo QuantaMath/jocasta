@@ -187,6 +187,8 @@ static void bulk_dialog(cui_ctx *ui, app *a) {
     if (cui_button(ui, "Cancel###bulk-cancel")) a->dlg_bulk = false;
     if (cui_button(ui, "Apply###bulk-apply", .variant = CUI_BUTTON_PRIMARY)) {
         int failures = 0;
+        jn_id moved[JN_MAX_HITS], prev_cats[JN_MAX_HITS];
+        int nmoved = 0;
         commit_pending_tag(a, a->bulk_tags, sizeof a->bulk_tags);
         for (int i = 0; i < a->nhits; i++) {
             if (!a->selected[i]) continue;
@@ -198,11 +200,26 @@ static void bulk_dialog(cui_ctx *ui, app *a) {
                 if (jn_set_tags(a->lib, id, tags, tn).code != JN_OK) failures++;
             }
             if (a->bulk_cat != 0) {
+                jn_doc before;
+                jn_id prev = 0;
+                bool have_prev = jn_get_doc(a->lib, id, &before).code == JN_OK;
+                if (have_prev) prev = before.category_id;
                 if (jn_assign_category(a->lib, id, a->bulk_cat).code != JN_OK) failures++;
+                else if (have_prev && prev != a->bulk_cat && nmoved < JN_MAX_HITS) {
+                    moved[nmoved] = id;
+                    prev_cats[nmoved] = prev;
+                    nmoved++;
+                }
             }
         }
         if (failures) app_notify(a, T("Some documents could not be updated"), CUI_TONE_WARNING);
-        else app_notify(a, T("Selection updated"), CUI_TONE_SUCCESS);
+        else {
+            if (nmoved) {
+                app_push_undo_categories(a, moved, prev_cats, nmoved);
+                snprintf(a->toast_action, sizeof a->toast_action, "Undo");
+            }
+            app_notify(a, T("Selection updated"), CUI_TONE_SUCCESS);
+        }
         a->dlg_bulk = false;
         app_refresh_lists(a);
         app_trigger_search(a);

@@ -496,6 +496,8 @@ static const translation kCatalog[] = {
     {"Last page", "صفحهٔ آخر"},
     {"List view", "نمای فهرست"},
     {"Moved to category", "به دسته منتقل شد"},
+    {"Document returned to its category", "سند به دستهٔ پیشین بازگشت"},
+    {"%d documents returned to their categories", "%d سند به دسته‌های پیشین بازگشتند"},
     {"Move selection to trash (Delete)", "انتقال انتخاب به زباله‌دان (Delete)"},
     {"Nothing selected", "چیزی انتخاب نشده است"},
     {"Pages", "صفحه‌ها"},

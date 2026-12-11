@@ -53,18 +53,40 @@ static void assign_to_category(app *a, const jn_id *ids, int count, jn_id catego
     if (count <= 0) return;
     char failure[256] = "";
     int failures = 0;
+    jn_id moved[JN_MAX_HITS], prev_cats[JN_MAX_HITS];
+    int nmoved = 0;
     for (int i = 0; i < count; i++) {
+        /* Read the current category first: the assign call is the only place
+           the old value is still available, and Undo needs it. */
+        jn_doc before;
+        jn_id prev = 0;
+        bool have_prev = jn_get_doc(a->lib, ids[i], &before).code == JN_OK;
+        if (have_prev) prev = before.category_id;
         jn_status st = jn_assign_category(a->lib, ids[i], category_id);
-        if (st.code == JN_OK) continue;
-        failures++;
-        if (!failure[0]) snprintf(failure, sizeof failure, "%s", st.msg);
+        if (st.code != JN_OK) {
+            failures++;
+            if (!failure[0]) snprintf(failure, sizeof failure, "%s", st.msg);
+            continue;
+        }
+        if (have_prev && prev != category_id && nmoved < JN_MAX_HITS) {
+            moved[nmoved] = ids[i];
+            prev_cats[nmoved] = prev;
+            nmoved++;
+        }
     }
     /* A partial move still changes the lists, so refresh after either outcome. */
     app_refresh_lists(a);
     app_trigger_search(a);
     if (a->preview_id) app_refresh_preview(a, a->preview_id);
-    if (failures) app_status(a, failure);
-    else app_notify(a, T("Moved to category"), CUI_TONE_SUCCESS);
+    if (failures) {
+        app_status(a, failure);
+        return;
+    }
+    if (nmoved) {
+        app_push_undo_categories(a, moved, prev_cats, nmoved);
+        snprintf(a->toast_action, sizeof a->toast_action, "Undo");
+    }
+    app_notify(a, T("Moved to category"), CUI_TONE_SUCCESS);
 }
 
 /* Toolbar sort mode -> list header column, -1 when the mode has no column. */

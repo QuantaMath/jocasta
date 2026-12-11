@@ -94,12 +94,14 @@ typedef struct thumb_entry {
 } thumb_entry;
 
 typedef struct undo_entry {
-    int kind;             /* 1 trash, 2 tags, 3 category */
+    int kind;             /* 1 trash, 2 tags, 3 category, 4 category batch */
     jn_id doc;
     jn_id prev_cat;
     char prev_tags[1024];
     /* kind 1: every document in the batch, so Undo restores the whole set. */
     jn_id docs[JN_MAX_HITS];
+    /* kind 4: the category each document had before a batch move. */
+    jn_id prev_cats[JN_MAX_HITS];
     int ndocs;
     bool valid;
 } undo_entry;
@@ -447,6 +449,8 @@ void app_undo(app *a);
 void app_push_undo(app *a, int kind, jn_id doc, jn_id prev_cat, const char *prev_tags);
 /* Kind 1 for a whole selection: Undo restores every document in it. */
 void app_push_undo_many(app *a, const jn_id *docs, int count);
+/* Kind 4: Undo puts every document back in the category it had before. */
+void app_push_undo_categories(app *a, const jn_id *docs, const jn_id *prev_cats, int count);
 /* Restore a set of trashed documents; returns how many succeeded. */
 int app_restore_ids(app *a, const jn_id *ids, int count);
 /* Restore every selected trashed document; returns how many succeeded. */

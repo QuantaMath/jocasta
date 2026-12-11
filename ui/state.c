@@ -596,6 +596,17 @@ void app_push_undo_many(app *a, const jn_id *docs, int count) {
     for (int i = 0; i < count; i++) a->undo.docs[i] = docs[i];
 }
 
+void app_push_undo_categories(app *a, const jn_id *docs, const jn_id *prev_cats, int count) {
+    if (!docs || !prev_cats || count <= 0) return;
+    if (count > JN_MAX_HITS) count = JN_MAX_HITS;
+    app_push_undo(a, 4, docs[count - 1], 0, "");
+    a->undo.ndocs = count;
+    for (int i = 0; i < count; i++) {
+        a->undo.docs[i] = docs[i];
+        a->undo.prev_cats[i] = prev_cats[i];
+    }
+}
+
 int app_restore_ids(app *a, const jn_id *ids, int count) {
     int restored = 0;
     jn_status last = {0};
@@ -675,6 +686,20 @@ void app_undo(app *a) {
     } else if (a->undo.kind == 3) {
         st = jn_assign_category(a->lib, a->undo.doc, a->undo.prev_cat);
         if (st.code == JN_OK) app_notify(a, "Category restored", CUI_TONE_SUCCESS);
+    } else if (a->undo.kind == 4) {
+        int restored = 0;
+        for (int i = 0; i < a->undo.ndocs; i++) {
+            st = jn_assign_category(a->lib, a->undo.docs[i], a->undo.prev_cats[i]);
+            if (st.code == JN_OK) restored++;
+        }
+        if (restored) {
+            char msg[96];
+            snprintf(msg, sizeof msg,
+                     restored == 1 ? T("Document returned to its category")
+                                   : T("%d documents returned to their categories"),
+                     restored);
+            app_notify(a, msg, CUI_TONE_SUCCESS);
+        }
     }
     if (st.code != JN_OK) app_notify(a, st.msg, CUI_TONE_DANGER);
     a->undo.valid = false;
