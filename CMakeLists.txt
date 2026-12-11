@@ -134,6 +134,7 @@ add_library(jocasta_core STATIC
     core/search/fold.cpp
     core/print/layout.cpp
     core/print/cups.cpp
+    core/print/win_print.cpp
     core/print/composer.cpp
     core/imaging/process.cpp
     core/imaging/load.cpp
@@ -179,6 +180,10 @@ target_compile_definitions(jocasta_core PUBLIC JOCASTA_HAVE_JPEG=1)
 if(NOT WIN32)
     # libmupdf needs libgumbo at load time; keep it as a direct dependency.
     target_link_options(jocasta_core INTERFACE "LINKER:--no-as-needed")
+else()
+    # Printer enumeration (winspool) and GDI rendering (gdi32) for
+    # core/print/win_print.cpp.
+    target_link_libraries(jocasta_core PUBLIC winspool gdi32)
 endif()
 target_compile_options(jocasta_core PRIVATE -Wall -Wextra -Wpedantic -Wno-unused-parameter)
 target_compile_definitions(jocasta_core PUBLIC JOCASTA_VERSION="${PROJECT_VERSION}")

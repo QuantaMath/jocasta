@@ -1289,7 +1289,7 @@ ComposeInput build_compose_input(IDocumentRepo& repo, BlobStore& store, const st
         if (source.path.empty()) source.path = store.absolute(doc->rel_path);
         input.sources.push_back(std::move(source));
     }
-    // {title} and the CUPS job name fall back to the first document.
+    // {title} and the job name fall back to the first document.
     if (input.options.title.empty() && !input.sources.empty()) input.options.title = input.sources.front().title;
     return input;
 }

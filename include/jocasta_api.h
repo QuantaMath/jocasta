@@ -250,7 +250,7 @@ typedef enum jn_fit_mode { JN_FIT_PAGE = 0, JN_FIT_FILL, JN_FIT_ACTUAL, JN_FIT_S
 typedef enum jn_duplex { JN_DUPLEX_SIMPLEX = 0, JN_DUPLEX_LONG_EDGE, JN_DUPLEX_SHORT_EDGE } jn_duplex;
 
 typedef struct jn_print_options {
-    char printer[256];        /* CUPS destination; empty uses the system default */
+    char printer[256];        /* destination name; empty uses the system default */
     int copies;
     char sheet_range[128];    /* "1-3,7"; empty prints every sheet */
     int paper;                /* jn_paper */
@@ -281,7 +281,8 @@ typedef struct jn_printer {
 /* Fills `out` with sensible defaults (A4, fit, 10 mm margins, one copy). */
 void jn_print_defaults(jn_print_options *out);
 
-/* Lists CUPS destinations. Returns JN_ERR_NOT_FOUND when CUPS is absent. */
+/* Lists printer destinations. Returns JN_ERR_NOT_FOUND when no print service is
+ * present. */
 jn_status jn_printers(jn_lib *lib, jn_printer *out, int cap, int *count);
 
 /* Composes one sheet for the preview. Asynchronous: poll with
@@ -291,7 +292,7 @@ jn_status jn_print_preview(jn_lib *lib, const jn_id *documents, int count, const
                            int sheet, int dpi, uint64_t *generation);
 jn_status jn_print_preview_page(jn_lib *lib, uint64_t generation, jn_bitmap *out);
 
-/* Composes every sheet and sends it to CUPS. Progress arrives as
+/* Composes every sheet and sends it to the printer. Progress arrives as
  * JN_EVENT_PRINT_PROGRESS and completion as JN_EVENT_PRINT_DONE. */
 jn_status jn_print_start(jn_lib *lib, const jn_id *documents, int count, const jn_print_options *options,
                          uint64_t *generation);

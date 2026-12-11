@@ -181,6 +181,9 @@ Result<std::string> run_capture(const std::string& program, const std::vector<st
 }
 
 Result<std::vector<PrinterInfo>> list_printers() {
+#ifdef _WIN32
+    return list_printers_windows();
+#else
     auto text = run_capture("lpstat", {"-p", "-d", "-v"});
     if (!text) {
         // No CUPS at all is a normal state on a machine without printers.
@@ -188,12 +191,17 @@ Result<std::vector<PrinterInfo>> list_printers() {
         return text.status();
     }
     return parse_lpstat(*text);
+#endif
 }
 
 Status submit_print(const PrintOptions& options, const std::string& pdf_path, std::string* message) {
+#ifdef _WIN32
+    return submit_print_windows(options, pdf_path, message);
+#else
     auto out = run_capture("lp", lp_arguments(options, pdf_path));
     if (message) *message = out ? trim(*out) : out.status().message;
     return out ? Status{} : out.status();
+#endif
 }
 
 }  // namespace jocasta

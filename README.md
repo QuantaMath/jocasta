@@ -98,7 +98,7 @@ Headless commands:
 
 Ctrl+P, the viewer toolbar, the selection bar, or the command palette opens the
 print dialog. It composes sheets, shows a live preview of each sheet, and sends
-the job to CUPS or writes the same composition to a PDF.
+the job to a printer or writes the same composition to a PDF.
 
 Options: destination printer with state and default marker, copies, sheet range
 (`1-3,7`), paper (A4, A3, A5, Letter, Legal, custom mm), portrait/landscape,
@@ -107,9 +107,11 @@ header and footer text with `{title} {date} {page} {pages} {printer}`, page
 numbers, and a job title.
 
 The preview renders the composed PDF itself, so the sheet on screen is the
-sheet that prints. Printing uses the `lp` and `lpstat` commands; without CUPS
-the dialog still exports PDF. `--send` in the CLI submits the job instead of
-writing a file.
+sheet that prints. Printing uses `lp` and `lpstat` on Linux; without CUPS the
+dialog still exports PDF. On Windows the spooler lists destinations and each
+composed sheet is drawn onto a GDI printer DC at the driver's resolution, so
+paper and duplex come from the printer driver. `--send` in the CLI submits the
+job instead of writing a file.
 
 ## Create a PDF from images
 

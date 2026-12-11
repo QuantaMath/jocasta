@@ -1,5 +1,5 @@
-// Print composition types shared by layout, composer, CUPS and the C facade.
-// Everything here is plain data: no MuPDF, no CUPS, no UI.
+// Print composition types shared by layout, composer, the backends and the C
+// facade. Everything here is plain data: no MuPDF, no print API, no UI.
 #pragma once
 
 #include <cstdint>
@@ -50,7 +50,7 @@ struct Margins {
 };
 
 struct PrintOptions {
-    std::string printer;             // CUPS destination; empty = system default
+    std::string printer;             // destination name; empty = system default
     int copies = 1;
     std::string sheet_range;         // "1-3,7"; empty = all sheets
     PaperSize paper;

@@ -62,7 +62,7 @@ int usage() {
                  "                              [--nup 2] [--range 1-3] [--gray] [--duplex long|short]\n"
                  "                              [--copies 2] [--printer NAME] [--header TEXT] [--footer TEXT]\n"
                  "                              [--page-numbers] [--margin MM] [--title TEXT]\n"
-                 "       With --send instead of --pdf the composed job goes to CUPS.\n"
+                 "       With --send instead of --pdf the composed job goes to the printer.\n"
                  "       jocasta-cli <library> makepdf --images a.jpg,b.png [--rotate 90] [--autocrop]\n"
                  "                              [--enhance] [--shadow] [--strength F] [--page a4|letter|image]\n"
                  "                              [--split] [--sensitivity F] [--per-page]\n"
@@ -225,7 +225,7 @@ int printers_command(Library& lib) {
         return 1;
     }
     if (printers->empty()) {
-        std::printf("no CUPS printers found\n");
+        std::printf("no printers found\n");
         return 0;
     }
     for (const auto& p : *printers) {

@@ -256,7 +256,7 @@ static void destination_section(cui_ctx *ui, app *a) {
         a->print_dirty = true;
     }
     if (a->nprinters == 0) {
-        cui_muted(ui, "No CUPS printers found. Export to PDF instead.");
+        cui_muted(ui, "No printers found. Export to PDF instead.");
         return;
     }
     for (int i = 0; i < a->nprinters && i < 8; i++) {
@@ -403,7 +403,7 @@ void print_dialog_draw(cui_ctx *ui, app *a) {
     if (a->print_dirty) request_preview(a);
 
     if (!cui_dialog_begin(ui, T("Print"), &a->dlg_print,
-                          &(cui_dialog_opts){.description = T("Compose, preview and send to CUPS."),
+                          &(cui_dialog_opts){.description = T("Compose, preview and send to the printer."),
                                              .width = 860, .resizable = true})) {
         print_release_preview(a);
         return;

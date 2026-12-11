@@ -203,7 +203,7 @@ public:
     uint64_t print_preview(const std::vector<int64_t>& documents, const PrintOptions& options, int sheet,
                            int dpi);
     bool print_preview_result(uint64_t generation, std::shared_ptr<const Bitmap>& out);
-    // Composes every sheet and sends it to CUPS. Progress arrives as events.
+    // Composes every sheet and sends it to the printer. Progress arrives as events.
     uint64_t print_start(const std::vector<int64_t>& documents, const PrintOptions& options);
     // Writes the same composition to `path`; synchronous, used by Export.
     Status print_export(const std::vector<int64_t>& documents, const PrintOptions& options,

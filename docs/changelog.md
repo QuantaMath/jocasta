@@ -116,17 +116,19 @@ build is a local CMake option (`-DJOCASTA_SANITIZE=ON`).
 
 Print dialog with a live sheet preview, reached from Ctrl+P, the viewer
 toolbar, the selection bar, and the command palette. One `SheetPlan` feeds the
-preview, the PDF export and the CUPS submission, so the three cannot drift:
+preview, the PDF export and the printer submission, so the three cannot drift:
 the preview rasterizes the composed PDF rather than drawing a second time.
 
-Options: CUPS destination with state and default marker, copies, sheet range,
+Options: destination with state and default marker, copies, sheet range,
 paper (A4/A3/A5/Letter/Legal/custom), orientation, fit/fill/100%/custom scale,
 N-up (1, 2, 4, 6, 9, 16), margins, grayscale, duplex, header/footer templates
 (`{title} {date} {page} {pages} {printer}`), page numbers, job title.
 
 `core/print/layout.cpp` is pure sheet arithmetic; `core/print/composer.cpp`
 runs MuPDF once per source, places pages, draws chrome, and writes the PDF;
-`core/print/cups.cpp` parses `lpstat` and builds `lp` arguments. The facade
+`core/print/cups.cpp` parses `lpstat` and builds `lp` arguments, and
+`core/print/win_print.cpp` enumerates the Windows spooler and draws each
+composed sheet onto a GDI printer DC. The facade
 exposes `jn_print_defaults`, `jn_printers`, `jn_print_preview`,
 `jn_print_preview_page`, `jn_print_start` and `jn_print_export`, plus the
 `JN_EVENT_PRINT_PROGRESS` and `JN_EVENT_PRINT_DONE` events.
@@ -136,9 +138,11 @@ destinations.
 
 Deviations: the preview is one sheet at a time at 110 dpi, with async arrival
 driven by frame wakeups. Export uses the native save dialog. Duplex is passed
-to the driver; the exported PDF stays single-sided. CUPS is reached through
-`lp`/`lpstat`, so there is no libcups dependency and no job status tracking
-beyond submission.
+to the driver; the exported PDF stays single-sided. Linux reaches CUPS through
+`lp`/`lpstat`, so there is no libcups dependency. Windows lists destinations
+with `EnumPrintersW` and renders each sheet to a printer DC through GDI, so
+paper and duplex come from the printer driver rather than the dialog. Neither
+path tracks job status beyond submission.
 
 ## M10 Scan to PDF
 
@@ -342,4 +346,5 @@ promotes both to root. Removing a file from a category (context menu → Categor
 - The scan wizard adds one image per file-dialog pick, or a whole folder; the
   native dialog is single-select.
 - Print dialog verification ran on Xvfb with a stub `lp`/`lpstat`; a real print
-  on hardware is unverified.
+  on hardware is unverified. The Windows backend is compiled and tested by CI
+  only; it has not printed on a real Windows machine.
