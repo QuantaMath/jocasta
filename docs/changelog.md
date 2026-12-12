@@ -334,6 +334,36 @@ Uncategorized, and leaves the process running; a parent with two children
 promotes both to root. Removing a file from a category (context menu → Category
 → Uncategorized) clears `category_id` without a crash.
 
+## M14 Undo a category move and print on Windows
+
+Moving a document out of a category had no way back: the context menu, drag to
+the sidebar and the bulk dialog changed `category_id` and only notified. Those
+three paths now keep the previous category per document and offer **Undo** on
+the toast. A per-document list covers a batch, documents whose category did not
+change are skipped, and re-assigning the current category records nothing, so
+an entry always has something to restore. `app_push_undo_categories` and
+`app_restore_ids` are the two seams. Deleting a category still promotes its
+documents with no undo; the category row no longer exists to return to.
+
+Printing worked only where CUPS was installed: `core/print/cups.cpp` ran
+`lpstat` and `lp`, so the Windows dialog listed no destinations and every job
+failed after composing. `core/print/win_print.cpp` adds a Windows backend:
+`EnumPrintersW(PRINTER_ENUM_LOCAL | PRINTER_ENUM_CONNECTIONS, level 2)` lists
+the spooler with offline, paused and error states, `GetDefaultPrinterW` marks
+the default, and `Library::print_start` renders each composed sheet into a
+`CreateDCW("WINSPOOL", …)` printer DC through `StretchDIBits`. `cups.cpp`
+dispatches on `_WIN32`, so the POSIX path is unchanged and the C facade,
+dialog and CLI need no branch. Paper, duplex and grayscale come from the
+printer driver and the composed PDF; the dialog no longer names CUPS.
+
+Verified: 273 test cases / 89628 assertions pass in `build` and `build-asan`.
+On Xvfb with the library locale set to `fa`, one document moves Work →
+uncategorized and Undo returns it, three documents move and Undo restores
+`[1,1,None]` from `[1,1,1]`, and re-assigning the current category leaves no
+undo entry. CI run 48899188152 passes on Linux and on Windows, where the new
+backend compiles and `jocasta_tests.exe` passes. A print on Windows hardware is
+unverified.
+
 ## Known gaps
 
 - Drag and drop from a file manager is unverified; Xvfb has no drag source.
