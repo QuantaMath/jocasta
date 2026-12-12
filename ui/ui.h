@@ -374,6 +374,8 @@ typedef struct app {
     bool show_sidebar;
     bool show_preview;
     bool viewer_details;
+    int back_pos;          /* tab back arrow: 0 tab strip, 1 before Library, 2 before Command */
+    int set_back_pos;
     int viewer_panel;      /* 0 metadata, 1 edit */
     int page_strip_start;
     bool drop_target;

@@ -492,6 +492,19 @@ static void settings_dialog(cui_ctx *ui, app *a) {
         bool move = a->set_move;
         if (cui_switch(ui, T("Move files on import (instead of copy)"), &move)) a->set_move = move;
         cui_row(ui, .gap = 8, .width = CUI_FILL) {
+            cui_label(ui, "Back arrow");
+            if (cui_button(ui, "In front of tab###back-tab", .size = CUI_SIZE_SM,
+                           .variant = a->set_back_pos == 0 ? CUI_BUTTON_PRIMARY : CUI_BUTTON_OUTLINE))
+                a->set_back_pos = 0;
+            if (cui_button(ui, "Before Library###back-library", .size = CUI_SIZE_SM,
+                           .variant = a->set_back_pos == 1 ? CUI_BUTTON_PRIMARY : CUI_BUTTON_OUTLINE))
+                a->set_back_pos = 1;
+            if (cui_button(ui, "Before Command###back-command", .size = CUI_SIZE_SM,
+                           .variant = a->set_back_pos == 2 ? CUI_BUTTON_PRIMARY : CUI_BUTTON_OUTLINE))
+                a->set_back_pos = 2;
+        }
+        cui_muted(ui, "Closes the open tab. Saved with the rest of the settings.");
+        cui_row(ui, .gap = 8, .width = CUI_FILL) {
             snprintf(buf, sizeof buf, "%d", a->set_thumb);
             if (cui_input(ui, "s-thumb", buf, sizeof buf, .label = T("Thumbnail size (px)")) & CUI_CHANGED)
                 a->set_thumb = atoi(buf);
@@ -526,6 +539,8 @@ static void settings_dialog(cui_ctx *ui, app *a) {
         jn_status st = jn_save_config(a->lib, &cfg);
         if (st.code == JN_OK) st = jn_set_locale(a->lib, a->set_locale ? "fa" : "en");
         if (st.code == JN_OK) st = jn_set_calendar(a->lib, a->set_calendar ? "jalali" : "gregorian");
+        a->back_pos = a->set_back_pos;
+        app_save_view_prefs(a);
         if (st.code == JN_OK) {
             i18n_reload(a);
             app_notify(a, T("Settings saved"), CUI_TONE_SUCCESS);

@@ -15,6 +15,7 @@ typedef struct jn_view_prefs {
     int show_sidebar;   /* 0/1 */
     int show_preview;   /* 0/1 */
     int show_details;   /* viewer metadata panel 0/1 */
+    int back_pos;       /* tab back arrow: 0 in front of tab, 1 before Library, 2 before Command */
 } jn_view_prefs;
 
 void jn_view_prefs_defaults(jn_view_prefs *p);

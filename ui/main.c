@@ -239,13 +239,23 @@ static void handle_shortcuts(cui_ctx *ui, app *a) {
     }
 }
 
+/* The back arrow closes the active tab. Settings place it ahead of each tab
+   label, ahead of Library, or ahead of Command. */
+static bool tab_back_button(cui_ctx *ui, app *a) {
+    return cui_icon_button(ui, CUI_ICON_ARROW_LEFT, .size = CUI_SIZE_SM, .tooltip = T("Back"),
+                           .shortcut = "Ctrl W",
+                           .color = a->active_tab >= 0 ? CUI_COLOR_FOREGROUND : CUI_COLOR_TEXT_MUTED);
+}
+
 static void top_bar(cui_ctx *ui, app *a) {
     int back_tab = -1;
+    bool back_clicked = false;
     cui_row(ui, .width = CUI_FILL, .pad_x = 12, .pad_y = 8, .gap = 8, .bg = CUI_COLOR_SURFACE) {
         cui_row(ui, .gap = 6) {
             cui_icon(ui, CUI_ICON_LAYERS, 20, CUI_COLOR_ACCENT);
             cui_text(ui, "Jocasta", .font = CUI_FONT_MEDIUM, .size = 16, .nowrap = true);
         }
+        if (a->back_pos == 1 && a->ntab > 0 && tab_back_button(ui, a)) back_clicked = true;
         if (cui_button(ui, "Library###top-library", .size = CUI_SIZE_SM, .selected = a->active_tab < 0 && a->screen == 0,
                        .variant = CUI_BUTTON_GHOST)) {
             a->active_tab = -1;
@@ -259,25 +269,26 @@ static void top_bar(cui_ctx *ui, app *a) {
         }
         for (int i = 0; i < a->ntab; i++) {
             cui_row(ui, .gap = 2) {
-                cui_push_id_int(ui, i + 100);
                 char label[280];
                 snprintf(label, sizeof label, "%.22s", a->tabs[i].title);
+                if (a->back_pos == 0) {
+                    cui_push_id_int(ui, i + 1000);
+                    if (tab_back_button(ui, a)) back_tab = i;
+                    cui_pop_id(ui);
+                }
+                cui_push_id_int(ui, i + 100);
                 if (cui_button(ui, label, .size = CUI_SIZE_SM, .selected = a->active_tab == i,
                                .variant = CUI_BUTTON_GHOST)) {
                     a->active_tab = i;
                     a->screen = 0;
                 }
                 cui_pop_id(ui);
-                cui_push_id_int(ui, i + 1000);
-                if (cui_icon_button(ui, CUI_ICON_ARROW_LEFT, .size = CUI_SIZE_SM, .tooltip = T("Back"),
-                                    .shortcut = "Ctrl W",
-                                    .color = a->active_tab == i ? CUI_COLOR_FOREGROUND : CUI_COLOR_TEXT_MUTED))
-                    back_tab = i;
-                cui_pop_id(ui);
             }
         }
-        if (back_tab >= 0) app_close_tab(a, back_tab);
         cui_spacer(ui);
+        if (a->back_pos == 2 && a->ntab > 0 && tab_back_button(ui, a)) back_clicked = true;
+        if (back_clicked && a->active_tab >= 0) back_tab = a->active_tab;
+        if (back_tab >= 0) app_close_tab(a, back_tab);
         if (cui_button(ui, "Command", .icon = CUI_ICON_COMMAND, .size = CUI_SIZE_SM,
                        .variant = CUI_BUTTON_GHOST, .tooltip = "Command palette", .shortcut = "Ctrl K"))
             a->palette_open = true;

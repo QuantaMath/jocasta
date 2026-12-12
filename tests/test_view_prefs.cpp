@@ -57,6 +57,7 @@ TEST_CASE("view prefs defaults are list view, relevance, 50 per page") {
     CHECK(p.show_sidebar == 1);
     CHECK(p.show_preview == 1);
     CHECK(p.show_details == 1);
+    CHECK(p.back_pos == 0);
 }
 
 TEST_CASE("view prefs round-trip through a file") {
@@ -72,6 +73,7 @@ TEST_CASE("view prefs round-trip through a file") {
     saved.show_sidebar = 0;
     saved.show_preview = 1;
     saved.show_details = 0;
+    saved.back_pos = 2;
 
     REQUIRE(jn_view_prefs_save(path.string().c_str(), &saved) == 1);
     REQUIRE(fs::exists(path));
@@ -86,6 +88,7 @@ TEST_CASE("view prefs round-trip through a file") {
     CHECK(loaded.show_sidebar == 0);
     CHECK(loaded.show_preview == 1);
     CHECK(loaded.show_details == 0);
+    CHECK(loaded.back_pos == 2);
 }
 
 TEST_CASE("view prefs accept every allowed page size") {
@@ -151,7 +154,7 @@ TEST_CASE("view prefs clamp out-of-range values") {
     fs::path path = dir.path / "ui.json";
     write_text(path,
                "{\"grid_mode\": 7, \"sort_mode\": 9, \"sort_dir\": -2, \"page_size\": 123, "
-               "\"show_sidebar\": 4, \"show_preview\": -1}");
+               "\"show_sidebar\": 4, \"show_preview\": -1, \"back_pos\": 9}");
 
     jn_view_prefs p;
     jn_view_prefs_defaults(&p);
@@ -162,6 +165,7 @@ TEST_CASE("view prefs clamp out-of-range values") {
     CHECK(p.page_size == 50);
     CHECK(p.show_sidebar == 1);
     CHECK(p.show_preview == 0);
+    CHECK(p.back_pos == 2);
 }
 
 TEST_CASE("view prefs accept booleans and ignore unknown keys") {

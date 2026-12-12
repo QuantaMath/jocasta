@@ -250,6 +250,10 @@ bool parse_document(std::string_view text, jn_view_prefs& out) {
                 ok = parse_bool(c, out.show_preview);
             } else if (key == "show_details") {
                 ok = parse_bool(c, out.show_details);
+            } else if (key == "back_pos") {
+                long long value = 0;
+                ok = parse_int(c, value);
+                if (ok) out.back_pos = clamp_int(value, 0, 2);
             } else {
                 ok = skip_value(c, 0);
             }
@@ -282,6 +286,7 @@ void jn_view_prefs_defaults(jn_view_prefs* p) {
     p->show_sidebar = 1;
     p->show_preview = 1;
     p->show_details = 1;
+    p->back_pos = 0;
 }
 
 int jn_view_prefs_load(const char* path, jn_view_prefs* p) {
@@ -311,6 +316,7 @@ int jn_view_prefs_save(const char* path, const jn_view_prefs* p) {
         v.show_sidebar = p->show_sidebar ? 1 : 0;
         v.show_preview = p->show_preview ? 1 : 0;
         v.show_details = p->show_details ? 1 : 0;
+        v.back_pos = clamp_int(p->back_pos, 0, 2);
 
         std::string json;
         json += "{\n";
@@ -320,7 +326,8 @@ int jn_view_prefs_save(const char* path, const jn_view_prefs* p) {
         json += "  \"page_size\": " + std::to_string(v.page_size) + ",\n";
         json += "  \"show_sidebar\": " + std::to_string(v.show_sidebar) + ",\n";
         json += "  \"show_preview\": " + std::to_string(v.show_preview) + ",\n";
-        json += "  \"show_details\": " + std::to_string(v.show_details) + "\n";
+        json += "  \"show_details\": " + std::to_string(v.show_details) + ",\n";
+        json += "  \"back_pos\": " + std::to_string(v.back_pos) + "\n";
         json += "}\n";
 
         fs::path target(path);

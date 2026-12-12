@@ -722,6 +722,7 @@ void app_open_settings(app *a) {
     snprintf(a->lib_root, sizeof a->lib_root, "%s", jn_library_root(a->lib));
     a->set_locale = strcmp(jn_locale(a->lib), "fa") == 0 ? 1 : 0;
     a->set_calendar = strcmp(jn_calendar(a->lib), "jalali") == 0 ? 1 : 0;
+    a->set_back_pos = a->back_pos;
     a->dlg_settings = true;
 }
 
@@ -850,6 +851,7 @@ void app_load_view_prefs(app *a) {
     a->show_sidebar = prefs.show_sidebar != 0;
     a->show_preview = prefs.show_preview != 0;
     a->viewer_details = prefs.show_details != 0;
+    a->back_pos = prefs.back_pos;
 }
 
 void app_save_view_prefs(app *a) {
@@ -862,6 +864,7 @@ void app_save_view_prefs(app *a) {
     prefs.show_sidebar = a->show_sidebar ? 1 : 0;
     prefs.show_preview = a->show_preview ? 1 : 0;
     prefs.show_details = a->viewer_details ? 1 : 0;
+    prefs.back_pos = a->back_pos;
     char path[1024];
     if (prefs_path(path, sizeof path))
         jn_view_prefs_save(path, &prefs);
@@ -1016,6 +1019,7 @@ void app_init(app *a, jn_lib *lib, cui_app *window) {
     a->show_sidebar = true;
     a->show_preview = true;
     a->viewer_details = true;
+    a->back_pos = 0;
     a->preview_id = 0;
     a->cursor = -1;
     a->toast_handle = -1;
