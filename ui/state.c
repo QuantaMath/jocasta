@@ -768,6 +768,11 @@ void app_switch_library(app *a, const char *root) {
     a->cat_rename_id = 0;
     a->dlg_cat_delete = false;
     a->cat_delete_id = 0;
+    a->tag_ctx = 0;
+    a->dlg_tag_rename = false;
+    a->tag_rename_id = 0;
+    a->dlg_tag_delete = false;
+    a->tag_delete_id = 0;
     a->dlg_settings = false;
     a->dlg_help = false;
     a->dlg_rules = false;

@@ -206,6 +206,16 @@ typedef struct app {
     jn_id cat_delete_id;
     jn_category_impact cat_impact;
 
+    /* Tag rename / delete: the same shape as the category pair. Deleting a tag
+       only unlinks it from documents; the documents and their files stay. */
+    jn_id tag_ctx;        /* sidebar tag owning the context menu, 0 for none */
+    bool dlg_tag_rename;
+    jn_id tag_rename_id;
+    char tag_rename_name[256];
+    bool dlg_tag_delete;
+    jn_id tag_delete_id;
+    int tag_delete_docs;
+
     bool dlg_settings;
     bool set_move;
     int set_thumb;
@@ -481,6 +491,8 @@ void dialogs_draw(cui_ctx *ui, app *a);
 void dialog_open_edit(app *a, jn_id id);
 void dialog_open_category_rename(app *a, jn_id id);
 void dialog_open_category_delete(app *a, jn_id id);
+void dialog_open_tag_rename(app *a, jn_id id);
+void dialog_open_tag_delete(app *a, jn_id id);
 void dialog_open_bulk(app *a);
 void dialog_open_rules(app *a);
 void dialog_open_integrity(app *a);

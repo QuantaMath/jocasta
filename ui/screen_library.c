@@ -323,6 +323,25 @@ static void sidebar_draw(cui_ctx *ui, app *a) {
                 a->offset = 0;
                 app_trigger_search(a);
             }
+            /* Right click opens Rename/Delete for this tag. Deleting a tag only
+               unlinks it; documents and their files stay. */
+            if (a->tag_ctx == a->tags[i].id) {
+                if (!cui_context_menu_begin(ui, "tagctx")) a->tag_ctx = 0;
+                else {
+                    if (cui_menu_item(ui, "Rename…", .icon = CUI_ICON_PENCIL))
+                        dialog_open_tag_rename(a, a->tags[i].id);
+                    if (cui_menu_item(ui, "Delete…", .icon = CUI_ICON_TRASH_2, .danger = true))
+                        dialog_open_tag_delete(a, a->tags[i].id);
+                    cui_context_menu_end(ui);
+                }
+            } else if (a->tag_ctx == 0 && cui_context_menu_begin(ui, "tagctx")) {
+                a->tag_ctx = a->tags[i].id;
+                if (cui_menu_item(ui, "Rename…", .icon = CUI_ICON_PENCIL))
+                    dialog_open_tag_rename(a, a->tags[i].id);
+                if (cui_menu_item(ui, "Delete…", .icon = CUI_ICON_TRASH_2, .danger = true))
+                    dialog_open_tag_delete(a, a->tags[i].id);
+                cui_context_menu_end(ui);
+            }
         }
         if (a->ntags == 0) cui_muted(ui, "Tags appear as you add them.");
     }

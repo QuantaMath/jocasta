@@ -84,6 +84,26 @@ static void meta_changed(app *a, doc_tab *t) {
     app_trigger_search(a);
 }
 
+/* The dropdown appends to the same CSV the tag input shows, so one buffer
+ * stays the source of truth for both controls. */
+static bool append_tag(char *csv, size_t cap, const char *name) {
+    char key[256];
+    if (jn_normalize_tag(name, key, sizeof key).code != JN_OK || !key[0]) return false;
+    const char *tags[JN_MAX_TAGS];
+    int n = 0;
+    app_split_tags(csv, tags, JN_MAX_TAGS, &n);
+    for (int i = 0; i < n; i++) {
+        char have[256];
+        if (jn_normalize_tag(tags[i], have, sizeof have).code == JN_OK && strcmp(have, key) == 0)
+            return false;
+    }
+    size_t len = strlen(csv);
+    if (len + strlen(name) + 3 >= cap) return false;
+    if (len) { csv[len++] = ','; csv[len++] = ' '; }
+    snprintf(csv + len, cap - len, "%s", name);
+    return true;
+}
+
 static void viewer_details_draw(cui_ctx *ui, app *a, doc_tab *t) {
     if (!t->meta_loaded && !t->meta_failed) {
         jn_doc doc;
@@ -191,6 +211,31 @@ static void viewer_details_draw(cui_ctx *ui, app *a, doc_tab *t) {
                     meta_changed(a, t);
                 } else {
                     app_status(a, st.msg);
+                }
+            }
+
+            /* Pick a tag that already exists instead of typing it. The list
+             * closes to a placeholder each frame so the control adds one tag
+             * per pick; removal stays on the chips above. */
+            if (a->ntags > 0) {
+                static const char *tag_ptrs[JN_MAX_TAGS];
+                for (int i = 0; i < a->ntags; i++) tag_ptrs[i] = a->tags[i].name;
+                int picked = -1;
+                if (cui_select(ui, "vd-tag-add", tag_ptrs, a->ntags, &picked,
+                               .label = T("Add tag"), .placeholder = T("Select a tag"))) {
+                    if (append_tag(t->m_tags, sizeof t->m_tags, a->tags[picked].name)) {
+                        const char *tags[JN_MAX_TAGS];
+                        int n = 0;
+                        app_split_tags(t->m_tags, tags, JN_MAX_TAGS, &n);
+                        jn_status st = jn_set_tags(a->lib, t->doc_id, tags, n);
+                        if (st.code == JN_OK) {
+                            t->meta_dirty &= ~8u;
+                            t->tag_auto.reset = true;
+                            meta_changed(a, t);
+                        } else {
+                            app_status(a, st.msg);
+                        }
+                    }
                 }
             }
 

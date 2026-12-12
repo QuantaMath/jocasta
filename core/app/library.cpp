@@ -776,6 +776,11 @@ Status Library::ensure_tag(std::string_view name, int64_t* out_id) {
     return {};
 }
 
+Status Library::rename_tag(int64_t id, std::string_view name) {
+    if (!repo_) return Status::error(Error::conflict, "library is not open");
+    return repo_->rename_tag(id, name);
+}
+
 Status Library::delete_tag(int64_t id) {
     if (!repo_) return Status::error(Error::conflict, "library is not open");
     return repo_->delete_tag(id);

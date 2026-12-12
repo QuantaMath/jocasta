@@ -160,6 +160,7 @@ public:
     Status rename_category(int64_t id, std::string_view name);
     Status delete_category(int64_t id);
     Status ensure_tag(std::string_view name, int64_t* out_id);
+    Status rename_tag(int64_t id, std::string_view name);
     Status delete_tag(int64_t id);
     Status save_rule(const Rule& rule, int64_t* out_id);
     Status delete_rule(int64_t id);

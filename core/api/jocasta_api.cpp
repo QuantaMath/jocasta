@@ -1022,6 +1022,11 @@ jn_status jn_ensure_tag(jn_lib* lib, const char* name, jn_id* out_id) {
     return make_status(st);
 }
 
+jn_status jn_rename_tag(jn_lib* lib, jn_id id, const char* name) {
+    if (!lib || !name) return make_status(Status::error(Error::invalid_argument, "tag name is required"));
+    return make_status(lib->lib.rename_tag(id, name));
+}
+
 jn_status jn_delete_tag(jn_lib* lib, jn_id id) {
     return lib ? make_status(lib->lib.delete_tag(id))
                : make_status(Status::error(Error::conflict, "library is not open"));

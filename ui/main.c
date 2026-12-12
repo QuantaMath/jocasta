@@ -161,6 +161,7 @@ static void handle_events(app *a) {
 
 static bool any_dialog_open(const app *a) {
     return a->dlg_edit || a->dlg_bulk || a->dlg_newcat || a->dlg_cat_rename || a->dlg_cat_delete ||
+           a->dlg_tag_rename || a->dlg_tag_delete ||
            a->dlg_settings || a->dlg_help ||
            a->dlg_rules || a->dlg_integrity || a->dlg_audit || a->dlg_about || a->dlg_print ||
            a->dlg_scan || a->palette_open;
@@ -239,7 +240,7 @@ static void handle_shortcuts(cui_ctx *ui, app *a) {
 }
 
 static void top_bar(cui_ctx *ui, app *a) {
-    int close_tab = -1;
+    int back_tab = -1;
     cui_row(ui, .width = CUI_FILL, .pad_x = 12, .pad_y = 8, .gap = 8, .bg = CUI_COLOR_SURFACE) {
         cui_row(ui, .gap = 6) {
             cui_icon(ui, CUI_ICON_LAYERS, 20, CUI_COLOR_ACCENT);
@@ -268,14 +269,14 @@ static void top_bar(cui_ctx *ui, app *a) {
                 }
                 cui_pop_id(ui);
                 cui_push_id_int(ui, i + 1000);
-                if (cui_icon_button(ui, CUI_ICON_X, .size = CUI_SIZE_SM, .tooltip = "Close tab",
+                if (cui_icon_button(ui, CUI_ICON_ARROW_LEFT, .size = CUI_SIZE_SM, .tooltip = T("Back"),
                                     .shortcut = "Ctrl W",
                                     .color = a->active_tab == i ? CUI_COLOR_FOREGROUND : CUI_COLOR_TEXT_MUTED))
-                    close_tab = i;
+                    back_tab = i;
                 cui_pop_id(ui);
             }
         }
-        if (close_tab >= 0) app_close_tab(a, close_tab);
+        if (back_tab >= 0) app_close_tab(a, back_tab);
         cui_spacer(ui);
         if (cui_button(ui, "Command", .icon = CUI_ICON_COMMAND, .size = CUI_SIZE_SM,
                        .variant = CUI_BUTTON_GHOST, .tooltip = "Command palette", .shortcut = "Ctrl K"))

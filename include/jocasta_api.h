@@ -39,8 +39,9 @@ typedef struct jn_result_page jn_result_page;
  *    with version 6 callers.
  * 8: added jn_search_filtered with per-facet id lists, and made
  *    jn_start_integrity report whether a check was already running. Source
- *    compatible with version 7 callers. */
-#define JN_API_VERSION 8
+ *    compatible with version 7 callers.
+ * 9: added jn_rename_tag. Source compatible with version 8 callers. */
+#define JN_API_VERSION 9
 
 enum {
     JN_OK = 0,
@@ -597,6 +598,7 @@ jn_status jn_delete_category(jn_lib *lib, jn_id id);
 jn_status jn_category_delete_impact(jn_lib *lib, jn_id id, jn_category_impact *out);
 jn_status jn_list_tags(jn_lib *lib, jn_tag *out, int cap, int *count);
 jn_status jn_ensure_tag(jn_lib *lib, const char *name, jn_id *out_id);
+jn_status jn_rename_tag(jn_lib *lib, jn_id id, const char *name);
 jn_status jn_delete_tag(jn_lib *lib, jn_id id);
 /* Stable matching key for a tag: trims, folds Persian/Arabic variants, drops
  * joiners for matching, and leaves the display spelling alone. */

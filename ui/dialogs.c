@@ -310,7 +310,91 @@ static void category_delete_dialog(cui_ctx *ui, app *a) {
     cui_dialog_end(ui);
 }
 
-static void newcat_dialog(cui_ctx *ui, app *a) {    if (!a->dlg_newcat) return;
+/* A tag rename or delete changes the tag text a tab cached, so re-read it. */
+static void refresh_tab_meta(app *a) {
+    for (int i = 0; i < a->ntab; i++) a->tabs[i].meta_loaded = false;
+}
+
+void dialog_open_tag_rename(app *a, jn_id id) {
+    for (int i = 0; i < a->ntags; i++) {
+        if (a->tags[i].id != id) continue;
+        snprintf(a->tag_rename_name, sizeof a->tag_rename_name, "%s", a->tags[i].name);
+        break;
+    }
+    a->tag_rename_id = id;
+    a->dlg_tag_rename = true;
+}
+
+void dialog_open_tag_delete(app *a, jn_id id) {
+    a->tag_delete_docs = 0;
+    for (int i = 0; i < a->ntags; i++)
+        if (a->tags[i].id == id) { a->tag_delete_docs = a->tags[i].document_count; break; }
+    a->tag_delete_id = id;
+    a->dlg_tag_delete = true;
+}
+
+static void tag_rename_dialog(cui_ctx *ui, app *a) {
+    if (!a->dlg_tag_rename) return;
+    if (!cui_dialog_begin(ui, T("Rename tag"), &a->dlg_tag_rename, &(cui_dialog_opts){.width = 420})) return;
+    cui_column(ui, .gap = 10) {
+        cui_input(ui, "tr-name", a->tag_rename_name, sizeof a->tag_rename_name, .label = T("Name"),
+                  .autofocus = true);
+    }
+    cui_dialog_footer_begin(ui);
+    if (cui_button(ui, "Cancel###tag-rename-cancel")) a->dlg_tag_rename = false;
+    if (cui_button(ui, "Save", .variant = CUI_BUTTON_PRIMARY)) {
+        jn_status st = jn_rename_tag(a->lib, a->tag_rename_id, a->tag_rename_name);
+        if (st.code == JN_OK) {
+            app_notify(a, T("Tag renamed"), CUI_TONE_SUCCESS);
+            a->dlg_tag_rename = false;
+            app_refresh_lists(a);
+            app_trigger_search(a);
+            refresh_tab_meta(a);
+        } else {
+            app_status(a, st.msg);
+        }
+    }
+    cui_dialog_footer_end(ui);
+    cui_dialog_end(ui);
+}
+
+static void tag_delete_dialog(cui_ctx *ui, app *a) {
+    if (!a->dlg_tag_delete) return;
+    char title[300];
+    snprintf(title, sizeof title, "%s###tag-delete", T("Delete tag"));
+    if (!cui_dialog_begin(ui, title, &a->dlg_tag_delete, &(cui_dialog_opts){.width = 480})) return;
+    char name[300] = "";
+    for (int i = 0; i < a->ntags; i++)
+        if (a->tags[i].id == a->tag_delete_id) { snprintf(name, sizeof name, "%s", a->tags[i].name); break; }
+    cui_column(ui, .gap = 8) {
+        cui_text(ui, name, .font = CUI_FONT_MEDIUM);
+        char line[512];
+        snprintf(line, sizeof line, T("%d document(s) lose this tag."), a->tag_delete_docs);
+        cui_text(ui, line);
+        cui_muted(ui, T("No documents or files are deleted."));
+    }
+    cui_dialog_footer_begin(ui);
+    if (cui_button(ui, "Cancel###tag-delete-cancel")) a->dlg_tag_delete = false;
+    if (cui_button(ui, "Delete", .variant = CUI_BUTTON_DANGER)) {
+        jn_status st = jn_delete_tag(a->lib, a->tag_delete_id);
+        if (st.code == JN_OK) {
+            app_remove_tag_filter(a, a->tag_delete_id);
+            app_notify(a, T("Tag deleted"), CUI_TONE_SUCCESS);
+            a->dlg_tag_delete = false;
+            app_refresh_lists(a);
+            app_trigger_search(a);
+            refresh_tab_meta(a);
+            if (a->preview_id) app_refresh_preview(a, a->preview_id);
+        } else {
+            app_status(a, st.msg);
+        }
+    }
+    cui_dialog_footer_end(ui);
+    cui_dialog_end(ui);
+}
+
+static void newcat_dialog(cui_ctx *ui, app *a) {
+    if (!a->dlg_newcat) return;
     if (!cui_dialog_begin(ui, T("New category"), &a->dlg_newcat, &(cui_dialog_opts){.width = 420})) return;
     cui_column(ui, .gap = 10) {
         cui_input(ui, "nc-name", a->newcat_name, sizeof a->newcat_name, .label = T("Name"), .autofocus = true);
@@ -746,6 +830,8 @@ void dialogs_draw(cui_ctx *ui, app *a) {
     newcat_dialog(ui, a);
     category_rename_dialog(ui, a);
     category_delete_dialog(ui, a);
+    tag_rename_dialog(ui, a);
+    tag_delete_dialog(ui, a);
     settings_dialog(ui, a);
     help_dialog(ui, a);
     rules_dialog(ui, a);

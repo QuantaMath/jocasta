@@ -618,6 +618,36 @@ TEST_CASE("C facade: locale, tag identity and the shared category assignment") {
     CHECK(child_at_root);
     CHECK(jn_create_category(lib, "Uncategorized", 0, &child).code == JN_ERR_INVALID);
 
+    jn_id alpha = 0, beta = 0;
+    REQUIRE(jn_ensure_tag(lib, "Alpha", &alpha).code == JN_OK);
+    REQUIRE(jn_ensure_tag(lib, "Beta", &beta).code == JN_OK);
+    const char* names[] = {"Alpha", "Beta"};
+    REQUIRE(jn_set_tags(lib, document_id, names, 2).code == JN_OK);
+    CHECK(jn_rename_tag(lib, alpha, "Beta").code == JN_ERR_EXISTS);
+    REQUIRE(jn_rename_tag(lib, alpha, "Gamma").code == JN_OK);
+
+    jn_tag tags[16];
+    int ntags = 0;
+    REQUIRE(jn_list_tags(lib, tags, 16, &ntags).code == JN_OK);
+    jn_id gamma = 0;
+    bool saw_gamma = false, saw_alpha = false, saw_beta = false;
+    for (int i = 0; i < ntags; i++) {
+        if (std::string(tags[i].name) == "Gamma") gamma = tags[i].id;
+        saw_gamma = std::string(tags[i].name) == "Gamma" || saw_gamma;
+        saw_alpha = std::string(tags[i].name) == "Alpha" || saw_alpha;
+        saw_beta = std::string(tags[i].name) == "Beta" || saw_beta;
+    }
+    CHECK(saw_gamma);
+    CHECK(!saw_alpha);
+    CHECK(saw_beta);
+    CHECK(jn_get_doc(lib, document_id, &doc).code == JN_OK);
+    CHECK(std::string(doc.tags).find("Gamma") != std::string::npos);
+
+    REQUIRE(jn_delete_tag(lib, gamma).code == JN_OK);
+    CHECK(jn_get_doc(lib, document_id, &doc).code == JN_OK);
+    CHECK(std::string(doc.tags).find("Gamma") == std::string::npos);
+    CHECK(std::string(doc.tags).find("Beta") != std::string::npos);
+
     jn_close(lib);
     REQUIRE(jn_open(root.c_str(), &lib).code == JN_OK);
     CHECK(std::string(jn_locale(lib)) == "fa");

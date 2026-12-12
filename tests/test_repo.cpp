@@ -126,6 +126,43 @@ TEST_CASE("tags, categories and tag filters") {
     CHECK(paid->total == 1);
 }
 
+TEST_CASE("deleting a tag keeps its documents and their other tags") {
+    TempDir dir;
+    auto repo = make_sqlite_repo();
+    REQUIRE(repo->open(dir.path / "library.db"));
+    Document d = make_doc(sha('a'), "Tagged document");
+    DocText t;
+    t.body = "body";
+    auto id = repo->insert_document(d, t, {"Keep", "Drop"});
+    REQUIRE(id);
+
+    auto tags = repo->tags();
+    REQUIRE(tags);
+    int64_t drop_id = 0;
+    for (const auto& tag : *tags)
+        if (tag.name == "Drop") drop_id = tag.id;
+    REQUIRE(drop_id != 0);
+    REQUIRE(repo->delete_tag(drop_id));
+
+    auto doc = repo->get_document(*id);
+    REQUIRE(doc);
+    CHECK(doc->title == "Tagged document");
+    REQUIRE(doc->tags.size() == 1);
+    CHECK(doc->tags.front() == "Keep");
+
+    auto left = repo->tags();
+    REQUIRE(left);
+    REQUIRE(left->size() == 1);
+    CHECK(left->front().name == "Keep");
+
+    auto kept = repo->search(parse_query("tag:Keep"), 0, 10);
+    REQUIRE(kept);
+    CHECK(kept->total == 1);
+    auto dropped = repo->search(parse_query("tag:Drop"), 0, 10);
+    REQUIRE(dropped);
+    CHECK(dropped->total == 0);
+}
+
 TEST_CASE("status changes, stats and hard delete") {
     TempDir dir;
     auto repo = make_sqlite_repo();
