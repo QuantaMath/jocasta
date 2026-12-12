@@ -1,6 +1,6 @@
 cmake_minimum_required(VERSION 3.20)
 
-project(jocasta VERSION 0.6.1 LANGUAGES C CXX)
+project(jocasta VERSION 0.7.0 LANGUAGES C CXX)
 
 # In an MSYS2 shell this points CMake at the chosen MINGW_PREFIX (/ucrt64).
 if(DEFINED ENV{MINGW_PREFIX})
