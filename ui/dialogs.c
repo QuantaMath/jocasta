@@ -312,7 +312,10 @@ static void category_delete_dialog(cui_ctx *ui, app *a) {
 
 /* A tag rename or delete changes the tag text a tab cached, so re-read it. */
 static void refresh_tab_meta(app *a) {
-    for (int i = 0; i < a->ntab; i++) a->tabs[i].meta_loaded = false;
+    for (int i = 0; i < a->ntab; i++) {
+        a->tabs[i].meta_loaded = false;
+        a->tabs[i].meta_failed = false;
+    }
 }
 
 void dialog_open_tag_rename(app *a, jn_id id) {
@@ -350,6 +353,7 @@ static void tag_rename_dialog(cui_ctx *ui, app *a) {
             app_refresh_lists(a);
             app_trigger_search(a);
             refresh_tab_meta(a);
+            if (a->preview_id) app_refresh_preview(a, a->preview_id);
         } else {
             app_status(a, st.msg);
         }
@@ -539,9 +543,9 @@ static void settings_dialog(cui_ctx *ui, app *a) {
         jn_status st = jn_save_config(a->lib, &cfg);
         if (st.code == JN_OK) st = jn_set_locale(a->lib, a->set_locale ? "fa" : "en");
         if (st.code == JN_OK) st = jn_set_calendar(a->lib, a->set_calendar ? "jalali" : "gregorian");
-        a->back_pos = a->set_back_pos;
-        app_save_view_prefs(a);
         if (st.code == JN_OK) {
+            a->back_pos = a->set_back_pos;
+            app_save_view_prefs(a);
             i18n_reload(a);
             app_notify(a, T("Settings saved"), CUI_TONE_SUCCESS);
             a->dlg_settings = false;

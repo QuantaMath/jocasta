@@ -364,6 +364,38 @@ undo entry. CI run 48899188152 passes on Linux and on Windows, where the new
 backend compiles and `jocasta_tests.exe` passes. A print on Windows hardware is
 unverified.
 
+## M15 Tag rename and delete, a placed tab back arrow, a tag picker
+
+Tags were create-only: the sidebar listed them and nothing could correct a
+typo or retire one. `IDocumentRepo::rename_tag` and `delete_tag` already
+existed but had no path out, so `Library::rename_tag`, `jn_rename_tag` and
+API version 9 expose them. Rename re-normalizes the display name, rejects a
+collision with another tag and reindexes every document carrying it, so the
+FTS tags column follows. Delete relies on the `document_tags` cascade, leaves
+the documents and their files alone, and lets the `rules.add_tag_id` foreign
+key null out any rule that added the tag. The sidebar's tag rows gained the
+right-click menu the category rows already had, with a dialog pair that
+reports how many documents lose the tag and states that nothing is deleted.
+
+Tabs had an `X` at the end of each label. The arrow that replaces it can sit
+ahead of the tab, ahead of **Library** or ahead of **Command**, chosen in
+Settings and stored as `back_pos` in the view prefs alongside the other
+layout choices.
+
+The viewer's metadata panel took tags only by typing. A dropdown of the
+existing tags now appends to the same CSV the tag input shows, so one buffer
+stays the source of truth and a pick cannot duplicate a tag that normalizes
+to one already present.
+
+Verified: 274 test cases / 89674 assertions pass. `test_repo` covers deleting
+a tag (documents and their other tags survive, the tag list shrinks, `tag:`
+search finds the kept tag and not the dropped one); `test_facade` covers
+`jn_rename_tag` rejecting a collision with `JN_ERR_EXISTS`, renaming,
+the document's tag text following, and a delete clearing it. `test_view_prefs`
+covers `back_pos` defaulting to 0, round-tripping and clamping to 2. The
+dialogs themselves were not driven in a live window in this environment: the
+full link needs OpenCV development headers, which this machine lacks.
+
 ## Known gaps
 
 - Drag and drop from a file manager is unverified; Xvfb has no drag source.
